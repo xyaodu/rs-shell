@@ -2,6 +2,21 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.2] - 2026-12-19
+
+### 界面
+
+- 短用户消息气泡按文本内容自适应宽度并右对齐（带引用时保持原状）。
+- 只读工具卡片默认折叠，点击标题行展开 / 收起（▸ / ▾ 提示）。
+- 写工具保持展开，修正其被误标「只读」的问题。
+
+### 对话与工具使用
+
+- 纯问候 / 感谢 / 确认 / 闲聊不再调用任何工具。
+- 不再每轮例行调用 `session_info` / `terminal_list`。
+- `session_info` 已包含目标终端列表。
+- `service-triage` 技能仅在开始排查时调用 `session_info` 确认会话。
+
 ## [1.0.1] - 2026-12-19
 
 ### 安全修复

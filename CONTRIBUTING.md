@@ -35,10 +35,10 @@
 
 ## 分支与发版
 
-- 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，当前版本为 **1.0.0**（见根目录 `Cargo.toml` 的 `workspace.package.version`）。
+- 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，当前版本为 **1.0.2**（见根目录 `Cargo.toml` 的 `workspace.package.version`）。
 - 发版准备在 `dev` 分支进行：更新 `Cargo.toml` 版本号、`CHANGELOG.md` 与 `docs/release-notes-*.md`，然后创建 `dev` → `main` 的 Pull Request。
 - 合并到 `main` 后，在 `main` 上打 `vX.Y.Z` 标签（如 `v1.0.0`）并推送，由 `.github/workflows/release.yml` 触发构建、测试与 GitHub Release；`dev` 分支本身不发布正式包。
-- CI 的 branch-policy 检查要求合入 `main` 的 PR 源分支必须是 `dev`，并在 main push 时校验合并提交来自 `dev`。当前为 GitHub 免费私有仓库，无法启用服务端 Branch Protection / Rulesets；main 的合并约束由分支约定、`branch-policy` CI 检查与发布 job 的 main 历史校验共同保证。
+- `main` 已启用服务端分支保护：要求通过 PR 合并、必须通过 `Require dev -> main (same repo)` 状态检查且分支保持最新、管理员同样适用、禁止 force push 与删除。CI 的 branch-policy 检查要求合入 `main` 的 PR 源分支必须是 `dev`，并在 main push 时校验合并提交来自 `dev`；发布 job 再校验 tag 位于 `main` 历史中。
 
 ## Pull Request 检查清单
 

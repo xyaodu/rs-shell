@@ -3401,7 +3401,7 @@ dependencies = [
 
 [[package]]
 name = "rs-shell"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3422,7 +3422,7 @@ dependencies = [
 
 [[package]]
 name = "rs-shell-core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -3442,7 +3442,7 @@ dependencies = [
 
 [[package]]
 name = "rs-shell-dpapi"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "security-framework",
  "uuid",

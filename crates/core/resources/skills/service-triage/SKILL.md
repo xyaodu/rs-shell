@@ -5,7 +5,7 @@ description: Diagnose a failing or restarting systemd service on the remote SSH 
 
 # systemd 服务排查
 
-所有远端操作都必须通过 `terminal_execute` 工具完成（每次执行都会经过 rs-shell 审批）。先用 `session_info` 确认当前模式与目标主机。
+所有远端操作都必须通过 `terminal_execute` 工具完成（每次执行都会经过 rs-shell 审批）。开始 systemd 服务排查时，先用 `session_info` 确认当前模式与目标主机；纯问候或尚未进入排查时不要调用工具。
 
 ## 只读排查（按顺序）
 
