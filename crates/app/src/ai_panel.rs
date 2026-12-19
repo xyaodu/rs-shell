@@ -1941,6 +1941,25 @@ fn role_label(
 
 fn draw_user_message(ui: &mut Ui, text: &str, references: &[AiReference]) {
     let max_width = (ui.available_width() * 0.92).max(120.0);
+    let content_max = (max_width - 24.0).max(80.0);
+    // Fit short messages to their content instead of stretching every bubble
+    // to the full column width. Long messages still wrap at the same 92% cap.
+    let measured_text_width = ui.fonts(|fonts| {
+        fonts
+            .layout(
+                text.to_owned(),
+                theme::body_font(12.3),
+                Color32::PLACEHOLDER,
+                content_max,
+            )
+            .size()
+            .x
+    });
+    let inner_width = if references.is_empty() {
+        (measured_text_width + 4.0).clamp(16.0, content_max)
+    } else {
+        content_max
+    };
     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
         ui.set_max_width(max_width);
         egui::Frame::none()
@@ -1954,8 +1973,7 @@ fn draw_user_message(ui: &mut Ui, text: &str, references: &[AiReference]) {
             })
             .inner_margin(Margin::symmetric(12.0, 9.0))
             .show(ui, |ui| {
-                let inner_width = (max_width - 22.0).max(100.0);
-                ui.set_max_width(inner_width);
+                ui.set_width(inner_width);
                 // The outer message bubble is right-aligned, so its contents
                 // must be switched back to top-down; otherwise the reference
                 // card and wrapped text are laid out one glyph per line.
@@ -2477,14 +2495,32 @@ fn tool_badges(item: &AgentItem) -> Vec<(String, Color32)> {
         }
     } else if name == "terminal_type" {
         badges.push((i18n::tr("写输入行").into(), theme::warn()));
-    } else {
+    } else if is_read_only_tool(name) {
         badges.push((i18n::tr("只读").into(), theme::muted()));
     }
     badges
 }
 
+/// Tools that only inspect state or files. Their cards are collapsed by default
+/// so a quick status lookup does not fill the transcript; clicking the header
+/// reveals the arguments and result.
+fn is_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read"
+            | "ls"
+            | "grep"
+            | "find"
+            | "session_info"
+            | "terminal_list"
+            | "terminal_read"
+            | "server_info"
+    )
+}
+
 fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
     let AgentItem::Tool {
+        id,
         name,
         args,
         output,
@@ -2497,6 +2533,15 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
     else {
         return;
     };
+    let read_only = is_read_only_tool(name);
+    let expand_state_id = ui.id().with(("ai-tool-expanded", id.as_str()));
+    let mut expanded = if read_only {
+        ui.ctx()
+            .data(|data| data.get_temp::<bool>(expand_state_id))
+            .unwrap_or(false)
+    } else {
+        true
+    };
     egui::Frame::none()
         .fill(theme::panel3())
         .stroke(Stroke::new(1.0_f32, theme::border()))
@@ -2507,7 +2552,14 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
                 .inner_margin(Margin::symmetric(10.0, 7.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
+                    let header = ui.horizontal_wrapped(|ui| {
+                        if read_only {
+                            ui.label(
+                                RichText::new(if expanded { "▾" } else { "▸" })
+                                    .font(theme::mono_font(10.5))
+                                    .color(theme::text_dim()),
+                            );
+                        }
                         ui.label(
                             RichText::new("工具")
                                 .font(theme::mono_font(10.5))
@@ -2528,57 +2580,74 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
                             );
                         }
                     });
-                });
-            let (rect, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, 0.0, theme::soft());
-            let lines = tool_arg_lines(name, args);
-            let has_output = output.is_some();
-            if !lines.is_empty() || has_output {
-                egui::Frame::none()
-                    .fill(theme::input_bg())
-                    .inner_margin(Margin::symmetric(10.0, 7.0))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        for (index, line) in lines.iter().enumerate() {
-                            let color = if name == "terminal_execute" && index == 0 {
-                                theme::text()
-                            } else {
-                                theme::muted()
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(truncate_chars(line, 2000))
-                                        .font(theme::mono_font(11.5))
-                                        .color(color),
-                                )
-                                .wrap(),
-                            );
+                    if read_only {
+                        let click = ui
+                            .interact(
+                                header.response.rect,
+                                ui.id().with(("ai-tool-toggle", id.as_str())),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(i18n::tr("点击展开 / 收起只读工具详情"));
+                        if click.clicked() {
+                            expanded = !expanded;
+                            ui.ctx()
+                                .data_mut(|data| data.insert_temp(expand_state_id, expanded));
                         }
-                        if let Some(output) = output {
-                            let preview = truncate_chars(output.trim_end(), 1800);
-                            if !preview.is_empty() {
-                                ui.add_space(2.0);
+                    }
+                });
+            if expanded {
+                let (rect, _) = ui
+                    .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 0.0, theme::soft());
+                let lines = tool_arg_lines(name, args);
+                let has_output = output.is_some();
+                if !lines.is_empty() || has_output {
+                    egui::Frame::none()
+                        .fill(theme::input_bg())
+                        .inner_margin(Margin::symmetric(10.0, 7.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            for (index, line) in lines.iter().enumerate() {
+                                let color = if name == "terminal_execute" && index == 0 {
+                                    theme::text()
+                                } else {
+                                    theme::muted()
+                                };
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(preview).font(theme::mono_font(11.0)).color(
-                                            if *is_error {
-                                                theme::danger()
-                                            } else {
-                                                theme::muted()
-                                            },
-                                        ),
+                                        egui::RichText::new(truncate_chars(line, 2000))
+                                            .font(theme::mono_font(11.5))
+                                            .color(color),
                                     )
                                     .wrap(),
                                 );
                             }
-                        }
-                    });
-                let (rect, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), 1.0),
-                    egui::Sense::hover(),
-                );
-                ui.painter().rect_filled(rect, 0.0, theme::soft());
+                            if let Some(output) = output {
+                                let preview = truncate_chars(output.trim_end(), 1800);
+                                if !preview.is_empty() {
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(preview)
+                                                .font(theme::mono_font(11.0))
+                                                .color(if *is_error {
+                                                    theme::danger()
+                                                } else {
+                                                    theme::muted()
+                                                }),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
+                        });
+                    let (rect, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 1.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(rect, 0.0, theme::soft());
+                }
             }
             egui::Frame::none()
                 .inner_margin(Margin::symmetric(10.0, 5.0))

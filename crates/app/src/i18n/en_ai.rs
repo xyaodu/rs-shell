@@ -224,6 +224,7 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "完成" => "Done",
         "写输入行" => "Write input line",
         "只读" => "Read-only",
+        "点击展开 / 收起只读工具详情" => "Click to expand / collapse read-only tool details",
         "运行中…" => "Running…",
         "失败/被拒绝" => "Failed / denied",
         "独立 exec 通道" => "Separate exec channel",
