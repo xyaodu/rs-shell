@@ -614,7 +614,19 @@ fn read_zip_entry_limited<R: Read>(reader: R, cap: u64, rel: &Path) -> Result<Ve
     let mut data = Vec::new();
     limited
         .read_to_end(&mut data)
-        .map_err(|error| format!("读取压缩包文件失败：{error}"))?;
+        .map_err(|error| {
+            // zip 9 rejects entries whose actual stream exceeds the declared
+            // uncompressed size. Keep that rejection and surface it as the
+            // same user-facing "too large" class of error.
+            if error
+                .to_string()
+                .contains("larger than its declared uncompressed size")
+            {
+                format!("压缩包内的文件过大或声明大小不实：{}", rel.display())
+            } else {
+                format!("读取压缩包文件失败：{error}")
+            }
+        })?;
     if data.len() as u64 > cap {
         return Err(format!(
             "压缩包内的文件过大：{}（单文件上限 {} KiB）",
@@ -658,7 +670,10 @@ fn import_zip_bytes(
             {
                 continue;
             }
-            let Some(relative) = archive_relative_path(entry.name(), archive_subpath)? else {
+            let entry_name = entry
+                .name()
+                .map_err(|error| format!("无法读取压缩包条目名称：{error}"))?;
+            let Some(relative) = archive_relative_path(entry_name.as_ref(), archive_subpath)? else {
                 continue;
             };
             if !allowed_extension(&relative) {

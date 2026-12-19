@@ -1,5 +1,7 @@
 # rs-shell v1.0.0 — Windows x64 & macOS Universal
 
+> ⚠️ **安全提示**：历史版本 v1.0.0 内置的 `zip` 2.6.1 存在已知漏洞（`GHSA-m665-v7pm-7grj` / `GHSA-q7v9-x93c-xqv3` / `GHSA-8hxf-qr8p-62x4`），请升级到 [v1.0.1](https://github.com/xyaodu/rs-shell/releases/tag/v1.0.1) 或更高版本。
+
 `v1.0.0` 是 rs-shell 的首个公开发行版。
 
 ## 安装包

@@ -2,6 +2,17 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.1] - 2026-12-19
+
+### 安全修复
+
+- **zip 依赖升级**：`zip` 从 2.6.1 升至 9.10.0，修复三个已知漏洞：
+  - `GHSA-m665-v7pm-7grj`（critical，zip cloaking / 任意文件写）
+  - `GHSA-q7v9-x93c-xqv3`（high，symlink target OOM / abort）
+  - `GHSA-8hxf-qr8p-62x4`（medium，premature EOF 时 AES HMAC bypass）
+- **影响范围**：技能导入的 ZIP 解析受上述漏洞影响，请升级到本版本。
+- **新增 Dependabot 配置**：自动接收依赖安全更新。
+
 ## [1.0.0] - 2026-12-19
 
 ### 首个公开发行版
