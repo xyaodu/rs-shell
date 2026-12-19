@@ -1,0 +1,16 @@
+[package]
+name = "rs-shell-dpapi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+# macOS Keychain generic-password backend via the high-level
+# `security-framework` `passwords` API. Windows keeps DPAPI. No `security` CLI
+# / command line is used, so the secret never appears in a process argument
+# list.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+uuid = { workspace = true }

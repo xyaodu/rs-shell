@@ -1,0 +1,59 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/app", "crates/dpapi"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+arboard = { version = "3", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+crossbeam-channel = "0.5"
+dirs = "5.0"
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow"] }
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "stream"] }
+rfd = "0.15"
+russh = { version = "0.66", default-features = false, features = [
+  "ring",
+  "cipher-aes-cbc",
+  "cipher-aes-ctr",
+  "cipher-aes-gcm",
+  "flate2",
+  "hash-sha1",
+  "kex-dh",
+  "kex-ecdh",
+  "key-ecdsa",
+  "key-encryption",
+  "key-rsa",
+] }
+russh-sftp = "4.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.0", features = [
+  "fs",
+  "io-util",
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "sync",
+  "time",
+] }
+unicode-width = "0.2"
+uuid = { version = "1.0", features = ["v4"] }
+vt100 = "0.18"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+panic = "abort"
+strip = true
+# rustc invokes dlltool concurrently per CGU for raw-dylib imports on the GNU
+# target; single-CGU codegen avoids the dlltool temp-file race on Windows.
+codegen-units = 1

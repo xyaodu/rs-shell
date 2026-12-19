@@ -1,0 +1,91 @@
+name: Branch Policy
+
+# Enforces the dev -> main integration model without server-side branch
+# protection (this free private repo cannot enable GitHub's protected-branch
+# rulesets; the API returns 403 "Upgrade").
+#
+# Two checks:
+#   1. `require-dev-source` runs on pull requests targeting `main` and requires
+#      the head branch to be `dev` from this same repository (no forks, no
+#      other branch).
+#   2. `verify-main-merge` runs on pushes to `main` and requires the pushed
+#      commit to be a merge commit whose second parent is reachable from
+#      `origin/dev` (i.e. a normal GitHub "merge" of dev into main).
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  require-dev-source:
+    name: Require dev -> main (same repo)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce source branch is dev
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          if [ "$HEAD_REF" != "dev" ]; then
+            echo "::error::PR head branch is '$HEAD_REF', but only 'dev -> main' is allowed."
+            exit 1
+          fi
+          echo "OK: head branch is dev"
+
+      - name: Enforce same-repository source
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ -z "$HEAD_REPO" ] || [ "$HEAD_REPO" != "$REPO" ]; then
+            echo "::error::PR head repository is '$HEAD_REPO', expected this repository '$REPO' (fork PRs are not allowed)."
+            exit 1
+          fi
+          echo "OK: same-repository dev -> main"
+
+  verify-main-merge:
+    name: Verify main advances only via dev merge
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch dev
+        run: git fetch --no-tags origin "refs/heads/dev:refs/remotes/origin/dev"
+
+      - name: Verify merge commit from dev
+        env:
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # `git rev-list --parents -n1` prints "<sha> <p1> <p2>..."; a merge
+          # commit has >= 2 parents (>= 3 words). A fast-forward, squash or
+          # rebase push is not a merge commit and is rejected.
+          parents_line="$(git rev-list --parents -n 1 "$HEAD_SHA")"
+          set -- $parents_line
+          # $1 = commit, $2 = first parent, $3 = second parent
+          # Allow the repository's initial root commit as a one-time bootstrap.
+          if [ "$#" -eq 1 ] && [ "$(git rev-list --count "$HEAD_SHA")" -eq 1 ]; then
+            echo "OK: initial root commit bootstrap for the clean public history"
+            exit 0
+          fi
+          if [ "$#" -lt 3 ]; then
+            echo "::error::HEAD $HEAD_SHA is not a merge commit. main may only be updated by merging dev (no fast-forward/squash/rebase)."
+            exit 1
+          fi
+          second_parent="$3"
+          if ! git merge-base --is-ancestor "$second_parent" origin/dev; then
+            echo "::error::second parent $second_parent is not reachable from origin/dev; only dev -> main merges are allowed."
+            exit 1
+          fi
+          echo "OK: main advanced by merging dev (second parent $second_parent is on origin/dev)"

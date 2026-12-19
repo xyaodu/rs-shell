@@ -1,0 +1,220 @@
+name: Release
+
+# Builds cross-platform installers for rs-shell.
+#
+# Triggers:
+#   - workflow_dispatch (manual): builds Windows x64 + macOS universal and
+#     uploads them as workflow artifacts, WITHOUT publishing a GitHub Release.
+#   - push of a tag matching `v*`: builds the same installers and publishes a
+#     GitHub Release with a SHA256SUMS.txt alongside the assets.
+#
+# Branch model (enforced here because this free private repo cannot enable
+# server-side branch protection): `dev` is the integration branch and `main`
+# only advances by merging `dev`. A `v*` tag pushed on ANY branch still builds
+# the installers, but the `publish` job refuses to release unless the tagged
+# commit is in `main`'s history (see the "Verify tag is on main" step).
+#
+# Security:
+#   - Top-level permissions are read-only (`contents: read`). Only the
+#     `publish` job escalates to `contents: write`, and it runs only on tags.
+#   - Only trusted, pinned actions are used: actions/checkout@v4,
+#     actions/upload-artifact@v4, actions/download-artifact@v4,
+#     dtolnay/rust-toolchain@stable and Swatinem/rust-cache@v2.
+#   - The publish step verifies that the pushed tag (`vX.Y.Z`, minus the `v`)
+#     matches the workspace version in Cargo.toml before creating a release,
+#     so build/version mismatched artifacts are never uploaded.
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows x64 (MSVC)
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable, MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Read workspace version
+        shell: pwsh
+        run: |
+          $match = Select-String -Path Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $match) { throw "workspace.package.version not found in Cargo.toml" }
+          $version = $match.Matches[0].Groups[1].Value
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build release binary
+        shell: pwsh
+        run: cargo build --release -p rs-shell -j 1
+
+      - name: Package Windows portable zip
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rs-shell-windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  build-macos:
+    name: Build macOS universal (arm64 + x86_64)
+    # `macos-14` was retired on 2026-11-02. Use the Intel standard runner and
+    # cross-compile arm64 (the Intel host cross-links arm64 via the universal
+    # SDK). arm64 fallback: `macos-15` / `macos-26` / `macos-latest` (then
+    # x86_64 becomes the cross-compiled target). Either way the `lipo` step
+    # below produces the same universal binary.
+    runs-on: macos-15-intel
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable) + both Apple targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Read workspace version
+        run: |
+          VERSION="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ -z "$VERSION" ]; then
+            echo "::error::workspace.package.version not found in Cargo.toml"
+            exit 1
+          fi
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Build arm64 (Apple Silicon)
+        run: cargo build --release --target aarch64-apple-darwin -p rs-shell -j 2
+
+      - name: Build x86_64 (Intel)
+        run: cargo build --release --target x86_64-apple-darwin -p rs-shell -j 2
+
+      - name: Run unit tests on the native runner architecture
+        run: cargo test --workspace -j 2
+
+      - name: Merge into universal binary
+        run: |
+          mkdir -p target/universal-release
+          lipo -create \
+            target/aarch64-apple-darwin/release/rs-shell \
+            target/x86_64-apple-darwin/release/rs-shell \
+            -output target/universal-release/rs-shell
+          echo "--- universal binary archs ---"
+          lipo -archs target/universal-release/rs-shell
+
+      - name: Package macOS .app + DMG + zip
+        run: bash ./scripts/package-macos.sh
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rs-shell-macos-universal
+          path: |
+            dist/*.dmg
+            dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag is on main
+        run: |
+          git fetch --no-tags origin "refs/heads/main:refs/remotes/origin/main"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag commit $GITHUB_SHA is not in main's history; only tags on main can be released"
+            exit 1
+          fi
+          echo "OK: tag commit $GITHUB_SHA is an ancestor of origin/main"
+
+      - name: Read workspace version
+        run: |
+          VERSION="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Verify tag matches Cargo.toml version
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          TAG_VERSION="${TAG_NAME#v}"
+          if [ -z "${VERSION}" ]; then
+            echo "::error::workspace.package.version not found in Cargo.toml"
+            exit 1
+          fi
+          if [ "${TAG_VERSION}" != "${VERSION}" ]; then
+            echo "::error::tag ${TAG_NAME} (${TAG_VERSION}) does not match Cargo.toml version ${VERSION}"
+            exit 1
+          fi
+          echo "Verified: tag ${TAG_NAME} == Cargo.toml version ${VERSION}"
+
+      - name: Download all installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: |
+          shopt -s nullglob
+          for f in *.zip *.dmg; do
+            sha256sum "$f"
+          done | sort -k2 > SHA256SUMS.txt
+          echo "--- SHA256SUMS.txt ---"
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          # NOTE: update this notes-file path when bumping the version.
+          # `gh release create` fails clearly with "release already exists" if
+          # the tag was already published; existing assets are never touched.
+          gh release create "$TAG_NAME" \
+            dist/*.zip \
+            dist/*.dmg \
+            dist/SHA256SUMS.txt \
+            --title "rs-shell ${TAG_NAME} — Windows x64 + macOS Universal" \
+            --notes-file docs/release-notes-v1.0.0.md \
+            --latest

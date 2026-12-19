@@ -1,0 +1,67 @@
+# 贡献指南
+
+感谢你愿意改进 rs-shell。无论是修复缺陷、补充测试、完善文档还是提出界面建议，都欢迎参与。
+
+## 开始之前
+
+- 仓库默认分支为 `main`（稳定发布分支），日常开发请切换到 `dev` 集成分支。请从最新的 `dev` 创建功能分支，并以 `dev` 为目标分支发起 Pull Request。
+- `main` 只接受 `dev` → `main` 的合并，禁止直接提交到 `main`。
+- 提交前请先搜索已有 Issue，避免重复报告；新功能建议请先说明使用场景、预期行为和替代方案。
+- 不要在 Issue、PR、日志、截图或测试夹具中粘贴真实密码、私钥、访问令牌、API Key 或未脱敏的生产主机信息。
+- 安全问题不要通过公开 Issue 披露，请先阅读 [SECURITY.md](SECURITY.md)。
+
+## 开发流程
+
+1. 从默认分支 `main` 切到 `dev` 并创建功能分支：
+
+   ```powershell
+   git switch dev
+   git pull --ff-only
+   git switch -c feat/short-description
+   ```
+
+2. 完成修改并补充相应测试或文档。
+3. 在本地运行格式化、检查和测试：
+
+   ```powershell
+   cargo fmt --all -- --check
+   cargo check -p rs-shell --tests -j 4
+   cargo test -p rs-shell-core -j 1
+   cargo test -p rs-shell -j 1
+   ```
+
+4. 使用清晰的提交信息，例如 `feat: ...`、`fix: ...`、`docs: ...`、`refactor: ...`、`test: ...`。
+5. 推送功能分支并创建面向 `dev` 的 Pull Request。
+
+## 分支与发版
+
+- 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，当前版本为 **1.0.0**（见根目录 `Cargo.toml` 的 `workspace.package.version`）。
+- 发版准备在 `dev` 分支进行：更新 `Cargo.toml` 版本号、`CHANGELOG.md` 与 `docs/release-notes-*.md`，然后创建 `dev` → `main` 的 Pull Request。
+- 合并到 `main` 后，在 `main` 上打 `vX.Y.Z` 标签（如 `v1.0.0`）并推送，由 `.github/workflows/release.yml` 触发构建、测试与 GitHub Release；`dev` 分支本身不发布正式包。
+- CI 的 branch-policy 检查要求合入 `main` 的 PR 源分支必须是 `dev`，并在 main push 时校验合并提交来自 `dev`。当前为 GitHub 免费私有仓库，无法启用服务端 Branch Protection / Rulesets；main 的合并约束由分支约定、`branch-policy` CI 检查与发布 job 的 main 历史校验共同保证。
+
+## Pull Request 检查清单
+
+- [ ] 改动聚焦，不包含无关格式化或无关重构。
+- [ ] 新增或修复的行为有测试、手动验证步骤或明确说明未验证范围。
+- [ ] 已运行相关测试，并在 PR 中写明环境、命令与结果。
+- [ ] 界面改动附上修改前后的截图或录屏；不要包含真实主机地址或凭据。
+- [ ] 权限、审批、技能扫描、知识库、凭据或网络代理相关改动说明安全影响。
+- [ ] 更新了相关文档，包括 README、CHANGELOG、详细指南或配置说明。
+- [ ] 面向用户的功能或安装方式变更时，请同步更新简体中文 README 与英文 README。
+- [ ] 保持对外品牌、Rust 包名、配置目录与环境变量统一使用 `rs-shell` / `rs-shell` / `RS_SHELL_*` 命名，不重新引入旧标识。
+
+## 代码与文档约定
+
+- UI 文本与新增文档默认使用简体中文；代码标识符、Rust 类型与命令使用英文。
+- 根目录 `README.md` 是简体中文主文档，`README.en.md` 是英文版本；不再维护其他语言翻译。两者不一致时，以中文主文档和实际代码为准。
+- 权限判断必须在 Rust 或 UI 侧执行，不能只依靠提示词、模型输出或外部文档约束。
+- 新功能不得把密码、私钥口令、API Key 或认证令牌写入配置文件、日志、文档或截图。
+- 对外文案只客观描述当前版本已实现的功能与边界，不写关于产品离线性、缺少账号或云服务的绝对化宣传口号，也不对后续账号体系与平台服务作否定性承诺；完整约束见 [AGENTS.md](AGENTS.md) 的「对外文案约束」。
+- 界面、帮助、关于页和文档不提及特定第三方工具的名称、来源或对比关系，交互说明只描述 rs-shell 自身。
+- 对涉及外部内容（远端终端输出、Skill、知识库片段、模型输出）的功能，遵循项目根目录 [AGENTS.md](AGENTS.md) 中的安全边界。
+- 文档截图放入 `docs/images/` 下，引用时使用相对路径。
+
+## 提交许可
+
+除非你明确声明，否则你提交到本仓库的贡献将按 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可（由贡献者任选其一）授权。提交贡献前请确认你同意该许可证条款。
