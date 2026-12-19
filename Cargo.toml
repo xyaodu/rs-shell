@@ -47,7 +47,7 @@ tokio = { version = "1.0", features = [
 unicode-width = "0.2"
 uuid = { version = "1.0", features = ["v4"] }
 vt100 = "0.18"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = "z"
