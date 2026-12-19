@@ -75,7 +75,7 @@ jobs:
         run: ./scripts/package-windows.ps1
 
       - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rs-shell-windows-x64
           path: dist/*.zip
@@ -136,7 +136,7 @@ jobs:
         run: bash ./scripts/package-macos.sh
 
       - name: Upload installer artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rs-shell-macos-universal
           path: |
