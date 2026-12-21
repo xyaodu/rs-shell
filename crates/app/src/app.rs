@@ -3994,6 +3994,22 @@ impl App {
     }
 
     fn begin_connect_with(&mut self, profile: ServerProfile, sftp_only: bool) {
+        self.begin_connect_with_options(profile, sftp_only, false);
+    }
+
+    /// Duplicate a terminal tab for the same connection. When a credential is
+    /// already encrypted in the vault, connect immediately; otherwise fall back
+    /// to the normal credential prompt.
+    fn duplicate_connection_tab(&mut self, profile: ServerProfile, sftp_only: bool) {
+        self.begin_connect_with_options(profile, sftp_only, true);
+    }
+
+    fn begin_connect_with_options(
+        &mut self,
+        profile: ServerProfile,
+        sftp_only: bool,
+        connect_if_saved: bool,
+    ) {
         let mut password = String::new();
         let mut passphrase = String::new();
         let mut decrypt_failed = false;
@@ -4016,24 +4032,36 @@ impl App {
             },
         }
         let saved_password_loaded = !password.is_empty() || !passphrase.is_empty();
-        self.connect = Some(ConnectPrompt {
+        let error = if decrypt_failed {
+            Some(if ui_en() {
+                "Saved credentials could not be decrypted (they may be from another user or machine). Please enter them again.".to_string()
+            } else {
+                "已保存的凭据无法解密（可能来自其他用户或机器），请重新输入。".to_string()
+            })
+        } else {
+            None
+        };
+        let prompt = ConnectPrompt {
             profile,
             sftp_only,
             password,
             passphrase,
-            error: if decrypt_failed {
-                Some(if ui_en() {
-                    "Saved credentials could not be decrypted (they may be from another user or machine). Please enter them again.".to_string()
-                } else {
-                    "已保存的凭据无法解密（可能来自其他用户或机器），请重新输入。".to_string()
-                })
-            } else {
-                None
-            },
+            error,
             reveal: false,
             saved_password_loaded,
             save_password: true,
-        });
+        };
+        if connect_if_saved && saved_password_loaded && !decrypt_failed {
+            match self.start_connect(prompt) {
+                Ok(()) => {}
+                Err((mut prompt, error)) => {
+                    prompt.error = Some(error);
+                    self.connect = Some(prompt);
+                }
+            }
+        } else {
+            self.connect = Some(prompt);
+        }
     }
 
     fn start_connect(&mut self, prompt: ConnectPrompt) -> Result<(), (ConnectPrompt, String)> {
@@ -4956,6 +4984,8 @@ impl App {
         let mut pending_manager = false;
         let mut pending_split_toggle = false;
         let mut pending_toast: Option<String> = None;
+        let mut pending_duplicate: Option<usize> = None;
+        let mut pending_target_toggle: Option<String> = None;
         let has_tabs = !self.tabs.is_empty();
         let active_sftp_only = self
             .tabs
@@ -4963,6 +4993,9 @@ impl App {
             .map(|tab| tab.sftp_only)
             .unwrap_or(false);
         let manager_open = self.show_connections;
+        let terminal_targets_locked = self.ai.busy
+            || !self.pending_approvals.is_empty()
+            || !self.pending_exec.is_empty();
 
         egui::TopBottomPanel::top("tabstrip")
             .exact_height(38.0)
@@ -5008,6 +5041,16 @@ impl App {
                                             for (index, tab) in self.tabs.iter().enumerate() {
                                                 let active = index == self.active;
                                                 let endpoint = tab.endpoint.clone();
+                                                let target_term_id = terminal_term_id(tab.id);
+                                                let target_selected = self
+                                                    .selected_terminal_targets()
+                                                    .iter()
+                                                    .any(|target| {
+                                                        target.term_id == target_term_id
+                                                    });
+                                                let target_available =
+                                                    !tab.sftp_only && tab.connected();
+                                                let can_duplicate = tab.profile_id.is_some();
                                                 let response = paint_tab(ui, tab, active);
                                                 if response.middle_clicked() {
                                                     pending_close = Some(index);
@@ -5026,6 +5069,43 @@ impl App {
                                                     }
                                                 }
                                                 response.context_menu(|ui| {
+                                                    if ui
+                                                        .add_enabled(
+                                                            can_duplicate,
+                                                            egui::Button::new(i18n::tr(
+                                                                "复制标签",
+                                                            )),
+                                                        )
+                                                        .on_hover_text(i18n::tr(
+                                                            "用同一连接再开一个终端标签",
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        pending_duplicate = Some(index);
+                                                        ui.close_menu();
+                                                    }
+                                                    if target_available || target_selected {
+                                                        let target_label = if target_selected {
+                                                            i18n::tr("取消 Agent 目标")
+                                                        } else {
+                                                            i18n::tr("设为 Agent 目标")
+                                                        };
+                                                        if ui
+                                                            .add_enabled(
+                                                                !terminal_targets_locked,
+                                                                egui::Button::new(target_label),
+                                                            )
+                                                            .on_hover_text(i18n::tr(
+                                                                "只让 Agent 操作你勾选的目标终端；可多选",
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            pending_target_toggle =
+                                                                Some(target_term_id.clone());
+                                                            ui.close_menu();
+                                                        }
+                                                    }
+                                                    ui.separator();
                                                     if ui.button(i18n::tr("关闭")).clicked() {
                                                         pending_close = Some(index);
                                                         ui.close_menu();
@@ -5112,6 +5192,35 @@ impl App {
             }
         } else if let Some(index) = pending_active {
             self.select_tab(index);
+        }
+        if let Some(index) = pending_duplicate {
+            let duplicate = self
+                .tabs
+                .get(index)
+                .map(|tab| (tab.profile_id.clone(), tab.sftp_only));
+            match duplicate {
+                Some((Some(profile_id), sftp_only)) => {
+                    if let Some(profile) = self.cfg.find(&profile_id).cloned() {
+                        self.duplicate_connection_tab(profile, sftp_only);
+                    } else {
+                        self.toast(i18n::tr("当前标签没有可复制的连接配置"));
+                    }
+                }
+                _ => self.toast(i18n::tr("当前标签没有可复制的连接配置")),
+            }
+        }
+        if let Some(term_id) = pending_target_toggle {
+            let mut ids: Vec<String> = self
+                .selected_terminal_targets()
+                .iter()
+                .map(|target| target.term_id.clone())
+                .collect();
+            if let Some(position) = ids.iter().position(|id| id == &term_id) {
+                ids.remove(position);
+            } else {
+                ids.push(term_id);
+            }
+            self.handle_ai_action(ctx, AiAction::SetTerminalTargets(ids));
         }
         if pending_manager {
             self.show_connections = !self.show_connections;
@@ -16000,7 +16109,7 @@ impl App {
                         "标签条右上角「分屏」或视图菜单：同屏显示全部 SSH 终端，点击任一终端切换输入焦点",
                     ),
                     ("鼠标中键", "关闭标签"),
-                    ("右键标签", "关闭 / 关闭其他 / 关闭右侧 / 关闭全部"),
+                    ("右键标签", "复制标签 / 设为或取消 Agent 目标 / 关闭其他标签 / 关闭右侧 / 关闭全部"),
                     ("Esc", "关闭连接列表或弹窗（审批弹窗中为拒绝）"),
                     ("AI 面板边界", "拖动调整 AI 面板宽度（会记住）"),
                     (
@@ -16055,7 +16164,7 @@ impl App {
                     ),
                     (
                         "目标终端（AI 面板顶部）",
-                        "开：Agent 可读取当前终端屏幕输出作为过程反馈；关：拒绝读取终端屏幕",
+                        "点击「目标终端」勾选一台或多台已连接终端；也可右键终端标签切换。Agent 只能操作已选目标；运行期间锁定，未指明具体目标时会先向你确认",
                     ),
                     (
                         "技能中心（顶部「技能」）",

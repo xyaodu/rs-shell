@@ -1951,7 +1951,7 @@ pub fn system_prompt(config: &AgentConfig) -> String {
   - `terminal_read`：读取 `terminal_id` 指定目标终端屏幕的可见文本；禁止访问时拒绝。不能省略 terminal_id，也不能看当前界面活动标签。
   - `terminal_execute`：把一条单行命令填入 `terminal_id` 指定目标终端的输入行并回车，等待完成后只回读该目标终端屏幕。必须传 purpose/effect/expected/reason。逐条审批模式每个调用都会弹审批；完全权限直接执行。**并行规则**：需要向多台已选终端并行下发同一命令时，可以在同一条 assistant 回复中发出多个针对不同 `terminal_id` 的 `terminal_execute` 调用；它们会被并发派发并各自返回结果。不要对同一 terminal_id 重复并发调用。有先后依赖的步骤必须等前一批结果返回后，下一轮再调用。
   - `terminal_type`：把一行文本写入 `terminal_id` 指定目标终端输入行但不回车。
-- **目标终端硬规则**：每次终端操作前先调用 `terminal_list`（或 `session_info`）；`terminal_id` 必须取自返回的已选目标并且 available=true。`terminal_list` 为空时不要猜终端，请让用户在对话顶部选择。界面当前活动标签与 Agent 目标无关。切换界面标签页不会改变结果；缺失/无效/已关闭/已断开的 terminal_id 应被拒绝，此时让用户重新选择，不要改用其他 ID。
+- **目标终端硬规则**：每次终端操作前先调用 `terminal_list`（或 `session_info`）；`terminal_id` 必须取自返回的已选目标并且 available=true。`terminal_list` 为空时不要猜终端，请让用户在对话顶部选择。界面当前活动标签与 Agent 目标无关。切换界面标签页不会改变结果；缺失/无效/已关闭/已断开的 terminal_id 应被拒绝，此时让用户重新选择，不要改用其他 ID。如果用户同时选了多个目标终端，而本轮请求没有明确说明要操作哪个 `terminal_id`，也没有要求全部/并行操作，先列出候选终端并向用户确认目标，不要自行挑选其中一个。
 
 ## 对话与工具使用
 - 用户只是问候、感谢、确认或闲聊，且没有提出具体任务时，不要调用任何工具；直接用一两句话回应，可邀请对方说明要处理的问题。
@@ -2629,6 +2629,7 @@ mod tests {
         assert!(prompt.contains("保持简短"));
         assert!(prompt.contains("write_artifact"));
         assert!(prompt.contains("先产出文档"));
+        assert!(prompt.contains("先列出候选终端并向用户确认目标"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
