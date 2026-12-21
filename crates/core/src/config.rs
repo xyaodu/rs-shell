@@ -583,10 +583,12 @@ impl UiSettings {
     }
 }
 
-/// Default download folder: `%USERPROFILE%\Downloads\rs-shell` on Windows,
-/// or the equivalent XDG/home Downloads directory elsewhere.
+/// Default download folder: `rs-shell` on the user's Desktop (for example
+/// `%USERPROFILE%\Desktop\rs-shell` on Windows). If the platform does not
+/// report a Desktop folder, fall back to Downloads and then the home folder.
 pub fn default_download_dir() -> PathBuf {
-    dirs::download_dir()
+    dirs::desktop_dir()
+        .or_else(dirs::download_dir)
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("rs-shell")
@@ -1296,7 +1298,11 @@ mod tests {
 
     #[test]
     fn default_download_dir_is_lowercase() {
-        assert!(default_download_dir().ends_with("rs-shell"));
+        let dir = default_download_dir();
+        assert!(dir.ends_with("rs-shell"));
+        if let Some(desktop) = dirs::desktop_dir() {
+            assert_eq!(dir, desktop.join("rs-shell"));
+        }
     }
 
     #[test]

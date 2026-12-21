@@ -27,6 +27,7 @@ const ROW_HEIGHT: f32 = 27.0;
 const TABLE_HEADER_HEIGHT: f32 = 23.0;
 const FOOTER_HEIGHT: f32 = 27.0;
 const INDENT: f32 = 15.0;
+const TRANSFER_ROW_HEIGHT: f32 = 34.0;
 
 fn is_english() -> bool {
     i18n::language() == UiLanguage::En
@@ -747,12 +748,17 @@ impl FilesPanel {
         self.refresh(Some(sftp));
     }
 
-    pub fn draw(&mut self, ui: &mut Ui, sftp: Option<&SftpClient>) {
-        self.draw_inner(ui, sftp, false);
+    pub fn draw(
+        &mut self,
+        ui: &mut Ui,
+        sftp: Option<&SftpClient>,
+        show_display_toggle: bool,
+    ) -> Option<bool> {
+        self.draw_inner(ui, sftp, false, show_display_toggle)
     }
 
-    pub fn draw_dock(&mut self, ui: &mut Ui, sftp: Option<&SftpClient>) {
-        self.draw_inner(ui, sftp, true);
+    pub fn draw_dock(&mut self, ui: &mut Ui, sftp: Option<&SftpClient>) -> Option<bool> {
+        self.draw_inner(ui, sftp, true, true)
     }
 
     fn queue_height(&self, docked: bool) -> f32 {
@@ -761,7 +767,7 @@ impl FilesPanel {
         }
         let rows = if docked { 2 } else { 4 };
         let shown = self.transfers.len().min(rows) as f32;
-        26.0 + shown * 25.0
+        30.0 + shown * TRANSFER_ROW_HEIGHT
     }
 
     fn visible_rows(&self) -> Vec<TreeRow> {
@@ -773,17 +779,28 @@ impl FilesPanel {
         rows
     }
 
-    fn draw_inner(&mut self, ui: &mut Ui, sftp: Option<&SftpClient>, docked: bool) {
+    fn draw_inner(
+        &mut self,
+        ui: &mut Ui,
+        sftp: Option<&SftpClient>,
+        docked: bool,
+        show_display_toggle: bool,
+    ) -> Option<bool> {
         if self.refresh_pending {
             self.refresh_pending = false;
             self.refresh(sftp);
         }
         let area_rect = ui.available_rect_before_wrap();
         let width = ui.available_width().max(200.0);
+        let mut display_mode_change: Option<bool> = None;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             ui.set_width(width);
-            self.draw_toolbar(ui, sftp, width);
+            if let Some(next) =
+                self.draw_toolbar(ui, sftp, width, docked, show_display_toggle)
+            {
+                display_mode_change = Some(next);
+            }
             if self.edit.is_some() || self.delete.is_some() {
                 self.draw_edit_bar(ui, sftp, width);
             }
@@ -842,9 +859,17 @@ impl FilesPanel {
                 theme::accent_text(),
             );
         }
+        display_mode_change
     }
 
-    fn draw_toolbar(&mut self, ui: &mut Ui, sftp: Option<&SftpClient>, width: f32) {
+    fn draw_toolbar(
+        &mut self,
+        ui: &mut Ui,
+        sftp: Option<&SftpClient>,
+        width: f32,
+        docked: bool,
+        show_display_toggle: bool,
+    ) -> Option<bool> {
         let mut upload_picker = false;
         let mut download_clicked = false;
         let mut refresh_clicked = false;
@@ -853,6 +878,7 @@ impl FilesPanel {
         let mut delete_clicked = false;
         let mut copy_path: Option<String> = None;
         let mut open_download_folder = false;
+        let mut display_mode_action: Option<bool> = None;
         let selected = self.selected_entry();
         let can_download = sftp.is_some()
             && self.ready
@@ -876,7 +902,7 @@ impl FilesPanel {
                             .font(theme::heading_font(11.0))
                             .color(theme::text_soft()),
                     );
-                    let action_width = 156.0;
+                    let action_width = 156.0 + if show_display_toggle { 188.0 } else { 0.0 };
                     let path_width = (ui.available_width() - action_width).max(70.0);
                     egui::Frame::none()
                         .fill(theme::input_bg())
@@ -982,6 +1008,24 @@ impl FilesPanel {
                         {
                             upload_picker = true;
                         }
+                        if show_display_toggle {
+                            let mut display_mode = if docked { 1usize } else { 0usize };
+                            if widgets::segmented(
+                                ui,
+                                &mut display_mode,
+                                &[
+                                    (0usize, i18n::tr("独立文件页")),
+                                    (1usize, i18n::tr("终端下方")),
+                                ],
+                            ) {
+                                display_mode_action = Some(display_mode == 1);
+                            }
+                            ui.label(
+                                RichText::new(i18n::tr("显示"))
+                                    .size(10.0)
+                                    .color(theme::faint()),
+                            );
+                        }
                     });
                 });
             });
@@ -1047,6 +1091,7 @@ impl FilesPanel {
                 let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
             }
         }
+        display_mode_action
     }
 
     fn draw_table(
@@ -2221,16 +2266,47 @@ fn file_icon_color(name: &str) -> Color32 {
     }
 }
 
+fn transfer_progress_fraction(transfer: &Transfer) -> f32 {
+    if transfer.total > 0 {
+        (transfer.done as f32 / transfer.total as f32).clamp(0.0, 1.0)
+    } else if matches!(transfer.state, TransferState::Done) {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+fn transfer_detail_text(transfer: &Transfer) -> String {
+    let done = format_bytes(transfer.done);
+    let total = format_bytes(transfer.total.max(transfer.done));
+    if matches!(transfer.state, TransferState::Running) {
+        let speed = if transfer.speed_bps > 0.0 {
+            format!("{}/s", format_bytes(transfer.speed_bps as u64))
+        } else {
+            "—".to_string()
+        };
+        format!("{done} / {total} · {speed}")
+    } else if matches!(transfer.state, TransferState::Done) {
+        match transfer.elapsed {
+            Some(elapsed) => format!("{total} · {:.1}s", elapsed.as_secs_f32()),
+            None => total,
+        }
+    } else {
+        format!("{done} / {total}")
+    }
+}
+
 fn transfer_row(ui: &mut Ui, width: f32, transfer: &Transfer) {
-    let height = 25.0;
+    let height = TRANSFER_ROW_HEIGHT;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     if response.hovered() {
         ui.painter().rect_filled(rect, 0.0, theme::hover_bg());
     }
-    let center_y = rect.center().y;
     let running = matches!(transfer.state, TransferState::Running);
     let failed = matches!(transfer.state, TransferState::Failed);
     let done = matches!(transfer.state, TransferState::Done);
+    let top_y = rect.top() + 11.0;
+    let bottom_y = rect.top() + 25.0;
     let (arrow, arrow_color) = if failed {
         ("!", theme::danger())
     } else if done {
@@ -2241,24 +2317,22 @@ fn transfer_row(ui: &mut Ui, width: f32, transfer: &Transfer) {
         ("↓", theme::warn())
     };
     ui.painter().text(
-        Pos2::new(rect.left() + 6.0, center_y),
+        Pos2::new(rect.left() + 6.0, top_y),
         Align2::CENTER_CENTER,
         arrow,
         theme::mono_font(11.0),
         arrow_color,
     );
-    let status_w = 52.0;
-    let speed_w = 118.0;
-    let progress_w = (rect.width() * 0.24).clamp(80.0, 210.0);
-    let name_w = (rect.width() - 24.0 - status_w - speed_w - progress_w).max(50.0);
     let name_x = rect.left() + 18.0;
+    let status_w = 60.0;
     let name_clip = Rect::from_min_max(
         Pos2::new(name_x, rect.top()),
-        Pos2::new(name_x + name_w, rect.bottom()),
+        Pos2::new((rect.right() - status_w - 4.0).max(name_x + 20.0), rect.bottom()),
     );
-    let name_text = format!("{} → {}", transfer.name, transfer.dest);
+    let direction = i18n::tr(if transfer.upload { "上传" } else { "下载" });
+    let name_text = format!("{direction}  {} → {}", transfer.name, transfer.dest);
     ui.painter().with_clip_rect(name_clip).text(
-        Pos2::new(name_x, center_y),
+        Pos2::new(name_x, top_y),
         Align2::LEFT_CENTER,
         name_text,
         theme::mono_font(10.4),
@@ -2268,73 +2342,52 @@ fn transfer_row(ui: &mut Ui, width: f32, transfer: &Transfer) {
             theme::text_dim()
         },
     );
-    let prog_x = name_x + name_w + 6.0;
-    let fraction = if transfer.total > 0 {
-        (transfer.done as f32 / transfer.total as f32).clamp(0.0, 1.0)
+    let fraction = transfer_progress_fraction(transfer);
+    let (status_text, status_color) = if running {
+        (format!("{:.0}%", fraction * 100.0), theme::text_dim())
     } else if done {
-        1.0
+        (i18n::tr("完成").to_string(), theme::ok())
     } else {
-        0.0
+        (i18n::tr("失败").to_string(), theme::danger())
     };
-    let bar_bg = Rect::from_min_size(
-        Pos2::new(prog_x, center_y - 1.5),
-        Vec2::new(progress_w, 3.0),
+    ui.painter().text(
+        Pos2::new(rect.right(), top_y),
+        Align2::RIGHT_CENTER,
+        status_text,
+        theme::mono_font(10.6),
+        status_color,
     );
+    let info_w = (rect.width() * 0.5).clamp(140.0, 250.0);
+    let bar_w = (rect.right() - name_x - 8.0 - info_w).max(48.0);
+    let bar_bg = Rect::from_min_size(Pos2::new(name_x, bottom_y - 3.0), Vec2::new(bar_w, 6.0));
     ui.painter()
-        .rect_filled(bar_bg, Rounding::same(1.5), theme::soft());
+        .rect_filled(bar_bg, Rounding::same(3.0), theme::soft());
     if fraction > 0.0 {
-        let fill =
-            Rect::from_min_size(bar_bg.min, Vec2::new((progress_w * fraction).max(1.5), 3.0));
-        let color = if done {
-            theme::faint()
-        } else if failed {
+        let fill = Rect::from_min_size(
+            bar_bg.min,
+            Vec2::new((bar_w * fraction).max(3.0), 6.0),
+        );
+        let color = if failed {
             theme::danger()
+        } else if done {
+            theme::ok()
         } else if transfer.upload {
             theme::accent()
         } else {
             theme::warn()
         };
-        ui.painter().rect_filled(fill, Rounding::same(1.5), color);
+        ui.painter().rect_filled(fill, Rounding::same(3.0), color);
     }
-    let speed_x = prog_x + progress_w + 7.0;
-    let (speed_text, status_text, status_color) = if running {
-        let percent = if transfer.total > 0 {
-            fraction * 100.0
-        } else {
-            0.0
-        };
-        let speed = if transfer.speed_bps > 0.0 {
-            format!("{}/s", format_bytes(transfer.speed_bps as u64))
-        } else {
-            "—".to_string()
-        };
-        (speed, format!("{percent:.0}%"), theme::text_dim())
-    } else if done {
-        (
-            format_bytes(transfer.total.max(transfer.done)),
-            i18n::tr("完成").to_string(),
-            theme::ok(),
-        )
-    } else {
-        (
-            "—".to_string(),
-            i18n::tr("失败").to_string(),
-            theme::danger(),
-        )
-    };
     ui.painter().text(
-        Pos2::new(speed_x + speed_w, center_y),
+        Pos2::new(rect.right(), bottom_y),
         Align2::RIGHT_CENTER,
-        speed_text,
-        theme::mono_font(10.2),
-        theme::faint(),
-    );
-    ui.painter().text(
-        Pos2::new(rect.right(), center_y),
-        Align2::RIGHT_CENTER,
-        status_text,
-        theme::mono_font(10.2),
-        status_color,
+        transfer_detail_text(transfer),
+        theme::mono_font(9.4),
+        if running {
+            theme::text_dim()
+        } else {
+            theme::faint()
+        },
     );
 }
 
@@ -2428,6 +2481,131 @@ mod tests {
             modified: Some(0),
             permissions,
         }
+    }
+
+    fn transfer(
+        upload: bool,
+        done: u64,
+        total: u64,
+        state: TransferState,
+        speed_bps: f64,
+        elapsed: Option<Duration>,
+    ) -> Transfer {
+        Transfer {
+            id: 1,
+            name: "file.bin".into(),
+            dest: if upload {
+                "/srv/file.bin".into()
+            } else {
+                "C:/Downloads/file.bin".into()
+            },
+            upload,
+            done,
+            total,
+            state,
+            speed_bps,
+            last_done: 0,
+            last_at: Instant::now(),
+            started: Instant::now(),
+            elapsed,
+        }
+    }
+
+    #[test]
+    fn transfer_progress_helpers_cover_running_done_and_failed() {
+        let mut item = transfer(
+            false,
+            1024 * 1024,
+            4 * 1024 * 1024,
+            TransferState::Running,
+            512.0 * 1024.0,
+            None,
+        );
+        assert!((transfer_progress_fraction(&item) - 0.25).abs() < 0.001);
+        assert_eq!(
+            transfer_detail_text(&item),
+            "1.0 MB / 4.0 MB · 512.0 KB/s"
+        );
+
+        item.done = 4 * 1024 * 1024;
+        item.state = TransferState::Done;
+        item.elapsed = Some(Duration::from_secs_f32(2.0));
+        assert_eq!(transfer_progress_fraction(&item), 1.0);
+        assert_eq!(transfer_detail_text(&item), "4.0 MB · 2.0s");
+
+        item.done = 1024 * 1024;
+        item.state = TransferState::Failed;
+        assert_eq!(transfer_detail_text(&item), "1.0 MB / 4.0 MB");
+    }
+
+    #[test]
+    fn transfer_queue_height_grows_for_progress_rows() {
+        let mut panel = FilesPanel::default();
+        assert_eq!(panel.queue_height(true), 0.0);
+        panel.transfers.push(transfer(
+            true,
+            0,
+            1024,
+            TransferState::Running,
+            0.0,
+            None,
+        ));
+        assert!(panel.queue_height(true) >= TRANSFER_ROW_HEIGHT + 28.0);
+    }
+
+    #[test]
+    fn transfer_queue_renders_direction_percent_and_bytes() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(
+            &ctx,
+            rs_shell_core::config::UiFont::System,
+            rs_shell_core::config::TerminalFont::Consolas,
+        );
+        let mut panel = FilesPanel::default();
+        panel.transfers.push(transfer(
+            true,
+            2 * 1024 * 1024,
+            8 * 1024 * 1024,
+            TransferState::Running,
+            512.0 * 1024.0,
+            None,
+        ));
+        panel.transfers.push(transfer(
+            false,
+            1024 * 1024,
+            4 * 1024 * 1024,
+            TransferState::Running,
+            256.0 * 1024.0,
+            None,
+        ));
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 560.0)));
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                panel.draw(ui, None, false);
+            });
+        });
+        fn collect_texts(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_texts(shape, texts);
+                    }
+                }
+                egui::epaint::Shape::Text(text) => texts.push(text.galley.text().to_string()),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+        let all = texts.join("\n");
+        assert!(all.contains("file.bin → /srv/file.bin"), "{all}");
+        assert!(all.contains("file.bin → C:/Downloads/file.bin"), "{all}");
+        assert!(all.contains("25%"), "{all}");
+        assert!(all.contains("2.0 MB / 8.0 MB · 512.0 KB/s"), "{all}");
+        assert!(all.contains("1.0 MB / 4.0 MB · 256.0 KB/s"), "{all}");
     }
 
     #[test]

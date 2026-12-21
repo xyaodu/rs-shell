@@ -8,7 +8,7 @@
 <p align="center"><b>Pure-Rust native SSH / SFTP terminal · native, auditable AI Agent</b></p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.0.2-blue.svg" alt="version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.1.0-blue.svg" alt="version"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2021-orange.svg?logo=rust" alt="Rust"></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="license"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2F%20macOS%20Universal-lightgrey.svg" alt="platform">
@@ -25,6 +25,7 @@ rs-shell is a desktop SSH / SFTP terminal and operations workbench written from 
 - **🦀 Rust-native**: `russh` + `russh-sftp` + `vt100` + `tokio` + `eframe/egui` — a fully native implementation from the protocol stack to the interface, carrying no browser engine or Node.js runtime.
 - **🤖 The Agent lives in the terminal**: OpenAI-compatible, tool calling, streaming output, context compaction; commands actually go into the SSH terminal you selected.
 - **🔐 Permissions enforced in Rust / the UI**: per-action approval, high-risk skills quarantined, credentials encrypted with Windows DPAPI / macOS Keychain.
+- **📁 SFTP file transfer**: tree browsing, drag-and-drop uploads, downloads to the default folder, with live upload/download percentage, size, and speed.
 - **📦 Dual-platform distribution**: a Windows x64 portable zip plus a macOS Universal `.app` (Apple Silicon + Intel, arm64 + x86_64).
 
 ## Quick Start
@@ -43,6 +44,8 @@ After building, run: Windows `.\target\release\rs-shell.exe`, macOS `./target/re
 
 > **Windows**: 10/11 x64 + a stable Rust toolchain (verified on 1.100.1); GNU targets need `gcc` and `dlltool` on `PATH`. The `.\scripts\cargo.ps1` wrapper auto-detects the Rust / MinGW paths.
 >
+> **Windows VM / RDP**: if double-clicking `rs-shell.exe` does nothing, the VM or remote session usually lacks a sufficient OpenGL version; use the Windows `-cloud` package from Releases (bundled Mesa3D software OpenGL). See [Windows cloud-host / RDP startup notes](docs/windows-cloud-startup.md).
+>
 > **macOS**: download the `.dmg` / `.zip` package. It is ad-hoc signed and not notarized; on first launch, if the system blocks it, allow it in "System Settings → Privacy & Security".
 
 ## Quick Tips
@@ -59,6 +62,7 @@ Permissions are enforced by Rust / the UI, not by prompts; the terminal is View-
 
 - Local configuration: Windows `%APPDATA%\rs-shell\config.json`, macOS `~/Library/Application Support/rs-shell/config.json`; approval records in `approvals.json`.
 - Credentials: on Windows they are encrypted with DPAPI into `secrets.json`; on macOS they are stored in the system Keychain, and `secrets.json` keeps only a random index into the Keychain entries.
+- Downloads: SFTP downloads go to the `rs-shell` folder on your Desktop by default (created on first launch). Change it under Settings → Window & layout → SFTP & layout → Download folder; leave the field empty to restore the default.
 - Upgrade compatibility: on case-sensitive filesystems, if the new `rs-shell/config.json` does not exist yet but a legacy `RS-shell/config.json` does, the app falls back to the legacy directory. If both exist, the new directory wins; the old one is not merged or deleted. The `RS_SHELL_CONFIG_DIR` / `RS_SHELL_AI_KEY` environment variable names remain unchanged.
 
 ## Development & Contributing
@@ -71,5 +75,5 @@ Permissions are enforced by Rust / the UI, not by prompts; the terminal is View-
 
 ## Documentation and License
 
-- [Changelog](CHANGELOG.md) · [v1.0.2 release notes](docs/release-notes-v1.0.2.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
+- [Changelog](CHANGELOG.md) · [v1.1.0 release notes](docs/release-notes-v1.1.0.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 - License: dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

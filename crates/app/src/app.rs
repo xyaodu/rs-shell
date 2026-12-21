@@ -680,6 +680,9 @@ struct ProfileEditor {
     username: String,
     auth_kind: usize,
     key_path: String,
+    password: String,
+    passphrase: String,
+    reveal_secret: bool,
     group: String,
     note: String,
     known_host_key: Option<String>,
@@ -691,11 +694,34 @@ struct ProfileEditor {
 }
 
 impl ProfileEditor {
-    fn from_profile(profile: &ServerProfile) -> Self {
+    fn from_profile(profile: &ServerProfile, secret_store: &credentials::SecretStore) -> Self {
         let (auth_kind, key_path) = match &profile.auth {
             AuthMethod::Password => (0, String::new()),
             AuthMethod::PrivateKey { path } => (1, path.clone()),
         };
+        let mut password = String::new();
+        let mut passphrase = String::new();
+        let mut error: Option<String> = None;
+        let loaded = match &profile.auth {
+            AuthMethod::Password => secret_store
+                .password_for(&profile.id)
+                .map(|saved| password = saved.unwrap_or_default()),
+            AuthMethod::PrivateKey { .. } => secret_store
+                .passphrase_for(&profile.id)
+                .map(|saved| passphrase = saved.unwrap_or_default()),
+        };
+        if let Err(issue) = loaded {
+            eprintln!(
+                "无法解密连接 {} 的已保存凭据：{issue}",
+                profile.id
+            );
+            let prefix = if ui_en() {
+                "Saved credentials could not be decrypted (they may be from another user or machine). Please enter them again."
+            } else {
+                "已保存的凭据无法解密（可能来自其他用户或机器），请重新输入。"
+            };
+            error = Some(format!("{prefix} {issue}"));
+        }
         Self {
             id: profile.id.clone(),
             is_new: false,
@@ -705,11 +731,14 @@ impl ProfileEditor {
             username: profile.username.clone(),
             auth_kind,
             key_path,
+            password,
+            passphrase,
+            reveal_secret: false,
             group: profile.group.clone(),
             note: profile.note.clone(),
             known_host_key: profile.known_host_key.clone(),
             last_connected_at: profile.last_connected_at,
-            error: None,
+            error,
             test_running: false,
             test_ok: None,
             test_message: None,
@@ -726,6 +755,9 @@ impl ProfileEditor {
             username: "root".into(),
             auth_kind: 0,
             key_path: String::new(),
+            password: String::new(),
+            passphrase: String::new(),
+            reveal_secret: false,
             group: String::new(),
             note: String::new(),
             known_host_key: None,
@@ -992,6 +1024,39 @@ fn model_choices_for(ai: &AiSettings) -> Vec<String> {
         normalized.insert(0, current.to_string());
     }
     normalized
+}
+
+/// Make a fetched model the current model and keep it available in the AI
+/// panel's quick choices. Checking a fetched model uses the same path as
+/// clicking its name, so the field above always reflects the selection.
+fn select_fetched_model(ai: &mut AiSettings, model: &str) {
+    ai.model = model.to_string();
+    let selected = ai.model_choices.get_or_insert_with(Vec::new);
+    if !selected.iter().any(|item| item == model) {
+        selected.push(model.to_string());
+    }
+}
+
+fn set_fetched_model_choice(ai: &mut AiSettings, model: &str, checked: bool) {
+    if checked {
+        select_fetched_model(ai, model);
+    } else if let Some(selected) = ai.model_choices.as_mut() {
+        selected.retain(|item| item != model);
+    }
+}
+
+fn select_all_fetched_models(ai: &mut AiSettings, models: &[String]) {
+    let selected = ai.model_choices.get_or_insert_with(Vec::new);
+    for model in models {
+        if !selected.iter().any(|item| item == model) {
+            selected.push(model.clone());
+        }
+    }
+    // Selecting every fetched model should also move a stale preset default
+    // into the fetched catalogue's first entry. Keep an existing in-list choice.
+    if !models.is_empty() && !models.iter().any(|model| model == &ai.model) {
+        ai.model = models[0].clone();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1446,6 +1511,7 @@ pub struct App {
     /// stays a live navigation rail).
     calm_nav_hits: Vec<(u8, Rect)>,
     confirm_delete: Option<String>,
+    confirm_delete_folder: Option<String>,
 
     ai: AiPanel,
     selection_popup: Option<SelectionPopup>,
@@ -1478,6 +1544,7 @@ pub struct App {
     /// grouping and drag-and-drop workflows.
     connection_manager_legacy: bool,
     calm_host_group: String,
+    calm_folder_collapsed: HashSet<String>,
     show_ai: bool,
     show_artifacts: bool,
     artifacts: Vec<ArtifactEntry>,
@@ -1641,6 +1708,7 @@ impl App {
             palette_focus_pending: false,
             calm_nav_hits: Vec::new(),
             confirm_delete: None,
+            confirm_delete_folder: None,
             ai: {
                 let mut ai = AiPanel::new(initial_mode);
                 ai.items = initial_items;
@@ -1664,6 +1732,7 @@ impl App {
             tunnel_editor: None,
             connection_manager_legacy: false,
             calm_host_group: String::new(),
+            calm_folder_collapsed: HashSet::new(),
             show_ai,
             show_artifacts,
             artifacts,
@@ -1714,6 +1783,17 @@ impl App {
             applied_terminal_font,
             toast: None,
         };
+        // Make the default download folder ready before the first transfer.
+        // Failures are non-fatal: download/open-folder paths retry the
+        // creation and report a clear error if the folder is unavailable.
+        let initial_download_dir = app.cfg.ui.download_dir_or_default();
+        if let Err(error) = std::fs::create_dir_all(&initial_download_dir) {
+            eprintln!(
+                "无法创建下载目录 {}：{error}",
+                initial_download_dir.display()
+            );
+        }
+        app.prune_closed_terminal_targets();
         app.start_agent(false);
         app
     }
@@ -2707,6 +2787,35 @@ impl App {
         choices
     }
 
+    /// Drop Agent target references whose terminal tab is gone. Targets for a
+    /// still-open but disconnected tab stay selected so the user can reconnect
+    /// without re-picking them; closing the tab, however, must update the
+    /// picker immediately instead of waiting for a manual "clear".
+    fn prune_closed_terminal_targets(&mut self) {
+        let open_tabs: Vec<(u64, String, bool)> = self
+            .tabs
+            .iter()
+            .map(|tab| (tab.id, tab.endpoint.clone(), tab.sftp_only))
+            .collect();
+        let mut changed = false;
+        for session in &mut self.sessions {
+            let before = session.terminal_targets.len();
+            session.terminal_targets.retain(|target| {
+                open_tabs.iter().any(|(tab_id, endpoint, sftp_only)| {
+                    target.tab_id == *tab_id
+                        && target.endpoint == *endpoint
+                        && !*sftp_only
+                })
+            });
+            if session.terminal_targets.len() != before {
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_sessions();
+        }
+    }
+
     fn tool_session_info(&self) -> Value {
         let terminal_permission = TerminalPermission::from_config(
             self.cfg.agent.mode,
@@ -3428,6 +3537,7 @@ impl App {
             || self.show_approval_log
             || self.palette_open
             || self.confirm_delete.is_some()
+            || self.confirm_delete_folder.is_some()
             || !self.pending_approvals.is_empty()
             || self.tabs.iter().any(|tab| tab.files.editor_open())
     }
@@ -3914,6 +4024,22 @@ impl App {
     }
 
     fn begin_connect_with(&mut self, profile: ServerProfile, sftp_only: bool) {
+        self.begin_connect_with_options(profile, sftp_only, false);
+    }
+
+    /// Duplicate a terminal tab for the same connection. When a credential is
+    /// already encrypted in the vault, connect immediately; otherwise fall back
+    /// to the normal credential prompt.
+    fn duplicate_connection_tab(&mut self, profile: ServerProfile, sftp_only: bool) {
+        self.begin_connect_with_options(profile, sftp_only, true);
+    }
+
+    fn begin_connect_with_options(
+        &mut self,
+        profile: ServerProfile,
+        sftp_only: bool,
+        connect_if_saved: bool,
+    ) {
         let mut password = String::new();
         let mut passphrase = String::new();
         let mut decrypt_failed = false;
@@ -3936,24 +4062,36 @@ impl App {
             },
         }
         let saved_password_loaded = !password.is_empty() || !passphrase.is_empty();
-        self.connect = Some(ConnectPrompt {
+        let error = if decrypt_failed {
+            Some(if ui_en() {
+                "Saved credentials could not be decrypted (they may be from another user or machine). Please enter them again.".to_string()
+            } else {
+                "已保存的凭据无法解密（可能来自其他用户或机器），请重新输入。".to_string()
+            })
+        } else {
+            None
+        };
+        let prompt = ConnectPrompt {
             profile,
             sftp_only,
             password,
             passphrase,
-            error: if decrypt_failed {
-                Some(if ui_en() {
-                    "Saved credentials could not be decrypted (they may be from another user or machine). Please enter them again.".to_string()
-                } else {
-                    "已保存的凭据无法解密（可能来自其他用户或机器），请重新输入。".to_string()
-                })
-            } else {
-                None
-            },
+            error,
             reveal: false,
             saved_password_loaded,
             save_password: true,
-        });
+        };
+        if connect_if_saved && saved_password_loaded && !decrypt_failed {
+            match self.start_connect(prompt) {
+                Ok(()) => {}
+                Err((mut prompt, error)) => {
+                    prompt.error = Some(error);
+                    self.connect = Some(prompt);
+                }
+            }
+        } else {
+            self.connect = Some(prompt);
+        }
     }
 
     fn start_connect(&mut self, prompt: ConnectPrompt) -> Result<(), (ConnectPrompt, String)> {
@@ -4069,6 +4207,7 @@ impl App {
         if self.tabs.is_empty() {
             self.active = 0;
         }
+        self.prune_closed_terminal_targets();
     }
 
     fn close_other_tabs(&mut self, index: usize) {
@@ -4437,8 +4576,12 @@ impl App {
                                 .clicked()
                             {
                                 if let Some(tab) = self.tabs.get_mut(self.active) {
-                                    tab.show_sftp_dock = !tab.show_sftp_dock;
-                                    self.cfg.ui.sftp_dock_open = tab.show_sftp_dock;
+                                    let next = !tab.show_sftp_dock;
+                                    tab.show_sftp_dock = next;
+                                    if next {
+                                        pending_view = Some(MainView::Terminal);
+                                    }
+                                    self.cfg.ui.sftp_dock_open = next;
                                 }
                                 self.save_config();
                                 ui.close_menu();
@@ -4876,6 +5019,9 @@ impl App {
         let mut pending_manager = false;
         let mut pending_split_toggle = false;
         let mut pending_toast: Option<String> = None;
+        let mut pending_duplicate: Option<usize> = None;
+        let mut pending_reconnect: Option<usize> = None;
+        let mut pending_target_toggle: Option<String> = None;
         let has_tabs = !self.tabs.is_empty();
         let active_sftp_only = self
             .tabs
@@ -4883,6 +5029,9 @@ impl App {
             .map(|tab| tab.sftp_only)
             .unwrap_or(false);
         let manager_open = self.show_connections;
+        let terminal_targets_locked = self.ai.busy
+            || !self.pending_approvals.is_empty()
+            || !self.pending_exec.is_empty();
 
         egui::TopBottomPanel::top("tabstrip")
             .exact_height(38.0)
@@ -4928,6 +5077,16 @@ impl App {
                                             for (index, tab) in self.tabs.iter().enumerate() {
                                                 let active = index == self.active;
                                                 let endpoint = tab.endpoint.clone();
+                                                let target_term_id = terminal_term_id(tab.id);
+                                                let target_selected = self
+                                                    .selected_terminal_targets()
+                                                    .iter()
+                                                    .any(|target| {
+                                                        target.term_id == target_term_id
+                                                    });
+                                                let target_available =
+                                                    !tab.sftp_only && tab.connected();
+                                                let can_duplicate = tab.profile_id.is_some();
                                                 let response = paint_tab(ui, tab, active);
                                                 if response.middle_clicked() {
                                                     pending_close = Some(index);
@@ -4946,6 +5105,58 @@ impl App {
                                                     }
                                                 }
                                                 response.context_menu(|ui| {
+                                                    if ui
+                                                        .add_enabled(
+                                                            can_duplicate,
+                                                            egui::Button::new(i18n::tr(
+                                                                "复制标签",
+                                                            )),
+                                                        )
+                                                        .on_hover_text(i18n::tr(
+                                                            "用同一连接再开一个终端标签",
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        pending_duplicate = Some(index);
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            can_duplicate,
+                                                            egui::Button::new(i18n::tr(
+                                                                "重新连接",
+                                                            )),
+                                                        )
+                                                        .on_hover_text(i18n::tr(
+                                                            "关闭当前标签并用同一配置重新连接",
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        pending_reconnect = Some(index);
+                                                        ui.close_menu();
+                                                    }
+                                                    if target_available || target_selected {
+                                                        let target_label = if target_selected {
+                                                            i18n::tr("取消 Agent 目标")
+                                                        } else {
+                                                            i18n::tr("设为 Agent 目标")
+                                                        };
+                                                        if ui
+                                                            .add_enabled(
+                                                                !terminal_targets_locked,
+                                                                egui::Button::new(target_label),
+                                                            )
+                                                            .on_hover_text(i18n::tr(
+                                                                "只让 Agent 操作你勾选的目标终端；可多选",
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            pending_target_toggle =
+                                                                Some(target_term_id.clone());
+                                                            ui.close_menu();
+                                                        }
+                                                    }
+                                                    ui.separator();
                                                     if ui.button(i18n::tr("关闭")).clicked() {
                                                         pending_close = Some(index);
                                                         ui.close_menu();
@@ -5032,6 +5243,52 @@ impl App {
             }
         } else if let Some(index) = pending_active {
             self.select_tab(index);
+        }
+        if let Some(index) = pending_duplicate {
+            let duplicate = self
+                .tabs
+                .get(index)
+                .map(|tab| (tab.profile_id.clone(), tab.sftp_only));
+            match duplicate {
+                Some((Some(profile_id), sftp_only)) => {
+                    if let Some(profile) = self.cfg.find(&profile_id).cloned() {
+                        self.duplicate_connection_tab(profile, sftp_only);
+                    } else {
+                        self.toast(i18n::tr("当前标签没有可复制的连接配置"));
+                    }
+                }
+                _ => self.toast(i18n::tr("当前标签没有可复制的连接配置")),
+            }
+        }
+        if let Some(index) = pending_reconnect {
+            let reconnect = self
+                .tabs
+                .get(index)
+                .map(|tab| (tab.profile_id.clone(), tab.sftp_only));
+            match reconnect {
+                Some((Some(profile_id), sftp_only)) => {
+                    if let Some(profile) = self.cfg.find(&profile_id).cloned() {
+                        self.close_tab(index);
+                        self.duplicate_connection_tab(profile, sftp_only);
+                    } else {
+                        self.toast(i18n::tr("当前标签没有可重新连接的配置"));
+                    }
+                }
+                _ => self.toast(i18n::tr("当前标签没有可重新连接的配置")),
+            }
+        }
+        if let Some(term_id) = pending_target_toggle {
+            let mut ids: Vec<String> = self
+                .selected_terminal_targets()
+                .iter()
+                .map(|target| target.term_id.clone())
+                .collect();
+            if let Some(position) = ids.iter().position(|id| id == &term_id) {
+                ids.remove(position);
+            } else {
+                ids.push(term_id);
+            }
+            self.handle_ai_action(ctx, AiAction::SetTerminalTargets(ids));
         }
         if pending_manager {
             self.show_connections = !self.show_connections;
@@ -5172,6 +5429,13 @@ impl App {
             selected_group.clear();
             self.calm_host_group.clear();
         }
+        if !selected_group.is_empty() {
+            let mut ancestor = folder_parent(&selected_group).to_string();
+            while !ancestor.is_empty() {
+                self.calm_folder_collapsed.remove(&ancestor);
+                ancestor = folder_parent(&ancestor).to_string();
+            }
+        }
         let query = self.profiles_search.trim().to_lowercase();
         let visible: Vec<usize> = all
             .iter()
@@ -5192,7 +5456,7 @@ impl App {
         let mut open_tunnels_requested = false;
         widgets::page_view(ctx, "connections", 244.0, 64.0, |ui| {
             let view_width = ui.available_width();
-            let shell_width = (view_width - 48.0).min(1140.0).max(360.0);
+            let shell_width = (view_width - 48.0).min(1240.0).max(360.0);
             let side = ((view_width - shell_width) * 0.5).max(0.0);
             ui.horizontal_top(|ui| {
                 ui.add_space(side);
@@ -5303,125 +5567,462 @@ impl App {
                         });
                     });
                     ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        if calm_host_filter_chip(ui, i18n::tr("全部"), total, selected_group.is_empty())
-                            .clicked()
-                        {
-                            choose_group = Some(String::new());
-                        }
-                        for (group, count) in &groups {
-                            let label = group.replace('/', " / ");
-                            if calm_host_filter_chip(
-                                ui,
-                                &label,
-                                *count,
-                                selected_group == *group,
-                            )
-                            .clicked()
-                            {
-                                choose_group = Some(group.clone());
-                            }
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(238.0, 38.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    let _ = search_field(ui, &mut self.profiles_search);
-                                },
-                            );
+                    let tree_width = 238.0_f32;
+                    let column_gap = 16.0_f32;
+                    let content_width = (shell_width - tree_width - column_gap).max(320.0);
+                    let content_inner_width = (content_width - 40.0).max(240.0);
+                    let body_height =
+                        (ctx.screen_rect().bottom() - ui.cursor().top() - 22.0).max(380.0);
+                    ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(tree_width);
+                            egui::Frame::none()
+                                .fill(theme::panel())
+                                .stroke(Stroke::new(1.0_f32, theme::border()))
+                                .rounding(Rounding::same(16.0))
+                                .inner_margin(Margin::symmetric(12.0, 12.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(tree_width - 24.0);
+                                    ui.set_min_height((body_height - 24.0).max(300.0));
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(i18n::tr("文件夹"))
+                                                .size(11.0)
+                                                .color(theme::text_dim()),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(
+                                                RichText::new(groups.len().to_string())
+                                                    .size(10.0)
+                                                    .color(theme::faint()),
+                                            );
+                                        });
+                                    });
+                                    ui.add_space(6.0);
+                                    let tree_row_width = ui.available_width();
+                                    if calm_folder_tree_all_row(
+                                        ui,
+                                        total,
+                                        selected_group.is_empty(),
+                                        tree_row_width,
+                                    )
+                                    .clicked()
+                                    {
+                                        choose_group = Some(String::new());
+                                    }
+                                    let mut collapsed_prefixes: Vec<String> = Vec::new();
+                                    for (group, count) in &groups {
+                                        if collapsed_prefixes
+                                            .iter()
+                                            .any(|prefix| group.starts_with(prefix))
+                                        {
+                                            continue;
+                                        }
+                                        let depth = group.matches('/').count();
+                                        let child_prefix = format!("{group}/");
+                                        let has_children = groups
+                                            .iter()
+                                            .any(|(other, _)| other.starts_with(&child_prefix));
+                                        let collapsed = self.calm_folder_collapsed.contains(group);
+                                        let (row_response, chevron_hit) = calm_folder_tree_row(
+                                            ui,
+                                            folder_name(group),
+                                            *count,
+                                            depth,
+                                            selected_group == *group,
+                                            has_children,
+                                            collapsed,
+                                            tree_row_width,
+                                        );
+                                        let row_response = row_response
+                                            .on_hover_text(group.replace('/', " / "));
+                                        if chevron_hit {
+                                            if collapsed {
+                                                self.calm_folder_collapsed.remove(group);
+                                            } else {
+                                                self.calm_folder_collapsed.insert(group.clone());
+                                            }
+                                            if !selected_group.is_empty()
+                                                && selected_group.starts_with(&child_prefix)
+                                            {
+                                                choose_group = Some(group.clone());
+                                            }
+                                        } else if row_response.clicked() {
+                                            choose_group = Some(group.clone());
+                                        }
+                                        if collapsed {
+                                            collapsed_prefixes.push(child_prefix);
+                                        }
+                                    }
+                                    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(i18n::tr(
+                                                "点击箭头展开 / 收起子文件夹",
+                                            ))
+                                            .size(9.8)
+                                            .color(theme::faint()),
+                                        );
+                                    });
+                                });
+                        });
+                        ui.add_space(column_gap);
+                        ui.vertical(|ui| {
+                            ui.set_width(content_width);
+                            egui::Frame::none()
+                                .fill(theme::panel())
+                                .stroke(Stroke::new(1.0_f32, theme::border()))
+                                .rounding(Rounding::same(16.0))
+                                .inner_margin(Margin::symmetric(20.0, 18.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(content_inner_width);
+                                    ui.set_min_height((body_height - 36.0).max(300.0));
+                                    let path_label = if selected_group.is_empty() {
+                                        i18n::tr("全部").to_string()
+                                    } else {
+                                        format!(
+                                            "{} / {}",
+                                            i18n::tr("全部"),
+                                            selected_group.replace('/', " / ")
+                                        )
+                                    };
+                                    ui.label(
+                                        RichText::new(path_label)
+                                            .size(10.2)
+                                            .color(theme::faint()),
+                                    );
+                                    ui.add_space(3.0);
+                                    let visible_online =
+                                        visible.iter().filter(|index| states[**index] == 2).count();
+                                    let heading = if selected_group.is_empty() {
+                                        i18n::tr("全部主机").to_string()
+                                    } else {
+                                        truncate_chars(folder_name(&selected_group), 28)
+                                    };
+                                    let folder_label = selected_group.replace('/', " / ");
+                                    ui.horizontal(|ui| {
+                                        let (icon_rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(30.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            icon_rect,
+                                            Rounding::same(9.0),
+                                            theme::alpha(theme::accent(), 14),
+                                        );
+                                        widgets::paint_folder(
+                                            ui.painter(),
+                                            Rect::from_center_size(
+                                                icon_rect.center(),
+                                                Vec2::new(16.0, 14.0),
+                                            ),
+                                            theme::accent(),
+                                        );
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new(heading.as_str())
+                                                .font(theme::heading_font(20.0))
+                                                .color(theme::text()),
+                                        );
+                                        ui.add_space(2.0);
+                                        let count_label = if ui_en() {
+                                            format!(
+                                                "{} hosts · {} online",
+                                                visible.len(),
+                                                visible_online
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} 台主机 · {} 台在线",
+                                                visible.len(),
+                                                visible_online
+                                            )
+                                        };
+                                        ui.label(
+                                            RichText::new(count_label)
+                                                .size(10.5)
+                                                .color(theme::muted()),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                let search_width = if content_inner_width >= 760.0
+                                                {
+                                                    230.0
+                                                } else {
+                                                    170.0
+                                                };
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(search_width, 36.0),
+                                                    Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        let _ = search_field(
+                                                            ui,
+                                                            &mut self.profiles_search,
+                                                        );
+                                                    },
+                                                );
+                                                if !selected_group.is_empty() {
+                                                    if widgets::small_button(
+                                                        ui,
+                                                        i18n::tr("删除文件夹"),
+                                                        Btn::Ghost,
+                                                    )
+                                                    .on_hover_text(i18n::tr(
+                                                        "删除文件夹；其中的连接和子文件夹会保留并移到上一级",
+                                                    ))
+                                                    .clicked()
+                                                    {
+                                                        delete_folder_requested =
+                                                            Some(selected_group.clone());
+                                                    }
+                                                    if widgets::small_button(
+                                                        ui,
+                                                        i18n::tr("重命名"),
+                                                        Btn::Ghost,
+                                                    )
+                                                    .on_hover_text(i18n::tr(
+                                                        "重命名当前文件夹；其中的连接和子文件夹会同步更新",
+                                                    ))
+                                                    .clicked()
+                                                    {
+                                                        self.manager_inline_edit =
+                                                            Some(ManagerInlineEdit::RenameFolder {
+                                                                path: selected_group.clone(),
+                                                                name: folder_name(&selected_group)
+                                                                    .to_string(),
+                                                                focus: true,
+                                                            });
+                                                        self.manager_inline_error = None;
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                    if self.manager_inline_edit.is_some() {
+                                        ui.add_space(10.0);
+                                        self.connection_folder_editor(ui);
+                                    }
+                                    ui.add_space(12.0);
+                                    ui.separator();
+                                    ui.add_space(12.0);
+                                    if visible.is_empty() {
+                                        let no_matches = !query.is_empty();
+                                        let in_folder = !selected_group.is_empty();
+                                        let (empty_title, empty_desc) = if no_matches {
+                                            (
+                                                i18n::tr("没有匹配的连接").to_string(),
+                                                if ui_en() {
+                                                    "Try another keyword, or clear the search."
+                                                        .to_string()
+                                                } else {
+                                                    "换一个关键词，或清空搜索。".to_string()
+                                                },
+                                            )
+                                        } else if in_folder {
+                                            (
+                                                if ui_en() {
+                                                    format!(
+                                                        "No connections in \"{}\"",
+                                                        folder_label
+                                                    )
+                                                } else {
+                                                    format!("「{}」里还没有连接", folder_label)
+                                                },
+                                                if ui_en() {
+                                                    "Create an SSH / SFTP connection here, or edit an existing connection into this folder."
+                                                        .to_string()
+                                                } else {
+                                                    "在这里新建 SSH / SFTP 连接，或把已有连接编辑到该文件夹。"
+                                                        .to_string()
+                                                },
+                                            )
+                                        } else {
+                                            (
+                                                i18n::tr("还没有连接").to_string(),
+                                                if ui_en() {
+                                                    "Create your first SSH host, or import an existing connections JSON."
+                                                        .to_string()
+                                                } else {
+                                                    "创建第一台 SSH 主机，或导入已有连接 JSON。"
+                                                        .to_string()
+                                                },
+                                            )
+                                        };
+                                        let empty_height = (ui.available_height() - 2.0).max(260.0);
+                                        egui::Frame::none()
+                                            .fill(theme::panel_alt())
+                                            .stroke(Stroke::new(1.0_f32, theme::soft()))
+                                            .rounding(Rounding::same(14.0))
+                                            .inner_margin(Margin::symmetric(24.0, 24.0))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.set_min_height((empty_height - 48.0).max(220.0));
+                                                ui.vertical_centered(|ui| {
+                                                    ui.add_space(
+                                                        ((empty_height - 48.0 - 258.0) * 0.42)
+                                                            .max(16.0),
+                                                    );
+                                                    let (icon_rect, _) =
+                                                        ui.allocate_exact_size(
+                                                            Vec2::splat(66.0),
+                                                            Sense::hover(),
+                                                        );
+                                                    ui.painter().rect_filled(
+                                                        icon_rect,
+                                                        Rounding::same(20.0),
+                                                        theme::alpha(theme::accent(), 13),
+                                                    );
+                                                    ui.painter().rect_stroke(
+                                                        icon_rect,
+                                                        Rounding::same(20.0),
+                                                        Stroke::new(
+                                                            1.0_f32,
+                                                            theme::alpha(theme::accent(), 24),
+                                                        ),
+                                                    );
+                                                    widgets::paint_folder(
+                                                        ui.painter(),
+                                                        Rect::from_center_size(
+                                                            icon_rect.center(),
+                                                            Vec2::new(32.0, 27.0),
+                                                        ),
+                                                        theme::accent(),
+                                                    );
+                                                    ui.add_space(14.0);
+                                                    ui.label(
+                                                        RichText::new(empty_title)
+                                                            .font(theme::heading_font(17.0))
+                                                            .color(theme::text()),
+                                                    );
+                                                    ui.add_space(5.0);
+                                                    ui.label(
+                                                        RichText::new(empty_desc)
+                                                            .size(11.2)
+                                                            .color(theme::muted()),
+                                                    );
+                                                    ui.add_space(16.0);
+                                                        if no_matches {
+                                                            if widgets::button(
+                                                                ui,
+                                                                i18n::tr("清空搜索"),
+                                                                Btn::Outline,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                self.profiles_search.clear();
+                                                            }
+                                                        } else if in_folder {
+                                                            if widgets::icon_label_button(
+                                                                ui,
+                                                                i18n::tr("新建连接"),
+                                                                Btn::Primary,
+                                                                38.0,
+                                                                12.0,
+                                                                widgets::ButtonIcon::Plus,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                new_connection = true;
+                                                            }
+                                                            ui.add_space(8.0);
+                                                            if widgets::icon_label_button(
+                                                                ui,
+                                                                i18n::tr("新建子文件夹"),
+                                                                Btn::Outline,
+                                                                38.0,
+                                                                11.5,
+                                                                widgets::ButtonIcon::Folder,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                self.manager_inline_edit = Some(
+                                                                    ManagerInlineEdit::NewFolder {
+                                                                        parent: selected_group
+                                                                            .clone(),
+                                                                        name: String::new(),
+                                                                        focus: true,
+                                                                    },
+                                                                );
+                                                                self.manager_inline_error = None;
+                                                            }
+                                                        } else {
+                                                            if widgets::icon_label_button(
+                                                                ui,
+                                                                i18n::tr("新建连接"),
+                                                                Btn::Primary,
+                                                                38.0,
+                                                                12.0,
+                                                                widgets::ButtonIcon::Plus,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                new_connection = true;
+                                                            }
+                                                            ui.add_space(8.0);
+                                                            if widgets::icon_label_button(
+                                                                ui,
+                                                                i18n::tr("导入连接"),
+                                                                Btn::Outline,
+                                                                38.0,
+                                                                11.5,
+                                                                widgets::ButtonIcon::Import,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                import_connections = true;
+                                                            }
+                                                        }
+                                                    ui.add_space(18.0);
+                                                    ui.label(
+                                                        RichText::new(if ui_en() {
+                                                            "Tip: Ctrl+Shift+T creates a connection; edit a connection to move it between folders."
+                                                        } else {
+                                                            "提示：按 Ctrl+Shift+T 新建连接；编辑连接可调整所在文件夹。"
+                                                        })
+                                                        .size(10.0)
+                                                        .color(theme::faint()),
+                                                    );
+                                                });
+                                            });
+                                    } else {
+                                        let columns = if content_inner_width >= 760.0 {
+                                            2usize
+                                        } else {
+                                            1usize
+                                        };
+                                        let gap = 13.0_f32;
+                                        let card_width = (content_inner_width
+                                            - gap * (columns.saturating_sub(1) as f32))
+                                            / columns as f32;
+                                        for chunk in visible.chunks(columns) {
+                                            ui.horizontal_top(|ui| {
+                                                for (column, index) in chunk.iter().enumerate() {
+                                                    if column > 0 {
+                                                        ui.add_space(gap);
+                                                    }
+                                                    ui.allocate_ui_with_layout(
+                                                        Vec2::new(card_width, 158.0),
+                                                        Layout::top_down(Align::Min),
+                                                        |ui| {
+                                                            calm_host_card(
+                                                                ui,
+                                                                &all[*index],
+                                                                card_width,
+                                                                states[*index],
+                                                                &mut action,
+                                                            );
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                            ui.add_space(gap);
+                                        }
+                                    }
+                                    ui.add_space(8.0);
+                                });
                         });
                     });
-                    if !selected_group.is_empty() {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(if ui_en() { format!("Current folder: {}", selected_group.replace('/', " / ")) } else { format!(
-                                    "当前文件夹：{}",
-                                    selected_group.replace('/', " / ")
-                                ) })
-                                .size(10.5)
-                                .color(theme::muted()),
-                            );
-                            if widgets::small_button(ui, i18n::tr("重命名"), Btn::Ghost)
-                                .on_hover_text(i18n::tr("重命名当前文件夹；其中的连接和子文件夹会同步更新"))
-                                .clicked()
-                            {
-                                self.manager_inline_edit =
-                                    Some(ManagerInlineEdit::RenameFolder {
-                                        path: selected_group.clone(),
-                                        name: folder_name(&selected_group).to_string(),
-                                        focus: true,
-                                    });
-                                self.manager_inline_error = None;
-                            }
-                            if widgets::small_button(ui, i18n::tr("删除文件夹"), Btn::Ghost)
-                                .on_hover_text(i18n::tr("仅可删除空文件夹；有连接或子文件夹时需先移走"))
-                                .clicked()
-                            {
-                                delete_folder_requested = Some(selected_group.clone());
-                            }
-                        });
-                    }
-                    if self.manager_inline_edit.is_some() {
-                        ui.add_space(8.0);
-                        self.connection_folder_editor(ui);
-                    }
-                    ui.add_space(18.0);
-                    if visible.is_empty() {
-                        ui.add_space(32.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new(if total == 0 {
-                                    "还没有连接"
-                                } else {
-                                    "没有匹配的连接"
-                                })
-                                .font(theme::heading_font(16.0))
-                                .color(theme::text()),
-                            );
-                            ui.add_space(5.0);
-                            ui.label(
-                                RichText::new(if total == 0 {
-                                    "点击右上角「新建连接」，添加第一台 SSH 主机。"
-                                } else {
-                                    "换一个关键词，或点击左上角「全部」清除筛选。"
-                                })
-                                .size(11.5)
-                                .color(theme::muted()),
-                            );
-                        });
-                        ui.add_space(32.0);
-                    } else {
-                        let columns = if shell_width >= 900.0 { 2usize } else { 1usize };
-                        let gap = 13.0_f32;
-                        let card_width =
-                            (shell_width - gap * (columns.saturating_sub(1) as f32)) / columns as f32;
-                        for chunk in visible.chunks(columns) {
-                            ui.horizontal_top(|ui| {
-                                for (column, index) in chunk.iter().enumerate() {
-                                    if column > 0 {
-                                        ui.add_space(gap);
-                                    }
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(card_width, 158.0),
-                                        Layout::top_down(Align::Min),
-                                        |ui| {
-                                            calm_host_card(
-                                                ui,
-                                                &all[*index],
-                                                card_width,
-                                                states[*index],
-                                                &mut action,
-                                            );
-                                        },
-                                    );
-                                }
-                            });
-                            ui.add_space(gap);
-                        }
-                    }
-                    ui.add_space(10.0);
                 });
             });
         });
@@ -5431,32 +6032,18 @@ impl App {
             self.manager_inline_error = None;
         }
         if let Some(folder) = delete_folder_requested {
-            let folders_now = all_connection_folders(&self.cfg);
-            let prefix = format!("{folder}/");
-            let has_children = folders_now.iter().any(|item| item.starts_with(&prefix));
-            let has_profiles = self.cfg.profiles.iter().any(|profile| {
-                let group = normalize_folder_path(&profile.group);
-                group == folder || group.starts_with(&prefix)
-            });
-            if has_children || has_profiles {
-                self.toast(i18n::tr("文件夹不为空，请先移走里面的连接和子文件夹"));
-            } else {
-                self.cfg.connection_folders = folders_now
-                    .into_iter()
-                    .filter(|item| item != &folder)
-                    .collect();
-                self.calm_host_group.clear();
-                self.manager_inline_edit = None;
-                self.manager_inline_error = None;
-                self.save_config();
-                self.toast(if ui_en() { format!("Deleted empty folder: {}", folder.replace('/', " / ")) } else { format!(
-                    "已删除空文件夹：{}",
-                    folder.replace('/', " / ")
-                ) });
-            }
+            self.confirm_delete_folder = Some(folder);
         }
         if new_connection {
-            self.apply_sidebar_action(ctx, SidebarAction::New);
+            let group = self.calm_host_group.clone();
+            self.apply_sidebar_action(
+                ctx,
+                if group.is_empty() {
+                    SidebarAction::New
+                } else {
+                    SidebarAction::NewInFolder(group)
+                },
+            );
         }
         if export_connections {
             self.export_connections();
@@ -5479,6 +6066,7 @@ impl App {
         let Some(mut edit) = self.manager_inline_edit.take() else {
             return;
         };
+        let parent_options: Vec<String> = all_connection_folders(&self.cfg).into_iter().collect();
         let (title, hint, submit_label) = match &edit {
             ManagerInlineEdit::NewFolder { .. } => (
                 i18n::tr("新建文件夹"),
@@ -5543,6 +6131,39 @@ impl App {
                         cancel = true;
                     }
                 });
+                if let ManagerInlineEdit::NewFolder { parent, .. } = &mut edit {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("上级文件夹")
+                                .size(10.5)
+                                .color(theme::text_dim()),
+                        );
+                        let selected_text = if parent.trim().is_empty() {
+                            i18n::tr("不加入文件夹（顶层）").to_string()
+                        } else {
+                            parent.replace('/', " / ")
+                        };
+                        let combo_width = (ui.available_width() - 8.0).max(160.0);
+                        egui::ComboBox::from_id_salt("new-folder-parent")
+                            .width(combo_width)
+                            .selected_text(selected_text)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    parent,
+                                    String::new(),
+                                    i18n::tr("不加入文件夹（顶层）"),
+                                );
+                                for folder in &parent_options {
+                                    ui.selectable_value(
+                                        parent,
+                                        folder.clone(),
+                                        folder.replace('/', " / "),
+                                    );
+                                }
+                            });
+                    });
+                }
                 if let Some(error) = &self.manager_inline_error {
                     ui.label(RichText::new(error).size(10.0).color(theme::danger()));
                 }
@@ -5553,12 +6174,7 @@ impl App {
             match edit {
                 ManagerInlineEdit::NewFolder { parent, name, .. } => {
                     let typed = name.trim().to_string();
-                    let combined = if parent.is_empty() {
-                        typed.clone()
-                    } else {
-                        format!("{parent}/{typed}")
-                    };
-                    let full = normalize_folder_path(&combined);
+                    let full = new_folder_path(&parent, &typed);
                     if typed.is_empty() || full.is_empty() || full.chars().count() > 120 {
                         self.manager_inline_error =
                             Some("请输入有效的文件夹名称（最长 120 字）".into());
@@ -6561,31 +7177,7 @@ impl App {
                             .clicked()
                         {
                             if let Some(folder) = &selected_folder {
-                                let prefix = format!("{folder}/");
-                                let has_children = all_folders_now
-                                    .iter()
-                                    .any(|path| path.starts_with(&prefix));
-                                let has_profiles = self.cfg.profiles.iter().any(|profile| {
-                                    let group = normalize_folder_path(&profile.group);
-                                    group == *folder || group.starts_with(&prefix)
-                                });
-                                if has_children || has_profiles {
-                                    self.toast(i18n::tr("文件夹不为空，请先移除里面的连接和子文件夹"));
-                                } else {
-                                    let mut folders = all_folders_now.clone();
-                                    folders.remove(folder);
-                                    self.cfg.connection_folders = folders.into_iter().collect();
-                                    self.manager_selection = None;
-                                    self.manager_folder = folder_parent(folder).to_string();
-                                    self.manager_collapsed.remove(folder);
-                                    self.manager_inline_edit = None;
-                                    self.manager_inline_error = None;
-                                    self.save_config();
-                                    self.toast(if ui_en() { format!("Deleted empty folder: {}", folder.replace('/', " / ")) } else { format!(
-                                        "已删除空文件夹：{}",
-                                        folder.replace('/', " / ")
-                                    ) });
-                                }
+                                self.confirm_delete_folder = Some(folder.clone());
                             } else if let Some(profile) = &selected_profile {
                                 action = Some(SidebarAction::Delete(profile.id.clone()));
                             }
@@ -7361,7 +7953,8 @@ impl App {
             SidebarAction::Select(id) => self.selected_profile = Some(id),
             SidebarAction::Edit(id) => {
                 if let Some(profile) = self.cfg.find(&id).cloned() {
-                    self.editor = Some(ProfileEditor::from_profile(&profile));
+                    self.editor =
+                        Some(ProfileEditor::from_profile(&profile, &self.secret_store));
                 }
             }
             SidebarAction::Connect(profile) => self.begin_connect(profile),
@@ -9567,6 +10160,7 @@ impl App {
         let commands = self.cfg.commands.clone();
         let mut next_dock_height: Option<f32> = None;
         let mut pending_host_view: Option<MainView> = None;
+        let mut pending_sftp_display: Option<bool> = None;
         let mut command_menu_action: Option<TerminalCommandMenuAction> = None;
 
         egui::CentralPanel::default()
@@ -9776,7 +10370,9 @@ impl App {
                                         ui.set_min_height(dock_height);
                                         ui.set_max_height(dock_height);
                                         let sftp = tab.sftp.as_ref();
-                                        tab.files.draw_dock(ui, sftp);
+                                        if let Some(dock) = tab.files.draw_dock(ui, sftp) {
+                                            pending_sftp_display = Some(dock);
+                                        }
                                     },
                                 );
                             }
@@ -9789,7 +10385,12 @@ impl App {
                             sftp_only_placeholder(ui, tab);
                         } else {
                             let sftp = tab.sftp.as_ref();
-                            tab.files.draw(ui, sftp);
+                            let allow_display_toggle = !tab.sftp_only;
+                            if let Some(dock) =
+                                tab.files.draw(ui, sftp, allow_display_toggle)
+                            {
+                                pending_sftp_display = Some(dock);
+                            }
                         }
                     }
                     MainView::Monitor => {
@@ -9809,6 +10410,21 @@ impl App {
 
         if let Some(view) = pending_host_view {
             self.apply_view(self.active, view);
+        }
+        if let Some(dock) = pending_sftp_display {
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.show_sftp_dock = dock;
+                tab.pane = if dock {
+                    MainView::Terminal
+                } else {
+                    MainView::Files
+                };
+                if dock {
+                    tab.terminal.request_focus();
+                }
+            }
+            self.cfg.ui.sftp_dock_open = dock;
+            self.save_config();
         }
         if let Some(text) = copy_text {
             ctx.output_mut(|output| output.copied_text = text);
@@ -10215,9 +10831,11 @@ impl App {
                     status_separator(ui);
                     let active_tab = self.tabs.get(self.active);
                     let context = match active_tab.map(|tab| tab.pane) {
-                        Some(MainView::Files) => {
-                            "SFTP · 64 KiB 分块传输 · 每 512 KiB 显示进度".to_string()
-                        }
+                        Some(MainView::Files) => if ui_en() {
+                            "SFTP · 64 KiB chunks · live upload/download progress".to_string()
+                        } else {
+                            "SFTP · 64 KiB 分块传输 · 实时上传/下载进度".to_string()
+                        },
                         Some(MainView::Monitor) => "性能监控 · 每 2 秒采样 · 只读".to_string(),
                         _ => "SSH · SFTP · 本地 Agent".to_string(),
                     };
@@ -10267,6 +10885,7 @@ impl App {
         self.settings_window(ctx);
         self.command_manager_window(ctx);
         self.confirm_window(ctx);
+        self.confirm_delete_folder_window(ctx);
         self.files_editor_window(ctx);
         self.help_window(ctx);
         self.skills_window(ctx);
@@ -10503,6 +11122,36 @@ impl App {
         }
     }
 
+    /// Persist the credentials typed in the connection editor through the
+    /// platform credential vault. The active auth method owns the secret;
+    /// the other slot is cleared so switching methods cannot leave stale
+    /// credentials behind. An empty value intentionally removes that secret.
+    fn apply_editor_credentials(
+        &mut self,
+        profile: &ServerProfile,
+        editor: &ProfileEditor,
+    ) -> Result<bool, String> {
+        let is_key = editor.auth_kind == 1;
+        let password = if is_key { "" } else { editor.password.as_str() };
+        let passphrase = if is_key {
+            editor.passphrase.as_str()
+        } else {
+            ""
+        };
+        let had_saved = self.secret_store.profiles.contains_key(&profile.id);
+        self.secret_store.store_profile_credentials(
+            &profile.id,
+            Some(password),
+            Some(passphrase),
+        )?;
+        let has_saved = self.secret_store.profiles.contains_key(&profile.id);
+        if had_saved || has_saved {
+            self.secret_store
+                .save(&self.config_path.with_file_name("secrets.json"))?;
+        }
+        Ok(has_saved)
+    }
+
     fn profile_editor_window(&mut self, ctx: &egui::Context) {
         if self.editor.is_some() && self.pending_approvals.is_empty() && escape_pressed(ctx) {
             self.editor = None;
@@ -10559,7 +11208,9 @@ impl App {
                         let options = [(0usize, i18n::tr("密码")), (1usize, i18n::tr("私钥"))];
                         widgets::segmented(ui, &mut editor.auth_kind, &options);
                         ui.label(
-                            RichText::new("连接时输入，可选加密保存")
+                            RichText::new(i18n::tr(
+                                "保存时加密存储到本机凭据库；留空则连接时再输入",
+                            ))
                                 .size(10.5)
                                 .color(theme::faint()),
                         );
@@ -10573,6 +11224,47 @@ impl App {
                                 input_width,
                                 29.0,
                                 true,
+                            );
+                        });
+                        form_row(ui, i18n::tr("私钥口令（没有则留空）"), 150.0, |ui| {
+                            ui.horizontal(|ui| {
+                                widgets::secret_input(
+                                    ui,
+                                    &mut editor.passphrase,
+                                    i18n::tr("留空则连接时再输入"),
+                                    input_width - 34.0,
+                                    29.0,
+                                    !editor.reveal_secret,
+                                );
+                                widgets::eye_toggle(ui, &mut editor.reveal_secret, 28.0);
+                            });
+                            ui.label(
+                                RichText::new(i18n::tr(
+                                    "使用本机凭据加密；不会明文写入 config.json，仅当前用户可解密。",
+                                ))
+                                .size(10.0)
+                                .color(theme::faint()),
+                            );
+                        });
+                    } else {
+                        form_row(ui, "密码", 150.0, |ui| {
+                            ui.horizontal(|ui| {
+                                widgets::secret_input(
+                                    ui,
+                                    &mut editor.password,
+                                    i18n::tr("留空则连接时再输入"),
+                                    input_width - 34.0,
+                                    29.0,
+                                    !editor.reveal_secret,
+                                );
+                                widgets::eye_toggle(ui, &mut editor.reveal_secret, 28.0);
+                            });
+                            ui.label(
+                                RichText::new(i18n::tr(
+                                    "使用本机凭据加密；不会明文写入 config.json，仅当前用户可解密。",
+                                ))
+                                .size(10.0)
+                                .color(theme::faint()),
                             );
                         });
                     }
@@ -10708,17 +11400,29 @@ impl App {
         if save {
             match editor.to_profile() {
                 Ok(profile) => {
-                    if editor.is_new {
-                        self.cfg.profiles.push(profile.clone());
-                    } else if let Some(existing) = self.cfg.find_mut(&profile.id) {
-                        *existing = profile.clone();
+                    match self.apply_editor_credentials(&profile, &editor) {
+                        Ok(credentials_saved) => {
+                            if editor.is_new {
+                                self.cfg.profiles.push(profile.clone());
+                            } else if let Some(existing) = self.cfg.find_mut(&profile.id) {
+                                *existing = profile.clone();
+                            }
+                            self.selected_profile = Some(profile.id);
+                            self.cfg.connection_folders =
+                                all_connection_folders(&self.cfg).into_iter().collect();
+                            self.save_config();
+                            self.toast(if credentials_saved {
+                                i18n::tr("连接已保存，凭据已加密保存")
+                            } else {
+                                i18n::tr("连接已保存")
+                            });
+                            self.editor = None;
+                        }
+                        Err(error) => {
+                            editor.error = Some(error);
+                            self.editor = Some(editor);
+                        }
                     }
-                    self.selected_profile = Some(profile.id);
-                    self.cfg.connection_folders =
-                        all_connection_folders(&self.cfg).into_iter().collect();
-                    self.save_config();
-                    self.toast(i18n::tr("连接已保存"));
-                    self.editor = None;
                 }
                 Err(error) => {
                     editor.error = Some(error);
@@ -11657,20 +12361,19 @@ impl App {
                                                     )
                                                     .clicked()
                                                     {
-                                                        let selected = draft
-                                                            .ai
-                                                            .model_choices
-                                                            .get_or_insert_with(Vec::new);
                                                         if all_selected {
-                                                            selected.retain(|model| {
-                                                                !models.contains(model)
-                                                            });
-                                                        } else {
-                                                            for model in models {
-                                                                if !selected.contains(model) {
-                                                                    selected.push(model.clone());
-                                                                }
+                                                            if let Some(selected) =
+                                                                draft.ai.model_choices.as_mut()
+                                                            {
+                                                                selected.retain(|model| {
+                                                                    !models.contains(model)
+                                                                });
                                                             }
+                                                        } else {
+                                                            select_all_fetched_models(
+                                                                &mut draft.ai,
+                                                                models,
+                                                            );
                                                         }
                                                     }
                                                 },
@@ -11702,18 +12405,11 @@ impl App {
                                                                     .checkbox(&mut checked, "")
                                                                     .changed()
                                                                 {
-                                                                    let selected = draft
-                                                                        .ai
-                                                                        .model_choices
-                                                                        .get_or_insert_with(Vec::new);
-                                                                    if checked {
-                                                                        if !selected.contains(model)
-                                                                        {
-                                                                            selected.push(model.clone());
-                                                                        }
-                                                                    } else {
-                                                                        selected.retain(|item| item != model);
-                                                                    }
+                                                                    set_fetched_model_choice(
+                                                                        &mut draft.ai,
+                                                                        model,
+                                                                        checked,
+                                                                    );
                                                                 }
                                                                 let is_current =
                                                                     draft.ai.model.trim() == model;
@@ -11726,16 +12422,10 @@ impl App {
                                                                         "点击设为当前模型：{model}"
                                                                     ) });
                                                                 if response.clicked() {
-                                                                    draft.ai.model = model.clone();
-                                                                    let selected = draft
-                                                                        .ai
-                                                                        .model_choices
-                                                                        .get_or_insert_with(
-                                                                            Vec::new,
-                                                                        );
-                                                                    if !selected.contains(model) {
-                                                                        selected.push(model.clone());
-                                                                    }
+                                                                    select_fetched_model(
+                                                                        &mut draft.ai,
+                                                                        model,
+                                                                    );
                                                                 }
                                                                 if is_current {
                                                                     ui.label(
@@ -11751,7 +12441,7 @@ impl App {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(
-                                                    "点击模型名称设为当前模型；勾选一个或多个加入 AI 面板的快捷选择，也可全部选择。保存并应用后生效。",
+                                                    "点击模型名称或勾选模型即可设为当前模型并填入上方；勾选多个会加入 AI 面板快捷选择，也可全部选择。保存并应用后生效。",
                                                 )
                                                 .size(10.0)
                                                 .color(theme::faint()),
@@ -12299,7 +12989,7 @@ impl App {
                                 widgets::text_input(
                                     ui,
                                     &mut dir,
-                                    i18n::tr("留空则使用 Downloads/rs-shell"),
+                                    i18n::tr("留空则使用桌面上的 rs-shell 文件夹"),
                                     width,
                                     27.0,
                                     false,
@@ -12772,6 +13462,166 @@ impl App {
             }
         } else if cancel {
             self.confirm_delete = None;
+        }
+    }
+
+    fn confirm_delete_folder_window(&mut self, ctx: &egui::Context) {
+        if self.confirm_delete_folder.is_some()
+            && self.pending_approvals.is_empty()
+            && escape_pressed(ctx)
+        {
+            self.confirm_delete_folder = None;
+            return;
+        }
+        let Some(folder) = self.confirm_delete_folder.clone() else {
+            return;
+        };
+        let folders_now = all_connection_folders(&self.cfg);
+        if !folders_now.contains(&folder) {
+            self.confirm_delete_folder = None;
+            return;
+        }
+        let old_prefix = format!("{folder}/");
+        let child_folders = folders_now
+            .iter()
+            .filter(|path| path.starts_with(&old_prefix))
+            .count();
+        let profiles = self
+            .cfg
+            .profiles
+            .iter()
+            .filter(|profile| {
+                let group = normalize_folder_path(&profile.group);
+                group == folder || group.starts_with(&old_prefix)
+            })
+            .count();
+        let parent = folder_parent(&folder).to_string();
+        let parent_label = if parent.is_empty() {
+            i18n::tr("全部（顶层）").to_string()
+        } else {
+            parent.replace('/', " / ")
+        };
+        let folder_label = folder.replace('/', " / ");
+        let mut cancel = false;
+        let mut confirmed = false;
+        let width = 450.0;
+        widgets::modal(ctx, "confirm-delete-folder", width, |ui| {
+            if modal_header(ui, i18n::tr("删除文件夹"), None, width) {
+                cancel = true;
+            }
+            egui::Frame::none()
+                .inner_margin(Margin::symmetric(16.0, 14.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let message = if profiles == 0 && child_folders == 0 {
+                        if ui_en() {
+                            format!(
+                                "Delete folder \"{folder_label}\"? It is empty; this cannot be undone."
+                            )
+                        } else {
+                            format!("确定删除空文件夹「{folder_label}」？删除后不可恢复。")
+                        }
+                    } else if ui_en() {
+                        let kept = match (profiles, child_folders) {
+                            (0, folders) => format!("Its {folders} subfolder(s)"),
+                            (profiles, 0) => format!("Its {profiles} connection(s)"),
+                            (profiles, folders) => format!(
+                                "Its {profiles} connection(s) and {folders} subfolder(s)"
+                            ),
+                        };
+                        format!(
+                            "Delete folder \"{folder_label}\"? {kept} will be kept and moved to \"{parent_label}\". No connections will be deleted."
+                        )
+                    } else {
+                        let kept = match (profiles, child_folders) {
+                            (0, folders) => format!("其中的 {folders} 个子文件夹"),
+                            (profiles, 0) => format!("其中的 {profiles} 个连接"),
+                            (profiles, folders) => {
+                                format!("其中的 {profiles} 个连接和 {folders} 个子文件夹")
+                            }
+                        };
+                        format!(
+                            "确定删除文件夹「{folder_label}」？{kept}不会被删除，会移到「{parent_label}」。"
+                        )
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(message).size(12.5).color(theme::text()))
+                            .wrap(),
+                    );
+                });
+            modal_footer(ui, width, |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::small_button(ui, i18n::tr("删除文件夹"), Btn::Danger)
+                            .clicked()
+                        {
+                            confirmed = true;
+                        }
+                        if widgets::small_button(ui, i18n::tr("取消"), Btn::Ghost).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        });
+        if confirmed {
+            let Some((moved_profiles, moved_folders)) =
+                delete_folder_preserving_contents(&mut self.cfg, &folder)
+            else {
+                self.confirm_delete_folder = None;
+                return;
+            };
+            let parent = folder_parent(&folder).to_string();
+            let old_prefix = format!("{folder}/");
+            if self.calm_host_group == folder || self.calm_host_group.starts_with(&old_prefix) {
+                self.calm_host_group = parent.clone();
+            }
+            if self.manager_folder == folder || self.manager_folder.starts_with(&old_prefix) {
+                let next_manager_folder =
+                    if let Some(rest) = self.manager_folder.strip_prefix(&old_prefix) {
+                        join_folder_path(&parent, rest)
+                    } else {
+                        parent.clone()
+                    };
+                self.manager_folder = next_manager_folder;
+            }
+            if matches!(
+                &self.manager_selection,
+                Some(ManagerSelection::Folder(path))
+                    if path == &folder || path.starts_with(&old_prefix)
+            ) {
+                self.manager_selection = None;
+            }
+            self.manager_collapsed
+                .retain(|path| path != &folder && !path.starts_with(&old_prefix));
+            self.calm_folder_collapsed
+                .retain(|path| path != &folder && !path.starts_with(&old_prefix));
+            self.manager_inline_edit = None;
+            self.manager_inline_error = None;
+            self.confirm_delete_folder = None;
+            self.save_config();
+            let parent_label = if parent.is_empty() {
+                i18n::tr("全部（顶层）").to_string()
+            } else {
+                parent.replace('/', " / ")
+            };
+            self.toast(if moved_profiles == 0 && moved_folders == 0 {
+                if ui_en() {
+                    format!("Deleted empty folder: {}", folder.replace('/', " / "))
+                } else {
+                    format!("已删除空文件夹：{}", folder.replace('/', " / "))
+                }
+            } else if ui_en() {
+                format!(
+                    "Folder deleted; {moved_profiles} connection(s) and {moved_folders} subfolder(s) moved to {parent_label}"
+                )
+            } else {
+                format!(
+                    "已删除文件夹；{moved_profiles} 个连接、{moved_folders} 个子文件夹已移到「{parent_label}」"
+                )
+            });
+        } else if cancel {
+            self.confirm_delete_folder = None;
         }
     }
 
@@ -15339,7 +16189,7 @@ impl App {
                     ("连接列表 · 卡片", "连接 / 仅 SFTP / 编辑 / 删除；编辑中可设置文件夹"),
                     (
                         "连接列表 · 文件夹筛选",
-                        "点击文件夹标签筛选该文件夹的连接；选中后可重命名或删除空文件夹",
+                        "点击左侧文件夹树按层级筛选；箭头可展开/收起子文件夹，选中后可重命名或删除文件夹",
                     ),
                     (
                         "连接列表 · 新建文件夹",
@@ -15350,12 +16200,12 @@ impl App {
                         "标签条右上角「分屏」或视图菜单：同屏显示全部 SSH 终端，点击任一终端切换输入焦点",
                     ),
                     ("鼠标中键", "关闭标签"),
-                    ("右键标签", "关闭 / 关闭其他 / 关闭右侧 / 关闭全部"),
+                    ("右键标签", "复制标签 / 重新连接 / 设为或取消 Agent 目标 / 关闭其他标签 / 关闭右侧 / 关闭全部"),
                     ("Esc", "关闭连接列表或弹窗（审批弹窗中为拒绝）"),
                     ("AI 面板边界", "拖动调整 AI 面板宽度（会记住）"),
                     (
                         "SFTP 面板开关",
-                        "标签条右上角：SSH 连接自动建立 SFTP，可随时收起 / 展开",
+                        "SFTP 工具栏「显示」可在独立文件页与终端下方之间切换；也可从标签条菜单收起 / 展开",
                     ),
                     (
                         "顶部 连接 / 性能 / AI",
@@ -15405,7 +16255,7 @@ impl App {
                     ),
                     (
                         "目标终端（AI 面板顶部）",
-                        "开：Agent 可读取当前终端屏幕输出作为过程反馈；关：拒绝读取终端屏幕",
+                        "点击「目标终端」勾选一台或多台已连接终端；也可右键终端标签切换。Agent 只能操作已选目标；运行期间锁定，未指明具体目标时会先向你确认",
                     ),
                     (
                         "技能中心（顶部「技能」）",
@@ -15844,6 +16694,7 @@ impl App {
             || self.show_conversation_picker
             || self.palette_open
             || self.confirm_delete.is_some()
+            || self.confirm_delete_folder.is_some()
             || !self.pending_approvals.is_empty()
             || self.tabs.iter().any(|tab| tab.files.editor_open())
     }
@@ -16509,44 +17360,150 @@ fn settings_side_tab(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn calm_host_filter_chip(
+fn calm_folder_tree_all_row(
     ui: &mut Ui,
-    label: &str,
     count: usize,
-    active: bool,
+    selected: bool,
+    width: f32,
 ) -> egui::Response {
-    let font = FontId::proportional(11.5);
-    let text = format!("{label} {count}");
-    let text_width = ui.fonts(|fonts| {
-        fonts
-            .layout_no_wrap(text.clone(), font.clone(), theme::text())
-            .size()
-            .x
-    });
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(text_width + 22.0, 28.0), Sense::click());
-    if active {
-        let fill = if theme::is_light() {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    let hovered = response.hovered();
+    if selected {
+        ui.painter().rect_filled(
+            rect.shrink2(Vec2::new(0.0, 1.0)),
+            Rounding::same(8.0),
+            theme::alpha(theme::accent(), 24),
+        );
+        ui.painter().rect_stroke(
+            rect.shrink2(Vec2::new(0.0, 1.0)),
+            Rounding::same(8.0),
+            Stroke::new(1.0_f32, theme::alpha(theme::accent(), 55)),
+        );
+    } else if hovered {
+        ui.painter().rect_filled(
+            rect.shrink2(Vec2::new(0.0, 1.0)),
+            Rounding::same(8.0),
+            theme::hover_bg(),
+        );
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        i18n::tr("全部"),
+        FontId::proportional(11.8),
+        if selected {
             theme::text()
         } else {
-            theme::accent_bright()
-        };
-        ui.painter().rect_filled(rect, Rounding::same(8.0), fill);
-    } else if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, Rounding::same(8.0), theme::hover_bg());
-    }
-    let color = if active {
-        if theme::is_light() {
-            theme::panel()
-        } else {
-            theme::on_accent()
-        }
+            theme::text_soft()
+        },
+    );
+    ui.painter().text(
+        Pos2::new(rect.right() - 8.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        count.to_string(),
+        FontId::proportional(9.4),
+        theme::faint(),
+    );
+    if hovered {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
-        theme::muted()
+        response
+    }
+}
+
+fn calm_folder_tree_row(
+    ui: &mut Ui,
+    name: &str,
+    count: usize,
+    depth: usize,
+    selected: bool,
+    has_children: bool,
+    collapsed: bool,
+    width: f32,
+) -> (egui::Response, bool) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    let hovered = response.hovered();
+    if selected {
+        ui.painter().rect_filled(
+            rect.shrink2(Vec2::new(0.0, 1.0)),
+            Rounding::same(8.0),
+            theme::alpha(theme::accent(), 24),
+        );
+        ui.painter().rect_stroke(
+            rect.shrink2(Vec2::new(0.0, 1.0)),
+            Rounding::same(8.0),
+            Stroke::new(1.0_f32, theme::alpha(theme::accent(), 55)),
+        );
+    } else if hovered {
+        ui.painter().rect_filled(
+            rect.shrink2(Vec2::new(0.0, 1.0)),
+            Rounding::same(8.0),
+            theme::hover_bg(),
+        );
+    }
+    let indent = rect.left() + 6.0 + depth.min(8) as f32 * 16.0;
+    let center_y = rect.center().y;
+    if has_children {
+        widgets::paint_triangle(
+            ui.painter(),
+            Pos2::new(indent + 4.0, center_y),
+            3.0,
+            !collapsed,
+            if selected {
+                theme::accent_text()
+            } else {
+                theme::muted()
+            },
+        );
+    }
+    widgets::paint_folder(
+        ui.painter(),
+        Rect::from_min_size(
+            Pos2::new(indent + 15.0, center_y - 5.5),
+            Vec2::new(14.0, 12.0),
+        ),
+        if selected {
+            theme::accent_text()
+        } else {
+            theme::accent()
+        },
+    );
+    let name_x = indent + 35.0;
+    let name_clip = Rect::from_min_max(
+        Pos2::new(name_x, rect.top()),
+        Pos2::new(rect.right() - 36.0, rect.bottom()),
+    );
+    ui.painter().with_clip_rect(name_clip).text(
+        Pos2::new(name_x, center_y),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::proportional(11.8),
+        if selected {
+            theme::text()
+        } else {
+            theme::text_soft()
+        },
+    );
+    ui.painter().text(
+        Pos2::new(rect.right() - 8.0, center_y),
+        Align2::RIGHT_CENTER,
+        count.to_string(),
+        FontId::proportional(9.4),
+        theme::faint(),
+    );
+    let chevron_hit = response.clicked()
+        && has_children
+        && ui
+            .ctx()
+            .pointer_interact_pos()
+            .map(|pos| pos.x <= indent + 18.0)
+            .unwrap_or(false);
+    let response = if hovered {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
     };
-    ui.painter()
-        .text(rect.center(), Align2::CENTER_CENTER, text, font, color);
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    (response, chevron_hit)
 }
 
 fn calm_host_card(
@@ -17381,6 +18338,78 @@ fn folder_parent(path: &str) -> &str {
 
 fn folder_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+fn new_folder_path(parent: &str, name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        return String::new();
+    }
+    let parent = normalize_folder_path(parent);
+    let combined = if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    };
+    normalize_folder_path(&combined)
+}
+
+fn join_folder_path(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+/// Delete only the folder entry while keeping every connection and child
+/// folder. Contents are promoted to the deleted folder's parent (root when it
+/// has no parent); collisions merge into the existing folder. Returns the
+/// number of moved connections and descendant folders, or `None` if the
+/// folder no longer exists.
+fn delete_folder_preserving_contents(
+    cfg: &mut AppConfig,
+    folder: &str,
+) -> Option<(usize, usize)> {
+    let folder = normalize_folder_path(folder);
+    let folders = all_connection_folders(cfg);
+    if !folders.contains(&folder) {
+        return None;
+    }
+    let old_prefix = format!("{folder}/");
+    let parent = folder_parent(&folder).to_string();
+    let mut moved_profiles = 0usize;
+    for profile in &mut cfg.profiles {
+        let group = normalize_folder_path(&profile.group);
+        if group == folder {
+            profile.group = parent.clone();
+            moved_profiles += 1;
+        } else if let Some(rest) = group.strip_prefix(&old_prefix) {
+            profile.group = join_folder_path(&parent, rest);
+            moved_profiles += 1;
+        }
+    }
+    let moved_folders = folders
+        .iter()
+        .filter(|path| path.starts_with(&old_prefix))
+        .count();
+    let mut next_folders = BTreeSet::new();
+    for path in &folders {
+        if path == &folder {
+            continue;
+        }
+        let promoted = if let Some(rest) = path.strip_prefix(&old_prefix) {
+            join_folder_path(&parent, rest)
+        } else {
+            path.clone()
+        };
+        add_folder_with_prefixes(&mut next_folders, &promoted);
+    }
+    for profile in &cfg.profiles {
+        add_folder_with_prefixes(&mut next_folders, &profile.group);
+    }
+    cfg.connection_folders = next_folders.into_iter().collect();
+    Some((moved_profiles, moved_folders))
 }
 
 fn add_folder_with_prefixes(folders: &mut BTreeSet<String>, path: &str) {
@@ -18810,6 +19839,117 @@ mod server_info_tests {
     }
 
     #[test]
+    fn connection_editor_prefills_folder_and_new_folder_accepts_optional_parent() {
+        assert_eq!(ProfileEditor::blank_in(" a/b ").group, "a/b");
+        assert_eq!(ProfileEditor::blank_in("").group, "");
+
+        // The parent comes from the selected folder (or the parent picker when
+        // creating from 全部); an empty parent means top level.
+        assert_eq!(new_folder_path("", "a"), "a");
+        assert_eq!(new_folder_path("a", "b"), "a/b");
+        assert_eq!(new_folder_path("a", "b/c"), "a/b/c");
+        assert_eq!(new_folder_path("a", "  "), "");
+        assert_eq!(new_folder_path(" a ", "/b/"), "a/b");
+    }
+
+    #[test]
+    fn connection_editor_loads_saved_credentials_for_editing() {
+        let mut profile = ServerProfile::new("lab", "127.0.0.1", "dev");
+        profile.port = 2222;
+        let mut store = credentials::SecretStore::default();
+        store
+            .store_profile_password(&profile.id, Some("unit-password"))
+            .unwrap();
+
+        let editor = ProfileEditor::from_profile(&profile, &store);
+        assert_eq!(editor.auth_kind, 0);
+        assert_eq!(editor.password, "unit-password");
+        assert_eq!(editor.passphrase, "");
+        assert!(editor.error.is_none());
+
+        let mut key_profile = profile.clone();
+        key_profile.auth = AuthMethod::PrivateKey {
+            path: "C:\\temp\\id_ed25519".into(),
+        };
+        store
+            .store_profile_passphrase(&key_profile.id, Some("unit-passphrase"))
+            .unwrap();
+        let key_editor = ProfileEditor::from_profile(&key_profile, &store);
+        assert_eq!(key_editor.auth_kind, 1);
+        assert_eq!(key_editor.key_path, "C:\\temp\\id_ed25519");
+        assert_eq!(key_editor.passphrase, "unit-passphrase");
+        assert_eq!(key_editor.password, "");
+    }
+
+    #[test]
+    fn deleting_folder_keeps_connections_and_promotes_subfolders() {
+        let mut cfg = AppConfig::default();
+        cfg.connection_folders = vec![
+            "prod".into(),
+            "prod/web".into(),
+            "prod/web/cache".into(),
+            "prod/empty".into(),
+            "staging".into(),
+        ];
+        let mut direct = ServerProfile::new("direct", "10.0.0.1", "root");
+        direct.group = "prod".into();
+        let mut web = ServerProfile::new("web", "10.0.0.2", "root");
+        web.group = "prod/web".into();
+        let mut cache = ServerProfile::new("cache", "10.0.0.3", "root");
+        cache.group = "prod/web/cache".into();
+        let mut staging = ServerProfile::new("staging", "10.0.0.4", "root");
+        staging.group = "staging".into();
+        cfg.profiles = vec![direct, web, cache, staging];
+
+        assert_eq!(delete_folder_preserving_contents(&mut cfg, "prod"), Some((3, 3)));
+        assert_eq!(cfg.profiles.len(), 4);
+        assert_eq!(cfg.profiles[0].group, "");
+        assert_eq!(cfg.profiles[1].group, "web");
+        assert_eq!(cfg.profiles[2].group, "web/cache");
+        assert_eq!(cfg.profiles[3].group, "staging");
+        let folders = all_connection_folders(&cfg);
+        assert!(!folders.contains("prod"));
+        for expected in ["web", "web/cache", "empty", "staging"] {
+            assert!(folders.contains(expected), "missing promoted folder {expected}");
+        }
+
+        // A nested folder promotes to its parent rather than to the root.
+        let mut nested = AppConfig::default();
+        nested.connection_folders = vec![
+            "a".into(),
+            "a/b".into(),
+            "a/b/c".into(),
+            "a/b/empty".into(),
+            "other".into(),
+        ];
+        let mut p1 = ServerProfile::new("p1", "10.0.0.5", "root");
+        p1.group = "a/b".into();
+        let mut p2 = ServerProfile::new("p2", "10.0.0.6", "root");
+        p2.group = "a/b/c".into();
+        let mut p3 = ServerProfile::new("p3", "10.0.0.7", "root");
+        p3.group = "a".into();
+        nested.profiles = vec![p1, p2, p3];
+        assert_eq!(
+            delete_folder_preserving_contents(&mut nested, "a/b"),
+            Some((2, 2))
+        );
+        assert_eq!(nested.profiles[0].group, "a");
+        assert_eq!(nested.profiles[1].group, "a/c");
+        assert_eq!(nested.profiles[2].group, "a");
+        let nested_folders = all_connection_folders(&nested);
+        assert!(!nested_folders.contains("a/b"));
+        assert!(nested_folders.contains("a/c"));
+        assert!(nested_folders.contains("a/empty"));
+
+        // An empty folder is removed, and a missing folder is a no-op.
+        let mut empty = AppConfig::default();
+        empty.connection_folders = vec!["empty".into()];
+        assert_eq!(delete_folder_preserving_contents(&mut empty, "empty"), Some((0, 0)));
+        assert!(empty.connection_folders.is_empty());
+        assert_eq!(delete_folder_preserving_contents(&mut empty, "missing"), None);
+    }
+
+    #[test]
     fn calm_host_tabs_keep_files_and_monitor_but_sftp_only_stays_on_files() {
         assert_eq!(main_view_for_tab(MainView::Files, false), MainView::Files);
         assert_eq!(main_view_for_tab(MainView::Monitor, false), MainView::Monitor);
@@ -18999,6 +20139,68 @@ mod server_info_tests {
         ai.model_choices = Some(Vec::new());
         ai.model = "only-manual".into();
         assert_eq!(model_choices_for(&ai), vec!["only-manual"]);
+    }
+
+    #[test]
+    fn checking_fetched_model_sets_current_model_and_quick_choice() {
+        let mut ai = AiSettings::default();
+        ai.model = "preset-default".into();
+        ai.model_choices = Some(vec!["preset-default".into()]);
+
+        set_fetched_model_choice(&mut ai, "fetched-a", true);
+        assert_eq!(ai.model, "fetched-a");
+        assert!(ai
+            .model_choices
+            .as_ref()
+            .is_some_and(|choices| choices.contains(&"fetched-a".into())));
+
+        // Unchecking removes it from the curated list but keeps the current
+        // model value; model_choices_for still exposes the active model.
+        set_fetched_model_choice(&mut ai, "fetched-a", false);
+        assert_eq!(ai.model, "fetched-a");
+        assert!(!ai
+            .model_choices
+            .as_ref()
+            .is_some_and(|choices| choices.contains(&"fetched-a".into())));
+        assert_eq!(model_choices_for(&ai)[0], "fetched-a");
+
+        // Clicking the model name uses the same helper as ticking its box.
+        select_fetched_model(&mut ai, "fetched-b");
+        assert_eq!(ai.model, "fetched-b");
+        assert!(ai
+            .model_choices
+            .as_ref()
+            .is_some_and(|choices| choices.contains(&"fetched-b".into())));
+    }
+
+    #[test]
+    fn select_all_fetched_models_moves_stale_default_but_keeps_valid_choice() {
+        let fetched = vec!["model-a".to_string(), "model-b".to_string()];
+
+        let mut stale = AiSettings::default();
+        stale.model = "preset-default".into();
+        stale.model_choices = Some(vec!["preset-default".into()]);
+        select_all_fetched_models(&mut stale, &fetched);
+        assert_eq!(stale.model, "model-a");
+        assert!(stale
+            .model_choices
+            .as_ref()
+            .is_some_and(|choices| choices.iter().any(|m| m == "model-a")));
+        assert!(stale
+            .model_choices
+            .as_ref()
+            .is_some_and(|choices| choices.iter().any(|m| m == "model-b")));
+
+        let mut chosen = AiSettings::default();
+        chosen.model = "model-b".into();
+        chosen.model_choices = Some(vec!["model-a".into(), "model-b".into()]);
+        select_all_fetched_models(&mut chosen, &fetched);
+        assert_eq!(chosen.model, "model-b");
+
+        let mut empty = AiSettings::default();
+        empty.model = "preset-default".into();
+        select_all_fetched_models(&mut empty, &[]);
+        assert_eq!(empty.model, "preset-default");
     }
 
     #[test]

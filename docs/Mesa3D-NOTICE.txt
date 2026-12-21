@@ -1,0 +1,19 @@
+Mesa3D 26.3.2 — Windows x64 MSVC build
+
+Bundled files in the cloud-host portable package:
+  opengl32.dll
+  libgallium_wgl.dll
+  dxil.dll
+
+Upstream project: https://github.com/pal1000/mesa-dist-win
+Release: https://github.com/pal1000/mesa-dist-win/releases/tag/26.3.2
+Archive: mesa3d-26.3.2-release-msvc.7z
+Archive SHA-256: c84f03ab5732298821e9d72c9d459f5301a1f1a98ce9a195f0e5fabfc8056d08
+Mesa license information: https://docs.mesa3d.org/license.html
+See the bundled Mesa-LICENSE.rst summary and the upstream `licenses/`
+directory for the licenses of the individual Mesa components.
+
+These DLLs provide the CPU-based llvmpipe OpenGL fallback for Windows VMs /
+RDP sessions without a working OpenGL 3.x driver. They are only included in
+the optional *-cloud portable package and are loaded only by applications in
+the same folder.

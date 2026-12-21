@@ -70,9 +70,32 @@ jobs:
         shell: pwsh
         run: cargo build --release -p rs-shell -j 1
 
+      - name: Prepare Mesa3D for Windows cloud-host package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $mesaVersion = '26.3.2'
+          $mesaSha256 = 'c84f03ab5732298821e9d72c9d459f5301a1f1a98ce9a195f0e5fabfc8056d08'
+          $archive = Join-Path $env:RUNNER_TEMP "mesa3d-$mesaVersion-release-msvc.7z"
+          $url = "https://github.com/pal1000/mesa-dist-win/releases/download/$mesaVersion/mesa3d-$mesaVersion-release-msvc.7z"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $mesaSha256) {
+            throw "Unexpected Mesa3D archive SHA-256: $actual"
+          }
+          $mesaRoot = Join-Path $env:RUNNER_TEMP "mesa3d-$mesaVersion"
+          New-Item -ItemType Directory -Force -Path $mesaRoot | Out-Null
+          tar.exe -xf $archive -C $mesaRoot
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract Mesa3D archive" }
+          "MESA_X64=$mesaRoot\x64" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Package Windows portable zip
         shell: pwsh
         run: ./scripts/package-windows.ps1
+
+      - name: Package Windows cloud-host portable zip (Mesa3D)
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -MesaDir $env:MESA_X64 -VariantSuffix "-cloud"
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
@@ -215,6 +238,6 @@ jobs:
             dist/*.zip \
             dist/*.dmg \
             dist/SHA256SUMS.txt \
-            --title "rs-shell ${TAG_NAME} — Windows x64 + macOS Universal" \
-            --notes-file docs/release-notes-v1.0.2.md \
+            --title "rs-shell ${TAG_NAME} — Windows x64 (portable + cloud) + macOS Universal" \
+            --notes-file docs/release-notes-v1.1.0.md \
             --latest

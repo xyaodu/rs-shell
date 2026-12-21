@@ -784,12 +784,19 @@ impl AiPanel {
                 });
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
-                    let menu = ui.menu_button(label, |ui| {
+                    let menu = ui.menu_button(format!("{label} ▾"), |ui| {
                         ui.set_min_width(330.0);
                         ui.label(RichText::new("当前对话的目标终端（可多选）").strong());
                         ui.label(
                             RichText::new(
                                 "Agent 只能读取/执行这里勾选的终端。切换界面标签页不会改变目标；新对话不自动选当前活动标签。",
+                            )
+                            .size(10.0)
+                            .color(theme::faint()),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "也可以右键终端标签，快速设为 / 取消 Agent 目标。",
                             )
                             .size(10.0)
                             .color(theme::faint()),
@@ -803,6 +810,30 @@ impl AiPanel {
                         }
                         if choices.is_empty() {
                             ui.label(i18n::tr("尚无已连接终端：请先打开 SSH 终端，再回来选择目标。"));
+                        }
+                        if !locked && !choices.is_empty() {
+                            ui.horizontal(|ui| {
+                                if widgets::small_button(ui, i18n::tr("全选已连接"), Btn::Ghost)
+                                    .clicked()
+                                {
+                                    for choice in &choices {
+                                        if choice.available
+                                            && !selected_ids.contains(&choice.term_id)
+                                        {
+                                            selected_ids.push(choice.term_id.clone());
+                                        }
+                                    }
+                                    changed = true;
+                                }
+                                if widgets::small_button(ui, i18n::tr("清空选择"), Btn::Ghost)
+                                    .clicked()
+                                    && !selected_ids.is_empty()
+                                {
+                                    selected_ids.clear();
+                                    changed = true;
+                                }
+                            });
+                            ui.separator();
                         }
                         for choice in &choices {
                             let mut on = selected_ids.contains(&choice.term_id);
@@ -826,7 +857,7 @@ impl AiPanel {
                             ui.separator();
                             ui.label(
                                 RichText::new(
-                                    "未勾选的终端对 Agent 完全不可见、不可读、不可执行；已断开的已选目标不会自动替换。",
+                                    "未勾选的终端对 Agent 完全不可见、不可读、不可执行；已断开的已选目标会保留以便重连，关闭终端标签会自动移除。",
                                 )
                                 .size(9.5)
                                 .color(theme::faint()),
@@ -932,6 +963,19 @@ impl AiPanel {
                 });
                 ui.add_space(7.0);
             });
+        if selected.is_empty() && choices.iter().any(|choice| choice.available) {
+            ui.horizontal_wrapped(|ui| {
+                let _ = widgets::dot(ui, theme::warn(), 2.0);
+                ui.label(
+                    RichText::new(i18n::tr(
+                        "有已连接终端尚未选为 Agent 目标：点击上方「目标终端」可多选。",
+                    ))
+                    .size(9.8)
+                    .color(theme::warn()),
+                );
+            });
+            ui.add_space(4.0);
+        }
         if changed {
             actions.push(AiAction::SetTerminalTargets(selected_ids));
         }
@@ -2526,7 +2570,6 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
         output,
         is_error,
         running,
-        started,
         elapsed,
         ..
     } = item
@@ -2660,7 +2703,6 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
                     } else {
                         (i18n::tr("完成"), theme::ok())
                     };
-                    let duration = elapsed.unwrap_or_else(|| started.elapsed());
                     let exit = output.as_deref().and_then(parse_exit_code);
                     let mut parts = vec![status.to_string()];
                     if let Some(exit) = exit {
@@ -2668,8 +2710,8 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
                             parts.push(format!("exit {exit}"));
                         }
                     }
-                    if !*running {
-                        parts.push(format_duration(duration));
+                    if let Some(duration) = tool_duration_label(*running, *elapsed) {
+                        parts.push(duration);
                     }
                     if name == "terminal_execute" {
                         parts.push(i18n::tr("独立 exec 通道").into());
@@ -2706,6 +2748,18 @@ fn format_duration(duration: Duration) -> String {
         format!("{secs:.1} s")
     } else {
         format!("{} m", (secs / 60.0).floor() as u64)
+    }
+}
+
+/// A tool restored from a saved session has no real elapsed duration. Never
+/// fall back to `started.elapsed()` for it: `started` is only "when this
+/// process restored the item", so a completed card would appear to keep
+/// ticking. Only freshly measured durations are shown, and never while running.
+fn tool_duration_label(running: bool, elapsed: Option<Duration>) -> Option<String> {
+    if running {
+        None
+    } else {
+        elapsed.map(format_duration)
     }
 }
 
@@ -2756,8 +2810,16 @@ fn unavailable_suffix(available: bool) -> String {
 fn target_terminal_label(selected: &[TerminalTargetChoice]) -> String {
     if selected.is_empty() {
         i18n::tr("目标终端 · 未选择").to_string()
-    } else if selected.len() == 1 {
-        format!("{}{}", i18n::tr("目标终端 · "), selected[0].term_id)
+    } else if selected.len() <= 2 {
+        format!(
+            "{}{}",
+            i18n::tr("目标终端 · "),
+            selected
+                .iter()
+                .map(|choice| choice.term_id.as_str())
+                .collect::<Vec<_>>()
+                .join(" / ")
+        )
     } else {
         format!(
             "{}{} {}",
@@ -2954,6 +3016,43 @@ mod context_usage_tests {
         let (used, reported) = panel.context_used_tokens();
         assert!(reported);
         assert_eq!(used, 150);
+    }
+
+    #[test]
+    fn target_terminal_label_lists_multiple_selected_terminal_ids() {
+        let choice = |term_id: &str| TerminalTargetChoice {
+            term_id: term_id.into(),
+            title: "demo".into(),
+            endpoint: "127.0.0.1:2222".into(),
+            selected: true,
+            available: true,
+        };
+        assert!(target_terminal_label(&[choice("T01")]).contains("T01"));
+        let two = target_terminal_label(&[choice("T01"), choice("T02")]);
+        assert!(two.contains("T01 / T02"), "unexpected label: {two}");
+        let many = target_terminal_label(&[
+            choice("T01"),
+            choice("T02"),
+            choice("T03"),
+            choice("T04"),
+        ]);
+        assert!(many.contains('4'), "unexpected label: {many}");
+    }
+
+    #[test]
+    fn restored_completed_tool_has_no_fabricated_or_ticking_duration() {
+        // Restored session items have no measured duration; `started` is just
+        // the restore instant, so it must never be rendered as elapsed time.
+        assert_eq!(tool_duration_label(false, None), None);
+        assert_eq!(tool_duration_label(true, None), None);
+        assert_eq!(
+            tool_duration_label(false, Some(Duration::from_millis(8_100))),
+            Some("8.1 s".to_string())
+        );
+        assert_eq!(
+            tool_duration_label(false, Some(Duration::from_millis(20))),
+            Some("<0.1 s".to_string())
+        );
     }
 
     #[test]

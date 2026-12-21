@@ -61,6 +61,7 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
             "Hide AI panel (click AI at the top to reopen)"
         }
         "当前对话的目标终端（可多选）" => "Target terminals for this conversation (multi-select)",
+        "也可以右键终端标签，快速设为 / 取消 Agent 目标。" => "You can also right-click a terminal tab to quickly add or remove it as an Agent target.",
         "Agent 只能读取/执行这里勾选的终端。切换界面标签页不会改变目标；新对话不自动选当前活动标签。" => {
             "The Agent can only read from or execute on the terminals checked here. Switching UI tabs does not change the target; a new conversation does not automatically select the active tab."
         }
@@ -70,9 +71,25 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "尚无已连接终端：请先打开 SSH 终端，再回来选择目标。" => {
             "No connected terminals yet: open an SSH terminal first, then return to choose a target."
         }
+        "全选已连接" => "Select all connected",
+        "清空选择" => "Clear selection",
+        "有已连接终端尚未选为 Agent 目标：点击上方「目标终端」可多选。" => {
+            "Connected terminals are not yet selected as Agent targets: click \"Target terminal\" above to choose one or more."
+        }
+        "复制标签" => "Duplicate tab",
+        "重新连接" => "Reconnect",
+        "关闭当前标签并用同一配置重新连接" => "Close this tab and reconnect with the same profile",
+        "当前标签没有可重新连接的配置" => "This tab has no connection profile to reconnect",
+        "用同一连接再开一个终端标签" => "Open another terminal tab for the same connection",
+        "设为 Agent 目标" => "Set as Agent target",
+        "取消 Agent 目标" => "Remove Agent target",
+        "只让 Agent 操作你勾选的目标终端；可多选" => {
+            "Only let the Agent operate selected target terminals; multi-select is supported"
+        }
+        "当前标签没有可复制的连接配置" => "This tab has no connection profile to duplicate",
         "（不可用）" => "(unavailable)",
-        "未勾选的终端对 Agent 完全不可见、不可读、不可执行；已断开的已选目标不会自动替换。" => {
-            "Unchecked terminals are completely invisible, unreadable, and non-executable to the Agent; disconnected selected targets are not replaced automatically."
+        "未勾选的终端对 Agent 完全不可见、不可读、不可执行；已断开的已选目标会保留以便重连，关闭终端标签会自动移除。" => {
+            "Unchecked terminals are completely invisible, unreadable, and non-executable to the Agent; disconnected selected targets stay so you can reconnect, and closing a terminal tab removes them automatically."
         }
         "尚未选择目标终端：Agent 现在无法读取或执行终端命令。点击选择一台或多台已连接终端。" => {
             "No target terminal selected: the Agent cannot read or execute terminal commands right now. Click to select one or more connected terminals."
