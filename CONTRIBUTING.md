@@ -48,7 +48,7 @@
 
 ## 分支与发版
 
-- 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，当前版本为 **1.0.2**（见根目录 `Cargo.toml` 的 `workspace.package.version`）。
+- 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)，当前版本为 **1.1.0**（见根目录 `Cargo.toml` 的 `workspace.package.version`）。
 - 发版准备在 `dev` 分支进行：更新 `Cargo.toml` 版本号、`CHANGELOG.md` 与 `docs/release-notes-*.md`，然后创建 `dev` → `main` 的 Pull Request。
 - 合并到 `main` 后，在 `main` 上打 `vX.Y.Z` 标签（如 `v1.0.0`）并推送，由 `.github/workflows/release.yml` 触发构建、测试与 GitHub Release；`dev` 分支本身不发布正式包。
 - **合并与发版须等用户当次明确指示**：日常修改只提交并推送到 `dev`；只有用户明确要求时才合并 `dev` → `main`，且只有用户明确要求发版时才创建/推送版本标签。不要因为改动完成就自动合并或发版。

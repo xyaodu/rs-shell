@@ -238,6 +238,6 @@ jobs:
             dist/*.zip \
             dist/*.dmg \
             dist/SHA256SUMS.txt \
-            --title "rs-shell ${TAG_NAME} — Windows x64 + macOS Universal" \
-            --notes-file docs/release-notes-v1.0.2.md \
+            --title "rs-shell ${TAG_NAME} — Windows x64 (portable + cloud) + macOS Universal" \
+            --notes-file docs/release-notes-v1.1.0.md \
             --latest
