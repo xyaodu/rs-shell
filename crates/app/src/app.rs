@@ -1544,6 +1544,7 @@ pub struct App {
     /// grouping and drag-and-drop workflows.
     connection_manager_legacy: bool,
     calm_host_group: String,
+    calm_folder_collapsed: HashSet<String>,
     show_ai: bool,
     show_artifacts: bool,
     artifacts: Vec<ArtifactEntry>,
@@ -1731,6 +1732,7 @@ impl App {
             tunnel_editor: None,
             connection_manager_legacy: false,
             calm_host_group: String::new(),
+            calm_folder_collapsed: HashSet::new(),
             show_ai,
             show_artifacts,
             artifacts,
@@ -5250,6 +5252,13 @@ impl App {
             selected_group.clear();
             self.calm_host_group.clear();
         }
+        if !selected_group.is_empty() {
+            let mut ancestor = folder_parent(&selected_group).to_string();
+            while !ancestor.is_empty() {
+                self.calm_folder_collapsed.remove(&ancestor);
+                ancestor = folder_parent(&ancestor).to_string();
+            }
+        }
         let query = self.profiles_search.trim().to_lowercase();
         let visible: Vec<usize> = all
             .iter()
@@ -5381,35 +5390,96 @@ impl App {
                         });
                     });
                     ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        if calm_host_filter_chip(ui, i18n::tr("全部"), total, selected_group.is_empty())
-                            .clicked()
-                        {
-                            choose_group = Some(String::new());
-                        }
-                        for (group, count) in &groups {
-                            let label = group.replace('/', " / ");
-                            if calm_host_filter_chip(
-                                ui,
-                                &label,
-                                *count,
-                                selected_group == *group,
-                            )
-                            .clicked()
-                            {
-                                choose_group = Some(group.clone());
-                            }
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(238.0, 38.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    let _ = search_field(ui, &mut self.profiles_search);
-                                },
-                            );
+                    let tree_width = 226.0_f32;
+                    let column_gap = 18.0_f32;
+                    let content_width = (shell_width - tree_width - column_gap).max(300.0);
+                    ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(tree_width);
+                            egui::Frame::none()
+                                .fill(theme::panel())
+                                .stroke(Stroke::new(1.0_f32, theme::border()))
+                                .rounding(Rounding::same(12.0))
+                                .inner_margin(Margin::symmetric(10.0, 10.0))
+                                .show(ui, |ui| {
+                                    ui.set_width((tree_width - 20.0).max(160.0));
+                                    ui.label(
+                                        RichText::new(i18n::tr("文件夹"))
+                                            .size(10.5)
+                                            .color(theme::faint()),
+                                    );
+                                    ui.add_space(4.0);
+                                    let tree_row_width = ui.available_width();
+                                    if calm_folder_tree_all_row(
+                                        ui,
+                                        total,
+                                        selected_group.is_empty(),
+                                        tree_row_width,
+                                    )
+                                    .clicked()
+                                    {
+                                        choose_group = Some(String::new());
+                                    }
+                                    let mut collapsed_prefixes: Vec<String> = Vec::new();
+                                    for (group, count) in &groups {
+                                        if collapsed_prefixes
+                                            .iter()
+                                            .any(|prefix| group.starts_with(prefix))
+                                        {
+                                            continue;
+                                        }
+                                        let depth = group.matches('/').count();
+                                        let child_prefix = format!("{group}/");
+                                        let has_children = groups
+                                            .iter()
+                                            .any(|(other, _)| other.starts_with(&child_prefix));
+                                        let collapsed = self.calm_folder_collapsed.contains(group);
+                                        let (row_response, chevron_hit) = calm_folder_tree_row(
+                                            ui,
+                                            folder_name(group),
+                                            *count,
+                                            depth,
+                                            selected_group == *group,
+                                            has_children,
+                                            collapsed,
+                                            tree_row_width,
+                                        );
+                                        let row_response = row_response
+                                            .on_hover_text(group.replace('/', " / "));
+                                        if chevron_hit {
+                                            if collapsed {
+                                                self.calm_folder_collapsed.remove(group);
+                                            } else {
+                                                self.calm_folder_collapsed.insert(group.clone());
+                                            }
+                                            if !selected_group.is_empty()
+                                                && selected_group.starts_with(&child_prefix)
+                                            {
+                                                choose_group = Some(group.clone());
+                                            }
+                                        } else if row_response.clicked() {
+                                            choose_group = Some(group.clone());
+                                        }
+                                        if collapsed {
+                                            collapsed_prefixes.push(child_prefix);
+                                        }
+                                    }
+                                });
                         });
-                    });
+                        ui.add_space(column_gap);
+                        ui.vertical(|ui| {
+                            ui.set_width(content_width);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(238.0, 38.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            let _ = search_field(ui, &mut self.profiles_search);
+                                        },
+                                    );
+                                });
+                            });
                     if !selected_group.is_empty() {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
@@ -5465,7 +5535,7 @@ impl App {
                                 RichText::new(if total == 0 {
                                     "点击右上角「新建连接」，添加第一台 SSH 主机。"
                                 } else {
-                                    "换一个关键词，或点击左上角「全部」清除筛选。"
+                                    "换一个关键词，或点击左侧「全部」清除筛选。"
                                 })
                                 .size(11.5)
                                 .color(theme::muted()),
@@ -5473,10 +5543,10 @@ impl App {
                         });
                         ui.add_space(32.0);
                     } else {
-                        let columns = if shell_width >= 900.0 { 2usize } else { 1usize };
+                        let columns = if content_width >= 800.0 { 2usize } else { 1usize };
                         let gap = 13.0_f32;
                         let card_width =
-                            (shell_width - gap * (columns.saturating_sub(1) as f32)) / columns as f32;
+                            (content_width - gap * (columns.saturating_sub(1) as f32)) / columns as f32;
                         for chunk in visible.chunks(columns) {
                             ui.horizontal_top(|ui| {
                                 for (column, index) in chunk.iter().enumerate() {
@@ -5502,6 +5572,8 @@ impl App {
                         }
                     }
                     ui.add_space(10.0);
+                        });
+                    });
                 });
             });
         });
@@ -13050,6 +13122,8 @@ impl App {
             }
             self.manager_collapsed
                 .retain(|path| path != &folder && !path.starts_with(&old_prefix));
+            self.calm_folder_collapsed
+                .retain(|path| path != &folder && !path.starts_with(&old_prefix));
             self.manager_inline_edit = None;
             self.manager_inline_error = None;
             self.confirm_delete_folder = None;
@@ -15643,7 +15717,7 @@ impl App {
                     ("连接列表 · 卡片", "连接 / 仅 SFTP / 编辑 / 删除；编辑中可设置文件夹"),
                     (
                         "连接列表 · 文件夹筛选",
-                        "点击文件夹标签筛选该文件夹的连接；选中后可重命名或删除空文件夹",
+                        "点击左侧文件夹树按层级筛选；箭头可展开/收起子文件夹，选中后可重命名或删除文件夹",
                     ),
                     (
                         "连接列表 · 新建文件夹",
@@ -16814,44 +16888,150 @@ fn settings_side_tab(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn calm_host_filter_chip(
+fn calm_folder_tree_all_row(
     ui: &mut Ui,
-    label: &str,
     count: usize,
-    active: bool,
+    selected: bool,
+    width: f32,
 ) -> egui::Response {
-    let font = FontId::proportional(11.5);
-    let text = format!("{label} {count}");
-    let text_width = ui.fonts(|fonts| {
-        fonts
-            .layout_no_wrap(text.clone(), font.clone(), theme::text())
-            .size()
-            .x
-    });
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(text_width + 22.0, 28.0), Sense::click());
-    if active {
-        let fill = if theme::is_light() {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    let hovered = response.hovered();
+    if selected {
+        ui.painter().rect_filled(
+            rect.shrink2(Vec2::new(0.0, 1.0)),
+            Rounding::same(8.0),
+            theme::alpha(theme::accent(), 24),
+        );
+        ui.painter().rect_stroke(
+            rect.shrink2(Vec2::new(0.0, 1.0)),
+            Rounding::same(8.0),
+            Stroke::new(1.0_f32, theme::alpha(theme::accent(), 55)),
+        );
+    } else if hovered {
+        ui.painter().rect_filled(
+            rect.shrink2(Vec2::new(0.0, 1.0)),
+            Rounding::same(8.0),
+            theme::hover_bg(),
+        );
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        i18n::tr("全部"),
+        FontId::proportional(11.8),
+        if selected {
             theme::text()
         } else {
-            theme::accent_bright()
-        };
-        ui.painter().rect_filled(rect, Rounding::same(8.0), fill);
-    } else if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, Rounding::same(8.0), theme::hover_bg());
-    }
-    let color = if active {
-        if theme::is_light() {
-            theme::panel()
-        } else {
-            theme::on_accent()
-        }
+            theme::text_soft()
+        },
+    );
+    ui.painter().text(
+        Pos2::new(rect.right() - 8.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        count.to_string(),
+        FontId::proportional(9.4),
+        theme::faint(),
+    );
+    if hovered {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
-        theme::muted()
+        response
+    }
+}
+
+fn calm_folder_tree_row(
+    ui: &mut Ui,
+    name: &str,
+    count: usize,
+    depth: usize,
+    selected: bool,
+    has_children: bool,
+    collapsed: bool,
+    width: f32,
+) -> (egui::Response, bool) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    let hovered = response.hovered();
+    if selected {
+        ui.painter().rect_filled(
+            rect.shrink2(Vec2::new(0.0, 1.0)),
+            Rounding::same(8.0),
+            theme::alpha(theme::accent(), 24),
+        );
+        ui.painter().rect_stroke(
+            rect.shrink2(Vec2::new(0.0, 1.0)),
+            Rounding::same(8.0),
+            Stroke::new(1.0_f32, theme::alpha(theme::accent(), 55)),
+        );
+    } else if hovered {
+        ui.painter().rect_filled(
+            rect.shrink2(Vec2::new(0.0, 1.0)),
+            Rounding::same(8.0),
+            theme::hover_bg(),
+        );
+    }
+    let indent = rect.left() + 6.0 + depth.min(8) as f32 * 16.0;
+    let center_y = rect.center().y;
+    if has_children {
+        widgets::paint_triangle(
+            ui.painter(),
+            Pos2::new(indent + 4.0, center_y),
+            3.0,
+            !collapsed,
+            if selected {
+                theme::accent_text()
+            } else {
+                theme::muted()
+            },
+        );
+    }
+    widgets::paint_folder(
+        ui.painter(),
+        Rect::from_min_size(
+            Pos2::new(indent + 15.0, center_y - 5.5),
+            Vec2::new(14.0, 12.0),
+        ),
+        if selected {
+            theme::accent_text()
+        } else {
+            theme::accent()
+        },
+    );
+    let name_x = indent + 35.0;
+    let name_clip = Rect::from_min_max(
+        Pos2::new(name_x, rect.top()),
+        Pos2::new(rect.right() - 36.0, rect.bottom()),
+    );
+    ui.painter().with_clip_rect(name_clip).text(
+        Pos2::new(name_x, center_y),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::proportional(11.8),
+        if selected {
+            theme::text()
+        } else {
+            theme::text_soft()
+        },
+    );
+    ui.painter().text(
+        Pos2::new(rect.right() - 8.0, center_y),
+        Align2::RIGHT_CENTER,
+        count.to_string(),
+        FontId::proportional(9.4),
+        theme::faint(),
+    );
+    let chevron_hit = response.clicked()
+        && has_children
+        && ui
+            .ctx()
+            .pointer_interact_pos()
+            .map(|pos| pos.x <= indent + 18.0)
+            .unwrap_or(false);
+    let response = if hovered {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
     };
-    ui.painter()
-        .text(rect.center(), Align2::CENTER_CENTER, text, font, color);
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    (response, chevron_hit)
 }
 
 fn calm_host_card(
