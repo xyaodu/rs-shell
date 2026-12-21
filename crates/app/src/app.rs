@@ -5499,7 +5499,15 @@ impl App {
             }
         }
         if new_connection {
-            self.apply_sidebar_action(ctx, SidebarAction::New);
+            let group = self.calm_host_group.clone();
+            self.apply_sidebar_action(
+                ctx,
+                if group.is_empty() {
+                    SidebarAction::New
+                } else {
+                    SidebarAction::NewInFolder(group)
+                },
+            );
         }
         if export_connections {
             self.export_connections();
@@ -5522,6 +5530,7 @@ impl App {
         let Some(mut edit) = self.manager_inline_edit.take() else {
             return;
         };
+        let parent_options: Vec<String> = all_connection_folders(&self.cfg).into_iter().collect();
         let (title, hint, submit_label) = match &edit {
             ManagerInlineEdit::NewFolder { .. } => (
                 i18n::tr("新建文件夹"),
@@ -5586,6 +5595,39 @@ impl App {
                         cancel = true;
                     }
                 });
+                if let ManagerInlineEdit::NewFolder { parent, .. } = &mut edit {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("上级文件夹")
+                                .size(10.5)
+                                .color(theme::text_dim()),
+                        );
+                        let selected_text = if parent.trim().is_empty() {
+                            i18n::tr("不加入文件夹（顶层）").to_string()
+                        } else {
+                            parent.replace('/', " / ")
+                        };
+                        let combo_width = (ui.available_width() - 8.0).max(160.0);
+                        egui::ComboBox::from_id_salt("new-folder-parent")
+                            .width(combo_width)
+                            .selected_text(selected_text)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    parent,
+                                    String::new(),
+                                    i18n::tr("不加入文件夹（顶层）"),
+                                );
+                                for folder in &parent_options {
+                                    ui.selectable_value(
+                                        parent,
+                                        folder.clone(),
+                                        folder.replace('/', " / "),
+                                    );
+                                }
+                            });
+                    });
+                }
                 if let Some(error) = &self.manager_inline_error {
                     ui.label(RichText::new(error).size(10.0).color(theme::danger()));
                 }
@@ -5596,12 +5638,7 @@ impl App {
             match edit {
                 ManagerInlineEdit::NewFolder { parent, name, .. } => {
                     let typed = name.trim().to_string();
-                    let combined = if parent.is_empty() {
-                        typed.clone()
-                    } else {
-                        format!("{parent}/{typed}")
-                    };
-                    let full = normalize_folder_path(&combined);
+                    let full = new_folder_path(&parent, &typed);
                     if typed.is_empty() || full.is_empty() || full.chars().count() > 120 {
                         self.manager_inline_error =
                             Some("请输入有效的文件夹名称（最长 120 字）".into());
@@ -17414,6 +17451,20 @@ fn folder_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+fn new_folder_path(parent: &str, name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        return String::new();
+    }
+    let parent = normalize_folder_path(parent);
+    let combined = if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    };
+    normalize_folder_path(&combined)
+}
+
 fn add_folder_with_prefixes(folders: &mut BTreeSet<String>, path: &str) {
     let path = normalize_folder_path(path);
     if path.is_empty() {
@@ -18838,6 +18889,20 @@ mod server_info_tests {
             assert!(folders.contains(expected), "missing folder {expected}");
         }
         assert!(!folders.contains("数据库"));
+    }
+
+    #[test]
+    fn connection_editor_prefills_folder_and_new_folder_accepts_optional_parent() {
+        assert_eq!(ProfileEditor::blank_in(" a/b ").group, "a/b");
+        assert_eq!(ProfileEditor::blank_in("").group, "");
+
+        // The parent comes from the selected folder (or the parent picker when
+        // creating from 全部); an empty parent means top level.
+        assert_eq!(new_folder_path("", "a"), "a");
+        assert_eq!(new_folder_path("a", "b"), "a/b");
+        assert_eq!(new_folder_path("a", "b/c"), "a/b/c");
+        assert_eq!(new_folder_path("a", "  "), "");
+        assert_eq!(new_folder_path(" a ", "/b/"), "a/b");
     }
 
     #[test]

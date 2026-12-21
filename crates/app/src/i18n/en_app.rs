@@ -225,6 +225,8 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "换一个关键词，或点击左上角「全部」清除筛选。" => "Try another keyword, or click \"All\" in the top left to clear the filter.",
         "文件夹不为空，请先移走里面的连接和子文件夹" => "The folder is not empty; move its connections and subfolders out first",
         "文件夹名（可用 / 创建多级，例如 生产环境/数据库）" => "Folder name (use / for nested folders, e.g. Production/DB)",
+        "上级文件夹" => "Parent folder",
+        "不加入文件夹（顶层）" => "No folder (top level)",
         "创建" => "Create",
         "重命名文件夹" => "Rename folder",
         "新的文件夹名称" => "New folder name",
