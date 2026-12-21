@@ -994,6 +994,39 @@ fn model_choices_for(ai: &AiSettings) -> Vec<String> {
     normalized
 }
 
+/// Make a fetched model the current model and keep it available in the AI
+/// panel's quick choices. Checking a fetched model uses the same path as
+/// clicking its name, so the field above always reflects the selection.
+fn select_fetched_model(ai: &mut AiSettings, model: &str) {
+    ai.model = model.to_string();
+    let selected = ai.model_choices.get_or_insert_with(Vec::new);
+    if !selected.iter().any(|item| item == model) {
+        selected.push(model.to_string());
+    }
+}
+
+fn set_fetched_model_choice(ai: &mut AiSettings, model: &str, checked: bool) {
+    if checked {
+        select_fetched_model(ai, model);
+    } else if let Some(selected) = ai.model_choices.as_mut() {
+        selected.retain(|item| item != model);
+    }
+}
+
+fn select_all_fetched_models(ai: &mut AiSettings, models: &[String]) {
+    let selected = ai.model_choices.get_or_insert_with(Vec::new);
+    for model in models {
+        if !selected.iter().any(|item| item == model) {
+            selected.push(model.clone());
+        }
+    }
+    // Selecting every fetched model should also move a stale preset default
+    // into the fetched catalogue's first entry. Keep an existing in-list choice.
+    if !models.is_empty() && !models.iter().any(|model| model == &ai.model) {
+        ai.model = models[0].clone();
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsSection {
     Model,
@@ -11669,20 +11702,19 @@ impl App {
                                                     )
                                                     .clicked()
                                                     {
-                                                        let selected = draft
-                                                            .ai
-                                                            .model_choices
-                                                            .get_or_insert_with(Vec::new);
                                                         if all_selected {
-                                                            selected.retain(|model| {
-                                                                !models.contains(model)
-                                                            });
-                                                        } else {
-                                                            for model in models {
-                                                                if !selected.contains(model) {
-                                                                    selected.push(model.clone());
-                                                                }
+                                                            if let Some(selected) =
+                                                                draft.ai.model_choices.as_mut()
+                                                            {
+                                                                selected.retain(|model| {
+                                                                    !models.contains(model)
+                                                                });
                                                             }
+                                                        } else {
+                                                            select_all_fetched_models(
+                                                                &mut draft.ai,
+                                                                models,
+                                                            );
                                                         }
                                                     }
                                                 },
@@ -11714,18 +11746,11 @@ impl App {
                                                                     .checkbox(&mut checked, "")
                                                                     .changed()
                                                                 {
-                                                                    let selected = draft
-                                                                        .ai
-                                                                        .model_choices
-                                                                        .get_or_insert_with(Vec::new);
-                                                                    if checked {
-                                                                        if !selected.contains(model)
-                                                                        {
-                                                                            selected.push(model.clone());
-                                                                        }
-                                                                    } else {
-                                                                        selected.retain(|item| item != model);
-                                                                    }
+                                                                    set_fetched_model_choice(
+                                                                        &mut draft.ai,
+                                                                        model,
+                                                                        checked,
+                                                                    );
                                                                 }
                                                                 let is_current =
                                                                     draft.ai.model.trim() == model;
@@ -11738,16 +11763,10 @@ impl App {
                                                                         "点击设为当前模型：{model}"
                                                                     ) });
                                                                 if response.clicked() {
-                                                                    draft.ai.model = model.clone();
-                                                                    let selected = draft
-                                                                        .ai
-                                                                        .model_choices
-                                                                        .get_or_insert_with(
-                                                                            Vec::new,
-                                                                        );
-                                                                    if !selected.contains(model) {
-                                                                        selected.push(model.clone());
-                                                                    }
+                                                                    select_fetched_model(
+                                                                        &mut draft.ai,
+                                                                        model,
+                                                                    );
                                                                 }
                                                                 if is_current {
                                                                     ui.label(
@@ -11763,7 +11782,7 @@ impl App {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(
-                                                    "点击模型名称设为当前模型；勾选一个或多个加入 AI 面板的快捷选择，也可全部选择。保存并应用后生效。",
+                                                    "点击模型名称或勾选模型即可设为当前模型并填入上方；勾选多个会加入 AI 面板快捷选择，也可全部选择。保存并应用后生效。",
                                                 )
                                                 .size(10.0)
                                                 .color(theme::faint()),
@@ -19011,6 +19030,68 @@ mod server_info_tests {
         ai.model_choices = Some(Vec::new());
         ai.model = "only-manual".into();
         assert_eq!(model_choices_for(&ai), vec!["only-manual"]);
+    }
+
+    #[test]
+    fn checking_fetched_model_sets_current_model_and_quick_choice() {
+        let mut ai = AiSettings::default();
+        ai.model = "preset-default".into();
+        ai.model_choices = Some(vec!["preset-default".into()]);
+
+        set_fetched_model_choice(&mut ai, "fetched-a", true);
+        assert_eq!(ai.model, "fetched-a");
+        assert!(ai
+            .model_choices
+            .as_ref()
+            .is_some_and(|choices| choices.contains(&"fetched-a".into())));
+
+        // Unchecking removes it from the curated list but keeps the current
+        // model value; model_choices_for still exposes the active model.
+        set_fetched_model_choice(&mut ai, "fetched-a", false);
+        assert_eq!(ai.model, "fetched-a");
+        assert!(!ai
+            .model_choices
+            .as_ref()
+            .is_some_and(|choices| choices.contains(&"fetched-a".into())));
+        assert_eq!(model_choices_for(&ai)[0], "fetched-a");
+
+        // Clicking the model name uses the same helper as ticking its box.
+        select_fetched_model(&mut ai, "fetched-b");
+        assert_eq!(ai.model, "fetched-b");
+        assert!(ai
+            .model_choices
+            .as_ref()
+            .is_some_and(|choices| choices.contains(&"fetched-b".into())));
+    }
+
+    #[test]
+    fn select_all_fetched_models_moves_stale_default_but_keeps_valid_choice() {
+        let fetched = vec!["model-a".to_string(), "model-b".to_string()];
+
+        let mut stale = AiSettings::default();
+        stale.model = "preset-default".into();
+        stale.model_choices = Some(vec!["preset-default".into()]);
+        select_all_fetched_models(&mut stale, &fetched);
+        assert_eq!(stale.model, "model-a");
+        assert!(stale
+            .model_choices
+            .as_ref()
+            .is_some_and(|choices| choices.iter().any(|m| m == "model-a")));
+        assert!(stale
+            .model_choices
+            .as_ref()
+            .is_some_and(|choices| choices.iter().any(|m| m == "model-b")));
+
+        let mut chosen = AiSettings::default();
+        chosen.model = "model-b".into();
+        chosen.model_choices = Some(vec!["model-a".into(), "model-b".into()]);
+        select_all_fetched_models(&mut chosen, &fetched);
+        assert_eq!(chosen.model, "model-b");
+
+        let mut empty = AiSettings::default();
+        empty.model = "preset-default".into();
+        select_all_fetched_models(&mut empty, &[]);
+        assert_eq!(empty.model, "preset-default");
     }
 
     #[test]
