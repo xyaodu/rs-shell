@@ -88,8 +88,8 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         }
         "当前标签没有可复制的连接配置" => "This tab has no connection profile to duplicate",
         "（不可用）" => "(unavailable)",
-        "未勾选的终端对 Agent 完全不可见、不可读、不可执行；已断开的已选目标不会自动替换。" => {
-            "Unchecked terminals are completely invisible, unreadable, and non-executable to the Agent; disconnected selected targets are not replaced automatically."
+        "未勾选的终端对 Agent 完全不可见、不可读、不可执行；已断开的已选目标会保留以便重连，关闭终端标签会自动移除。" => {
+            "Unchecked terminals are completely invisible, unreadable, and non-executable to the Agent; disconnected selected targets stay so you can reconnect, and closing a terminal tab removes them automatically."
         }
         "尚未选择目标终端：Agent 现在无法读取或执行终端命令。点击选择一台或多台已连接终端。" => {
             "No target terminal selected: the Agent cannot read or execute terminal commands right now. Click to select one or more connected terminals."

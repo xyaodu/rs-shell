@@ -1793,6 +1793,7 @@ impl App {
                 initial_download_dir.display()
             );
         }
+        app.prune_closed_terminal_targets();
         app.start_agent(false);
         app
     }
@@ -2784,6 +2785,35 @@ impl App {
             });
         }
         choices
+    }
+
+    /// Drop Agent target references whose terminal tab is gone. Targets for a
+    /// still-open but disconnected tab stay selected so the user can reconnect
+    /// without re-picking them; closing the tab, however, must update the
+    /// picker immediately instead of waiting for a manual "clear".
+    fn prune_closed_terminal_targets(&mut self) {
+        let open_tabs: Vec<(u64, String, bool)> = self
+            .tabs
+            .iter()
+            .map(|tab| (tab.id, tab.endpoint.clone(), tab.sftp_only))
+            .collect();
+        let mut changed = false;
+        for session in &mut self.sessions {
+            let before = session.terminal_targets.len();
+            session.terminal_targets.retain(|target| {
+                open_tabs.iter().any(|(tab_id, endpoint, sftp_only)| {
+                    target.tab_id == *tab_id
+                        && target.endpoint == *endpoint
+                        && !*sftp_only
+                })
+            });
+            if session.terminal_targets.len() != before {
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_sessions();
+        }
     }
 
     fn tool_session_info(&self) -> Value {
@@ -4177,6 +4207,7 @@ impl App {
         if self.tabs.is_empty() {
             self.active = 0;
         }
+        self.prune_closed_terminal_targets();
     }
 
     fn close_other_tabs(&mut self, index: usize) {

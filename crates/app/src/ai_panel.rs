@@ -857,7 +857,7 @@ impl AiPanel {
                             ui.separator();
                             ui.label(
                                 RichText::new(
-                                    "未勾选的终端对 Agent 完全不可见、不可读、不可执行；已断开的已选目标不会自动替换。",
+                                    "未勾选的终端对 Agent 完全不可见、不可读、不可执行；已断开的已选目标会保留以便重连，关闭终端标签会自动移除。",
                                 )
                                 .size(9.5)
                                 .color(theme::faint()),
