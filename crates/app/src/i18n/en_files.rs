@@ -9,6 +9,9 @@
 /// no entry is registered yet.
 pub fn lookup(zh: &str) -> Option<&'static str> {
     Some(match zh {
+        "独立文件页" => "Standalone page",
+        "终端下方" => "Below terminal",
+        "显示" => "Display",
         // ------------------------------------------------------------------
         // SFTP file panel: toolbar, tree, context menus, footer and hints.
         // ------------------------------------------------------------------

@@ -77,6 +77,9 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
             "Connected terminals are not yet selected as Agent targets: click \"Target terminal\" above to choose one or more."
         }
         "复制标签" => "Duplicate tab",
+        "重新连接" => "Reconnect",
+        "关闭当前标签并用同一配置重新连接" => "Close this tab and reconnect with the same profile",
+        "当前标签没有可重新连接的配置" => "This tab has no connection profile to reconnect",
         "用同一连接再开一个终端标签" => "Open another terminal tab for the same connection",
         "设为 Agent 目标" => "Set as Agent target",
         "取消 Agent 目标" => "Remove Agent target",

@@ -748,12 +748,17 @@ impl FilesPanel {
         self.refresh(Some(sftp));
     }
 
-    pub fn draw(&mut self, ui: &mut Ui, sftp: Option<&SftpClient>) {
-        self.draw_inner(ui, sftp, false);
+    pub fn draw(
+        &mut self,
+        ui: &mut Ui,
+        sftp: Option<&SftpClient>,
+        show_display_toggle: bool,
+    ) -> Option<bool> {
+        self.draw_inner(ui, sftp, false, show_display_toggle)
     }
 
-    pub fn draw_dock(&mut self, ui: &mut Ui, sftp: Option<&SftpClient>) {
-        self.draw_inner(ui, sftp, true);
+    pub fn draw_dock(&mut self, ui: &mut Ui, sftp: Option<&SftpClient>) -> Option<bool> {
+        self.draw_inner(ui, sftp, true, true)
     }
 
     fn queue_height(&self, docked: bool) -> f32 {
@@ -774,17 +779,28 @@ impl FilesPanel {
         rows
     }
 
-    fn draw_inner(&mut self, ui: &mut Ui, sftp: Option<&SftpClient>, docked: bool) {
+    fn draw_inner(
+        &mut self,
+        ui: &mut Ui,
+        sftp: Option<&SftpClient>,
+        docked: bool,
+        show_display_toggle: bool,
+    ) -> Option<bool> {
         if self.refresh_pending {
             self.refresh_pending = false;
             self.refresh(sftp);
         }
         let area_rect = ui.available_rect_before_wrap();
         let width = ui.available_width().max(200.0);
+        let mut display_mode_change: Option<bool> = None;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             ui.set_width(width);
-            self.draw_toolbar(ui, sftp, width);
+            if let Some(next) =
+                self.draw_toolbar(ui, sftp, width, docked, show_display_toggle)
+            {
+                display_mode_change = Some(next);
+            }
             if self.edit.is_some() || self.delete.is_some() {
                 self.draw_edit_bar(ui, sftp, width);
             }
@@ -843,9 +859,17 @@ impl FilesPanel {
                 theme::accent_text(),
             );
         }
+        display_mode_change
     }
 
-    fn draw_toolbar(&mut self, ui: &mut Ui, sftp: Option<&SftpClient>, width: f32) {
+    fn draw_toolbar(
+        &mut self,
+        ui: &mut Ui,
+        sftp: Option<&SftpClient>,
+        width: f32,
+        docked: bool,
+        show_display_toggle: bool,
+    ) -> Option<bool> {
         let mut upload_picker = false;
         let mut download_clicked = false;
         let mut refresh_clicked = false;
@@ -854,6 +878,7 @@ impl FilesPanel {
         let mut delete_clicked = false;
         let mut copy_path: Option<String> = None;
         let mut open_download_folder = false;
+        let mut display_mode_action: Option<bool> = None;
         let selected = self.selected_entry();
         let can_download = sftp.is_some()
             && self.ready
@@ -877,7 +902,7 @@ impl FilesPanel {
                             .font(theme::heading_font(11.0))
                             .color(theme::text_soft()),
                     );
-                    let action_width = 156.0;
+                    let action_width = 156.0 + if show_display_toggle { 188.0 } else { 0.0 };
                     let path_width = (ui.available_width() - action_width).max(70.0);
                     egui::Frame::none()
                         .fill(theme::input_bg())
@@ -983,6 +1008,24 @@ impl FilesPanel {
                         {
                             upload_picker = true;
                         }
+                        if show_display_toggle {
+                            let mut display_mode = if docked { 1usize } else { 0usize };
+                            if widgets::segmented(
+                                ui,
+                                &mut display_mode,
+                                &[
+                                    (0usize, i18n::tr("独立文件页")),
+                                    (1usize, i18n::tr("终端下方")),
+                                ],
+                            ) {
+                                display_mode_action = Some(display_mode == 1);
+                            }
+                            ui.label(
+                                RichText::new(i18n::tr("显示"))
+                                    .size(10.0)
+                                    .color(theme::faint()),
+                            );
+                        }
                     });
                 });
             });
@@ -1048,6 +1091,7 @@ impl FilesPanel {
                 let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
             }
         }
+        display_mode_action
     }
 
     fn draw_table(
@@ -2538,7 +2582,7 @@ mod tests {
         input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 560.0)));
         let output = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                panel.draw(ui, None);
+                panel.draw(ui, None, false);
             });
         });
         fn collect_texts(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {

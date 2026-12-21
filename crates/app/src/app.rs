@@ -4545,8 +4545,12 @@ impl App {
                                 .clicked()
                             {
                                 if let Some(tab) = self.tabs.get_mut(self.active) {
-                                    tab.show_sftp_dock = !tab.show_sftp_dock;
-                                    self.cfg.ui.sftp_dock_open = tab.show_sftp_dock;
+                                    let next = !tab.show_sftp_dock;
+                                    tab.show_sftp_dock = next;
+                                    if next {
+                                        pending_view = Some(MainView::Terminal);
+                                    }
+                                    self.cfg.ui.sftp_dock_open = next;
                                 }
                                 self.save_config();
                                 ui.close_menu();
@@ -4985,6 +4989,7 @@ impl App {
         let mut pending_split_toggle = false;
         let mut pending_toast: Option<String> = None;
         let mut pending_duplicate: Option<usize> = None;
+        let mut pending_reconnect: Option<usize> = None;
         let mut pending_target_toggle: Option<String> = None;
         let has_tabs = !self.tabs.is_empty();
         let active_sftp_only = self
@@ -5082,6 +5087,21 @@ impl App {
                                                         .clicked()
                                                     {
                                                         pending_duplicate = Some(index);
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            can_duplicate,
+                                                            egui::Button::new(i18n::tr(
+                                                                "重新连接",
+                                                            )),
+                                                        )
+                                                        .on_hover_text(i18n::tr(
+                                                            "关闭当前标签并用同一配置重新连接",
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        pending_reconnect = Some(index);
                                                         ui.close_menu();
                                                     }
                                                     if target_available || target_selected {
@@ -5207,6 +5227,23 @@ impl App {
                     }
                 }
                 _ => self.toast(i18n::tr("当前标签没有可复制的连接配置")),
+            }
+        }
+        if let Some(index) = pending_reconnect {
+            let reconnect = self
+                .tabs
+                .get(index)
+                .map(|tab| (tab.profile_id.clone(), tab.sftp_only));
+            match reconnect {
+                Some((Some(profile_id), sftp_only)) => {
+                    if let Some(profile) = self.cfg.find(&profile_id).cloned() {
+                        self.close_tab(index);
+                        self.duplicate_connection_tab(profile, sftp_only);
+                    } else {
+                        self.toast(i18n::tr("当前标签没有可重新连接的配置"));
+                    }
+                }
+                _ => self.toast(i18n::tr("当前标签没有可重新连接的配置")),
             }
         }
         if let Some(term_id) = pending_target_toggle {
@@ -10092,6 +10129,7 @@ impl App {
         let commands = self.cfg.commands.clone();
         let mut next_dock_height: Option<f32> = None;
         let mut pending_host_view: Option<MainView> = None;
+        let mut pending_sftp_display: Option<bool> = None;
         let mut command_menu_action: Option<TerminalCommandMenuAction> = None;
 
         egui::CentralPanel::default()
@@ -10301,7 +10339,9 @@ impl App {
                                         ui.set_min_height(dock_height);
                                         ui.set_max_height(dock_height);
                                         let sftp = tab.sftp.as_ref();
-                                        tab.files.draw_dock(ui, sftp);
+                                        if let Some(dock) = tab.files.draw_dock(ui, sftp) {
+                                            pending_sftp_display = Some(dock);
+                                        }
                                     },
                                 );
                             }
@@ -10314,7 +10354,12 @@ impl App {
                             sftp_only_placeholder(ui, tab);
                         } else {
                             let sftp = tab.sftp.as_ref();
-                            tab.files.draw(ui, sftp);
+                            let allow_display_toggle = !tab.sftp_only;
+                            if let Some(dock) =
+                                tab.files.draw(ui, sftp, allow_display_toggle)
+                            {
+                                pending_sftp_display = Some(dock);
+                            }
                         }
                     }
                     MainView::Monitor => {
@@ -10334,6 +10379,21 @@ impl App {
 
         if let Some(view) = pending_host_view {
             self.apply_view(self.active, view);
+        }
+        if let Some(dock) = pending_sftp_display {
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.show_sftp_dock = dock;
+                tab.pane = if dock {
+                    MainView::Terminal
+                } else {
+                    MainView::Files
+                };
+                if dock {
+                    tab.terminal.request_focus();
+                }
+            }
+            self.cfg.ui.sftp_dock_open = dock;
+            self.save_config();
         }
         if let Some(text) = copy_text {
             ctx.output_mut(|output| output.copied_text = text);
@@ -16109,12 +16169,12 @@ impl App {
                         "标签条右上角「分屏」或视图菜单：同屏显示全部 SSH 终端，点击任一终端切换输入焦点",
                     ),
                     ("鼠标中键", "关闭标签"),
-                    ("右键标签", "复制标签 / 设为或取消 Agent 目标 / 关闭其他标签 / 关闭右侧 / 关闭全部"),
+                    ("右键标签", "复制标签 / 重新连接 / 设为或取消 Agent 目标 / 关闭其他标签 / 关闭右侧 / 关闭全部"),
                     ("Esc", "关闭连接列表或弹窗（审批弹窗中为拒绝）"),
                     ("AI 面板边界", "拖动调整 AI 面板宽度（会记住）"),
                     (
                         "SFTP 面板开关",
-                        "标签条右上角：SSH 连接自动建立 SFTP，可随时收起 / 展开",
+                        "SFTP 工具栏「显示」可在独立文件页与终端下方之间切换；也可从标签条菜单收起 / 展开",
                     ),
                     (
                         "顶部 连接 / 性能 / AI",
