@@ -44,6 +44,8 @@ cargo build --release -p rs-shell -j 1
 
 > **Windows**：10/11 x64 + Rust stable（已在 1.100.1 验证）；GNU 目标需要 `gcc` 与 `dlltool` 在 `PATH`。也可用 `.\scripts\cargo.ps1` 包装脚本（自动探测 Rust / MinGW 路径）。
 >
+> **Windows 云主机 / RDP**：若双击 `rs-shell.exe` 没有反应，通常是云主机 / 远程会话的 OpenGL 版本不足；请使用 Release 中带 `-cloud` 的 Windows 包（内置 Mesa3D 软件 OpenGL），详见 [Windows 云主机 / RDP 启动说明](docs/windows-cloud-startup.md)。
+>
 > **macOS**：下载 `.dmg` / `.zip` 安装包。当前为 ad-hoc 签名、未公证，首次启动若被系统拦截，请在「系统设置 → 隐私与安全性」中允许打开。
 
 ## 上手提示

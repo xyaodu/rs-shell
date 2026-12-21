@@ -13,6 +13,31 @@ mod terminal_view;
 mod theme;
 mod widgets;
 
+fn report_startup_failure(error: &eframe::Error) {
+    let detail = error.to_string();
+    let log_path = rs_shell_core::config::default_config_path().with_file_name("startup-error.log");
+    let message = format!(
+        "rs-shell 启动失败：{detail}\n\n如果在 Windows 云主机或 RDP 远程会话中双击没有反应，通常是系统 OpenGL 不支持 rs-shell 需要的 OpenGL 3.x。\n请使用带 Mesa3D 的云主机兼容包（rs-shell.exe、opengl32.dll、libgallium_wgl.dll、dxil.dll 必须在同一文件夹），或参阅 README / docs/windows-cloud-startup.md。"
+    );
+    if let Some(dir) = log_path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(
+        &log_path,
+        format!("{message}\n\n---\n原始错误：{detail}\n"),
+    );
+    eprintln!("{message}");
+    eprintln!("启动错误日志：{}", log_path.display());
+    let _ = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("rs-shell 启动失败")
+        .set_description(format!(
+            "{message}\n\n错误日志：{}",
+            log_path.display()
+        ))
+        .show();
+}
+
 fn main() -> eframe::Result<()> {
     let icon_rgba = image::load_from_memory(include_bytes!("../assets/rs-shell-icon-256.png"))
         .expect("bundled rs-shell icon must be a valid PNG")
@@ -36,9 +61,13 @@ fn main() -> eframe::Result<()> {
             .with_icon(icon),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "rs-shell",
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
-    )
+    );
+    if let Err(error) = &result {
+        report_startup_failure(error);
+    }
+    result
 }

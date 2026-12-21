@@ -44,6 +44,8 @@ After building, run: Windows `.\target\release\rs-shell.exe`, macOS `./target/re
 
 > **Windows**: 10/11 x64 + a stable Rust toolchain (verified on 1.100.1); GNU targets need `gcc` and `dlltool` on `PATH`. The `.\scripts\cargo.ps1` wrapper auto-detects the Rust / MinGW paths.
 >
+> **Windows VM / RDP**: if double-clicking `rs-shell.exe` does nothing, the VM or remote session usually lacks a sufficient OpenGL version; use the Windows `-cloud` package from Releases (bundled Mesa3D software OpenGL). See [Windows cloud-host / RDP startup notes](docs/windows-cloud-startup.md).
+>
 > **macOS**: download the `.dmg` / `.zip` package. It is ad-hoc signed and not notarized; on first launch, if the system blocks it, allow it in "System Settings → Privacy & Security".
 
 ## Quick Tips
