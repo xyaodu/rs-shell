@@ -2526,7 +2526,6 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
         output,
         is_error,
         running,
-        started,
         elapsed,
         ..
     } = item
@@ -2660,7 +2659,6 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
                     } else {
                         (i18n::tr("完成"), theme::ok())
                     };
-                    let duration = elapsed.unwrap_or_else(|| started.elapsed());
                     let exit = output.as_deref().and_then(parse_exit_code);
                     let mut parts = vec![status.to_string()];
                     if let Some(exit) = exit {
@@ -2668,8 +2666,8 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
                             parts.push(format!("exit {exit}"));
                         }
                     }
-                    if !*running {
-                        parts.push(format_duration(duration));
+                    if let Some(duration) = tool_duration_label(*running, *elapsed) {
+                        parts.push(duration);
                     }
                     if name == "terminal_execute" {
                         parts.push(i18n::tr("独立 exec 通道").into());
@@ -2706,6 +2704,18 @@ fn format_duration(duration: Duration) -> String {
         format!("{secs:.1} s")
     } else {
         format!("{} m", (secs / 60.0).floor() as u64)
+    }
+}
+
+/// A tool restored from a saved session has no real elapsed duration. Never
+/// fall back to `started.elapsed()` for it: `started` is only "when this
+/// process restored the item", so a completed card would appear to keep
+/// ticking. Only freshly measured durations are shown, and never while running.
+fn tool_duration_label(running: bool, elapsed: Option<Duration>) -> Option<String> {
+    if running {
+        None
+    } else {
+        elapsed.map(format_duration)
     }
 }
 
@@ -2954,6 +2964,22 @@ mod context_usage_tests {
         let (used, reported) = panel.context_used_tokens();
         assert!(reported);
         assert_eq!(used, 150);
+    }
+
+    #[test]
+    fn restored_completed_tool_has_no_fabricated_or_ticking_duration() {
+        // Restored session items have no measured duration; `started` is just
+        // the restore instant, so it must never be rendered as elapsed time.
+        assert_eq!(tool_duration_label(false, None), None);
+        assert_eq!(tool_duration_label(true, None), None);
+        assert_eq!(
+            tool_duration_label(false, Some(Duration::from_millis(8_100))),
+            Some("8.1 s".to_string())
+        );
+        assert_eq!(
+            tool_duration_label(false, Some(Duration::from_millis(20))),
+            Some("<0.1 s".to_string())
+        );
     }
 
     #[test]
