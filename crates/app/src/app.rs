@@ -5279,7 +5279,7 @@ impl App {
         let mut open_tunnels_requested = false;
         widgets::page_view(ctx, "connections", 244.0, 64.0, |ui| {
             let view_width = ui.available_width();
-            let shell_width = (view_width - 48.0).min(1140.0).max(360.0);
+            let shell_width = (view_width - 48.0).min(1240.0).max(360.0);
             let side = ((view_width - shell_width) * 0.5).max(0.0);
             ui.horizontal_top(|ui| {
                 ui.add_space(side);
@@ -5390,25 +5390,38 @@ impl App {
                         });
                     });
                     ui.add_space(14.0);
-                    let tree_width = 226.0_f32;
-                    let column_gap = 18.0_f32;
-                    let content_width = (shell_width - tree_width - column_gap).max(300.0);
+                    let tree_width = 238.0_f32;
+                    let column_gap = 16.0_f32;
+                    let content_width = (shell_width - tree_width - column_gap).max(320.0);
+                    let content_inner_width = (content_width - 40.0).max(240.0);
+                    let body_height =
+                        (ctx.screen_rect().bottom() - ui.cursor().top() - 22.0).max(380.0);
                     ui.horizontal_top(|ui| {
                         ui.vertical(|ui| {
                             ui.set_width(tree_width);
                             egui::Frame::none()
                                 .fill(theme::panel())
                                 .stroke(Stroke::new(1.0_f32, theme::border()))
-                                .rounding(Rounding::same(12.0))
-                                .inner_margin(Margin::symmetric(10.0, 10.0))
+                                .rounding(Rounding::same(16.0))
+                                .inner_margin(Margin::symmetric(12.0, 12.0))
                                 .show(ui, |ui| {
-                                    ui.set_width((tree_width - 20.0).max(160.0));
-                                    ui.label(
-                                        RichText::new(i18n::tr("文件夹"))
-                                            .size(10.5)
-                                            .color(theme::faint()),
-                                    );
-                                    ui.add_space(4.0);
+                                    ui.set_width(tree_width - 24.0);
+                                    ui.set_min_height((body_height - 24.0).max(300.0));
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(i18n::tr("文件夹"))
+                                                .size(11.0)
+                                                .color(theme::text_dim()),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(
+                                                RichText::new(groups.len().to_string())
+                                                    .size(10.0)
+                                                    .color(theme::faint()),
+                                            );
+                                        });
+                                    });
+                                    ui.add_space(6.0);
                                     let tree_row_width = ui.available_width();
                                     if calm_folder_tree_all_row(
                                         ui,
@@ -5464,114 +5477,373 @@ impl App {
                                             collapsed_prefixes.push(child_prefix);
                                         }
                                     }
+                                    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(i18n::tr(
+                                                "点击箭头展开 / 收起子文件夹",
+                                            ))
+                                            .size(9.8)
+                                            .color(theme::faint()),
+                                        );
+                                    });
                                 });
                         });
                         ui.add_space(column_gap);
                         ui.vertical(|ui| {
                             ui.set_width(content_width);
-                            ui.horizontal(|ui| {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(238.0, 38.0),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            let _ = search_field(ui, &mut self.profiles_search);
-                                        },
+                            egui::Frame::none()
+                                .fill(theme::panel())
+                                .stroke(Stroke::new(1.0_f32, theme::border()))
+                                .rounding(Rounding::same(16.0))
+                                .inner_margin(Margin::symmetric(20.0, 18.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(content_inner_width);
+                                    ui.set_min_height((body_height - 36.0).max(300.0));
+                                    let path_label = if selected_group.is_empty() {
+                                        i18n::tr("全部").to_string()
+                                    } else {
+                                        format!(
+                                            "{} / {}",
+                                            i18n::tr("全部"),
+                                            selected_group.replace('/', " / ")
+                                        )
+                                    };
+                                    ui.label(
+                                        RichText::new(path_label)
+                                            .size(10.2)
+                                            .color(theme::faint()),
                                     );
-                                });
-                            });
-                    if !selected_group.is_empty() {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(if ui_en() { format!("Current folder: {}", selected_group.replace('/', " / ")) } else { format!(
-                                    "当前文件夹：{}",
-                                    selected_group.replace('/', " / ")
-                                ) })
-                                .size(10.5)
-                                .color(theme::muted()),
-                            );
-                            if widgets::small_button(ui, i18n::tr("重命名"), Btn::Ghost)
-                                .on_hover_text(i18n::tr("重命名当前文件夹；其中的连接和子文件夹会同步更新"))
-                                .clicked()
-                            {
-                                self.manager_inline_edit =
-                                    Some(ManagerInlineEdit::RenameFolder {
-                                        path: selected_group.clone(),
-                                        name: folder_name(&selected_group).to_string(),
-                                        focus: true,
+                                    ui.add_space(3.0);
+                                    let visible_online =
+                                        visible.iter().filter(|index| states[**index] == 2).count();
+                                    let heading = if selected_group.is_empty() {
+                                        i18n::tr("全部主机").to_string()
+                                    } else {
+                                        truncate_chars(folder_name(&selected_group), 28)
+                                    };
+                                    let folder_label = selected_group.replace('/', " / ");
+                                    ui.horizontal(|ui| {
+                                        let (icon_rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(30.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            icon_rect,
+                                            Rounding::same(9.0),
+                                            theme::alpha(theme::accent(), 14),
+                                        );
+                                        widgets::paint_folder(
+                                            ui.painter(),
+                                            Rect::from_center_size(
+                                                icon_rect.center(),
+                                                Vec2::new(16.0, 14.0),
+                                            ),
+                                            theme::accent(),
+                                        );
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new(heading.as_str())
+                                                .font(theme::heading_font(20.0))
+                                                .color(theme::text()),
+                                        );
+                                        ui.add_space(2.0);
+                                        let count_label = if ui_en() {
+                                            format!(
+                                                "{} hosts · {} online",
+                                                visible.len(),
+                                                visible_online
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} 台主机 · {} 台在线",
+                                                visible.len(),
+                                                visible_online
+                                            )
+                                        };
+                                        ui.label(
+                                            RichText::new(count_label)
+                                                .size(10.5)
+                                                .color(theme::muted()),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                let search_width = if content_inner_width >= 760.0
+                                                {
+                                                    230.0
+                                                } else {
+                                                    170.0
+                                                };
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(search_width, 36.0),
+                                                    Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        let _ = search_field(
+                                                            ui,
+                                                            &mut self.profiles_search,
+                                                        );
+                                                    },
+                                                );
+                                                if !selected_group.is_empty() {
+                                                    if widgets::small_button(
+                                                        ui,
+                                                        i18n::tr("删除文件夹"),
+                                                        Btn::Ghost,
+                                                    )
+                                                    .on_hover_text(i18n::tr(
+                                                        "删除文件夹；其中的连接和子文件夹会保留并移到上一级",
+                                                    ))
+                                                    .clicked()
+                                                    {
+                                                        delete_folder_requested =
+                                                            Some(selected_group.clone());
+                                                    }
+                                                    if widgets::small_button(
+                                                        ui,
+                                                        i18n::tr("重命名"),
+                                                        Btn::Ghost,
+                                                    )
+                                                    .on_hover_text(i18n::tr(
+                                                        "重命名当前文件夹；其中的连接和子文件夹会同步更新",
+                                                    ))
+                                                    .clicked()
+                                                    {
+                                                        self.manager_inline_edit =
+                                                            Some(ManagerInlineEdit::RenameFolder {
+                                                                path: selected_group.clone(),
+                                                                name: folder_name(&selected_group)
+                                                                    .to_string(),
+                                                                focus: true,
+                                                            });
+                                                        self.manager_inline_error = None;
+                                                    }
+                                                }
+                                            },
+                                        );
                                     });
-                                self.manager_inline_error = None;
-                            }
-                            if widgets::small_button(ui, i18n::tr("删除文件夹"), Btn::Ghost)
-                                .on_hover_text(i18n::tr(
-                                    "删除文件夹；其中的连接和子文件夹会保留并移到上一级",
-                                ))
-                                .clicked()
-                            {
-                                delete_folder_requested = Some(selected_group.clone());
-                            }
-                        });
-                    }
-                    if self.manager_inline_edit.is_some() {
-                        ui.add_space(8.0);
-                        self.connection_folder_editor(ui);
-                    }
-                    ui.add_space(18.0);
-                    if visible.is_empty() {
-                        ui.add_space(32.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new(if total == 0 {
-                                    "还没有连接"
-                                } else {
-                                    "没有匹配的连接"
-                                })
-                                .font(theme::heading_font(16.0))
-                                .color(theme::text()),
-                            );
-                            ui.add_space(5.0);
-                            ui.label(
-                                RichText::new(if total == 0 {
-                                    "点击右上角「新建连接」，添加第一台 SSH 主机。"
-                                } else {
-                                    "换一个关键词，或点击左侧「全部」清除筛选。"
-                                })
-                                .size(11.5)
-                                .color(theme::muted()),
-                            );
-                        });
-                        ui.add_space(32.0);
-                    } else {
-                        let columns = if content_width >= 800.0 { 2usize } else { 1usize };
-                        let gap = 13.0_f32;
-                        let card_width =
-                            (content_width - gap * (columns.saturating_sub(1) as f32)) / columns as f32;
-                        for chunk in visible.chunks(columns) {
-                            ui.horizontal_top(|ui| {
-                                for (column, index) in chunk.iter().enumerate() {
-                                    if column > 0 {
-                                        ui.add_space(gap);
+                                    if self.manager_inline_edit.is_some() {
+                                        ui.add_space(10.0);
+                                        self.connection_folder_editor(ui);
                                     }
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(card_width, 158.0),
-                                        Layout::top_down(Align::Min),
-                                        |ui| {
-                                            calm_host_card(
-                                                ui,
-                                                &all[*index],
-                                                card_width,
-                                                states[*index],
-                                                &mut action,
-                                            );
-                                        },
-                                    );
-                                }
-                            });
-                            ui.add_space(gap);
-                        }
-                    }
-                    ui.add_space(10.0);
+                                    ui.add_space(12.0);
+                                    ui.separator();
+                                    ui.add_space(12.0);
+                                    if visible.is_empty() {
+                                        let no_matches = !query.is_empty();
+                                        let in_folder = !selected_group.is_empty();
+                                        let (empty_title, empty_desc) = if no_matches {
+                                            (
+                                                i18n::tr("没有匹配的连接").to_string(),
+                                                if ui_en() {
+                                                    "Try another keyword, or clear the search."
+                                                        .to_string()
+                                                } else {
+                                                    "换一个关键词，或清空搜索。".to_string()
+                                                },
+                                            )
+                                        } else if in_folder {
+                                            (
+                                                if ui_en() {
+                                                    format!(
+                                                        "No connections in \"{}\"",
+                                                        folder_label
+                                                    )
+                                                } else {
+                                                    format!("「{}」里还没有连接", folder_label)
+                                                },
+                                                if ui_en() {
+                                                    "Create an SSH / SFTP connection here, or edit an existing connection into this folder."
+                                                        .to_string()
+                                                } else {
+                                                    "在这里新建 SSH / SFTP 连接，或把已有连接编辑到该文件夹。"
+                                                        .to_string()
+                                                },
+                                            )
+                                        } else {
+                                            (
+                                                i18n::tr("还没有连接").to_string(),
+                                                if ui_en() {
+                                                    "Create your first SSH host, or import an existing connections JSON."
+                                                        .to_string()
+                                                } else {
+                                                    "创建第一台 SSH 主机，或导入已有连接 JSON。"
+                                                        .to_string()
+                                                },
+                                            )
+                                        };
+                                        let empty_height = (ui.available_height() - 2.0).max(260.0);
+                                        egui::Frame::none()
+                                            .fill(theme::panel_alt())
+                                            .stroke(Stroke::new(1.0_f32, theme::soft()))
+                                            .rounding(Rounding::same(14.0))
+                                            .inner_margin(Margin::symmetric(24.0, 24.0))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.set_min_height((empty_height - 48.0).max(220.0));
+                                                ui.vertical_centered(|ui| {
+                                                    ui.add_space(
+                                                        ((empty_height - 48.0 - 258.0) * 0.42)
+                                                            .max(16.0),
+                                                    );
+                                                    let (icon_rect, _) =
+                                                        ui.allocate_exact_size(
+                                                            Vec2::splat(66.0),
+                                                            Sense::hover(),
+                                                        );
+                                                    ui.painter().rect_filled(
+                                                        icon_rect,
+                                                        Rounding::same(20.0),
+                                                        theme::alpha(theme::accent(), 13),
+                                                    );
+                                                    ui.painter().rect_stroke(
+                                                        icon_rect,
+                                                        Rounding::same(20.0),
+                                                        Stroke::new(
+                                                            1.0_f32,
+                                                            theme::alpha(theme::accent(), 24),
+                                                        ),
+                                                    );
+                                                    widgets::paint_folder(
+                                                        ui.painter(),
+                                                        Rect::from_center_size(
+                                                            icon_rect.center(),
+                                                            Vec2::new(32.0, 27.0),
+                                                        ),
+                                                        theme::accent(),
+                                                    );
+                                                    ui.add_space(14.0);
+                                                    ui.label(
+                                                        RichText::new(empty_title)
+                                                            .font(theme::heading_font(17.0))
+                                                            .color(theme::text()),
+                                                    );
+                                                    ui.add_space(5.0);
+                                                    ui.label(
+                                                        RichText::new(empty_desc)
+                                                            .size(11.2)
+                                                            .color(theme::muted()),
+                                                    );
+                                                    ui.add_space(16.0);
+                                                        if no_matches {
+                                                            if widgets::button(
+                                                                ui,
+                                                                i18n::tr("清空搜索"),
+                                                                Btn::Outline,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                self.profiles_search.clear();
+                                                            }
+                                                        } else if in_folder {
+                                                            if widgets::icon_label_button(
+                                                                ui,
+                                                                i18n::tr("新建连接"),
+                                                                Btn::Primary,
+                                                                38.0,
+                                                                12.0,
+                                                                widgets::ButtonIcon::Plus,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                new_connection = true;
+                                                            }
+                                                            ui.add_space(8.0);
+                                                            if widgets::icon_label_button(
+                                                                ui,
+                                                                i18n::tr("新建子文件夹"),
+                                                                Btn::Outline,
+                                                                38.0,
+                                                                11.5,
+                                                                widgets::ButtonIcon::Folder,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                self.manager_inline_edit = Some(
+                                                                    ManagerInlineEdit::NewFolder {
+                                                                        parent: selected_group
+                                                                            .clone(),
+                                                                        name: String::new(),
+                                                                        focus: true,
+                                                                    },
+                                                                );
+                                                                self.manager_inline_error = None;
+                                                            }
+                                                        } else {
+                                                            if widgets::icon_label_button(
+                                                                ui,
+                                                                i18n::tr("新建连接"),
+                                                                Btn::Primary,
+                                                                38.0,
+                                                                12.0,
+                                                                widgets::ButtonIcon::Plus,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                new_connection = true;
+                                                            }
+                                                            ui.add_space(8.0);
+                                                            if widgets::icon_label_button(
+                                                                ui,
+                                                                i18n::tr("导入连接"),
+                                                                Btn::Outline,
+                                                                38.0,
+                                                                11.5,
+                                                                widgets::ButtonIcon::Import,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                import_connections = true;
+                                                            }
+                                                        }
+                                                    ui.add_space(18.0);
+                                                    ui.label(
+                                                        RichText::new(if ui_en() {
+                                                            "Tip: Ctrl+Shift+T creates a connection; edit a connection to move it between folders."
+                                                        } else {
+                                                            "提示：按 Ctrl+Shift+T 新建连接；编辑连接可调整所在文件夹。"
+                                                        })
+                                                        .size(10.0)
+                                                        .color(theme::faint()),
+                                                    );
+                                                });
+                                            });
+                                    } else {
+                                        let columns = if content_inner_width >= 760.0 {
+                                            2usize
+                                        } else {
+                                            1usize
+                                        };
+                                        let gap = 13.0_f32;
+                                        let card_width = (content_inner_width
+                                            - gap * (columns.saturating_sub(1) as f32))
+                                            / columns as f32;
+                                        for chunk in visible.chunks(columns) {
+                                            ui.horizontal_top(|ui| {
+                                                for (column, index) in chunk.iter().enumerate() {
+                                                    if column > 0 {
+                                                        ui.add_space(gap);
+                                                    }
+                                                    ui.allocate_ui_with_layout(
+                                                        Vec2::new(card_width, 158.0),
+                                                        Layout::top_down(Align::Min),
+                                                        |ui| {
+                                                            calm_host_card(
+                                                                ui,
+                                                                &all[*index],
+                                                                card_width,
+                                                                states[*index],
+                                                                &mut action,
+                                                            );
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                            ui.add_space(gap);
+                                        }
+                                    }
+                                    ui.add_space(8.0);
+                                });
                         });
                     });
                 });
