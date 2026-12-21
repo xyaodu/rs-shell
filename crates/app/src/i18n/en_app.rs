@@ -218,6 +218,8 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "重命名" => "Rename",
         "重命名当前文件夹；其中的连接和子文件夹会同步更新" => "Rename the current folder; its connections and subfolders update with it",
         "删除文件夹" => "Delete folder",
+        "删除文件夹；其中的连接和子文件夹会保留并移到上一级" => "Delete folder; its connections and subfolders are kept and moved up one level",
+        "全部（顶层）" => "All (top level)",
         "仅可删除空文件夹；有连接或子文件夹时需先移走" => "Only empty folders can be deleted; move connections and subfolders out first",
         "还没有连接" => "No connections yet",
         "没有匹配的连接" => "No matching connections",

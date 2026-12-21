@@ -1511,6 +1511,7 @@ pub struct App {
     /// stays a live navigation rail).
     calm_nav_hits: Vec<(u8, Rect)>,
     confirm_delete: Option<String>,
+    confirm_delete_folder: Option<String>,
 
     ai: AiPanel,
     selection_popup: Option<SelectionPopup>,
@@ -1706,6 +1707,7 @@ impl App {
             palette_focus_pending: false,
             calm_nav_hits: Vec::new(),
             confirm_delete: None,
+            confirm_delete_folder: None,
             ai: {
                 let mut ai = AiPanel::new(initial_mode);
                 ai.items = initial_items;
@@ -3503,6 +3505,7 @@ impl App {
             || self.show_approval_log
             || self.palette_open
             || self.confirm_delete.is_some()
+            || self.confirm_delete_folder.is_some()
             || !self.pending_approvals.is_empty()
             || self.tabs.iter().any(|tab| tab.files.editor_open())
     }
@@ -5431,7 +5434,9 @@ impl App {
                                 self.manager_inline_error = None;
                             }
                             if widgets::small_button(ui, i18n::tr("删除文件夹"), Btn::Ghost)
-                                .on_hover_text(i18n::tr("仅可删除空文件夹；有连接或子文件夹时需先移走"))
+                                .on_hover_text(i18n::tr(
+                                    "删除文件夹；其中的连接和子文件夹会保留并移到上一级",
+                                ))
                                 .clicked()
                             {
                                 delete_folder_requested = Some(selected_group.clone());
@@ -5506,29 +5511,7 @@ impl App {
             self.manager_inline_error = None;
         }
         if let Some(folder) = delete_folder_requested {
-            let folders_now = all_connection_folders(&self.cfg);
-            let prefix = format!("{folder}/");
-            let has_children = folders_now.iter().any(|item| item.starts_with(&prefix));
-            let has_profiles = self.cfg.profiles.iter().any(|profile| {
-                let group = normalize_folder_path(&profile.group);
-                group == folder || group.starts_with(&prefix)
-            });
-            if has_children || has_profiles {
-                self.toast(i18n::tr("文件夹不为空，请先移走里面的连接和子文件夹"));
-            } else {
-                self.cfg.connection_folders = folders_now
-                    .into_iter()
-                    .filter(|item| item != &folder)
-                    .collect();
-                self.calm_host_group.clear();
-                self.manager_inline_edit = None;
-                self.manager_inline_error = None;
-                self.save_config();
-                self.toast(if ui_en() { format!("Deleted empty folder: {}", folder.replace('/', " / ")) } else { format!(
-                    "已删除空文件夹：{}",
-                    folder.replace('/', " / ")
-                ) });
-            }
+            self.confirm_delete_folder = Some(folder);
         }
         if new_connection {
             let group = self.calm_host_group.clone();
@@ -6673,31 +6656,7 @@ impl App {
                             .clicked()
                         {
                             if let Some(folder) = &selected_folder {
-                                let prefix = format!("{folder}/");
-                                let has_children = all_folders_now
-                                    .iter()
-                                    .any(|path| path.starts_with(&prefix));
-                                let has_profiles = self.cfg.profiles.iter().any(|profile| {
-                                    let group = normalize_folder_path(&profile.group);
-                                    group == *folder || group.starts_with(&prefix)
-                                });
-                                if has_children || has_profiles {
-                                    self.toast(i18n::tr("文件夹不为空，请先移除里面的连接和子文件夹"));
-                                } else {
-                                    let mut folders = all_folders_now.clone();
-                                    folders.remove(folder);
-                                    self.cfg.connection_folders = folders.into_iter().collect();
-                                    self.manager_selection = None;
-                                    self.manager_folder = folder_parent(folder).to_string();
-                                    self.manager_collapsed.remove(folder);
-                                    self.manager_inline_edit = None;
-                                    self.manager_inline_error = None;
-                                    self.save_config();
-                                    self.toast(if ui_en() { format!("Deleted empty folder: {}", folder.replace('/', " / ")) } else { format!(
-                                        "已删除空文件夹：{}",
-                                        folder.replace('/', " / ")
-                                    ) });
-                                }
+                                self.confirm_delete_folder = Some(folder.clone());
                             } else if let Some(profile) = &selected_profile {
                                 action = Some(SidebarAction::Delete(profile.id.clone()));
                             }
@@ -10382,6 +10341,7 @@ impl App {
         self.settings_window(ctx);
         self.command_manager_window(ctx);
         self.confirm_window(ctx);
+        self.confirm_delete_folder_window(ctx);
         self.files_editor_window(ctx);
         self.help_window(ctx);
         self.skills_window(ctx);
@@ -12958,6 +12918,164 @@ impl App {
             }
         } else if cancel {
             self.confirm_delete = None;
+        }
+    }
+
+    fn confirm_delete_folder_window(&mut self, ctx: &egui::Context) {
+        if self.confirm_delete_folder.is_some()
+            && self.pending_approvals.is_empty()
+            && escape_pressed(ctx)
+        {
+            self.confirm_delete_folder = None;
+            return;
+        }
+        let Some(folder) = self.confirm_delete_folder.clone() else {
+            return;
+        };
+        let folders_now = all_connection_folders(&self.cfg);
+        if !folders_now.contains(&folder) {
+            self.confirm_delete_folder = None;
+            return;
+        }
+        let old_prefix = format!("{folder}/");
+        let child_folders = folders_now
+            .iter()
+            .filter(|path| path.starts_with(&old_prefix))
+            .count();
+        let profiles = self
+            .cfg
+            .profiles
+            .iter()
+            .filter(|profile| {
+                let group = normalize_folder_path(&profile.group);
+                group == folder || group.starts_with(&old_prefix)
+            })
+            .count();
+        let parent = folder_parent(&folder).to_string();
+        let parent_label = if parent.is_empty() {
+            i18n::tr("全部（顶层）").to_string()
+        } else {
+            parent.replace('/', " / ")
+        };
+        let folder_label = folder.replace('/', " / ");
+        let mut cancel = false;
+        let mut confirmed = false;
+        let width = 450.0;
+        widgets::modal(ctx, "confirm-delete-folder", width, |ui| {
+            if modal_header(ui, i18n::tr("删除文件夹"), None, width) {
+                cancel = true;
+            }
+            egui::Frame::none()
+                .inner_margin(Margin::symmetric(16.0, 14.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let message = if profiles == 0 && child_folders == 0 {
+                        if ui_en() {
+                            format!(
+                                "Delete folder \"{folder_label}\"? It is empty; this cannot be undone."
+                            )
+                        } else {
+                            format!("确定删除空文件夹「{folder_label}」？删除后不可恢复。")
+                        }
+                    } else if ui_en() {
+                        let kept = match (profiles, child_folders) {
+                            (0, folders) => format!("Its {folders} subfolder(s)"),
+                            (profiles, 0) => format!("Its {profiles} connection(s)"),
+                            (profiles, folders) => format!(
+                                "Its {profiles} connection(s) and {folders} subfolder(s)"
+                            ),
+                        };
+                        format!(
+                            "Delete folder \"{folder_label}\"? {kept} will be kept and moved to \"{parent_label}\". No connections will be deleted."
+                        )
+                    } else {
+                        let kept = match (profiles, child_folders) {
+                            (0, folders) => format!("其中的 {folders} 个子文件夹"),
+                            (profiles, 0) => format!("其中的 {profiles} 个连接"),
+                            (profiles, folders) => {
+                                format!("其中的 {profiles} 个连接和 {folders} 个子文件夹")
+                            }
+                        };
+                        format!(
+                            "确定删除文件夹「{folder_label}」？{kept}不会被删除，会移到「{parent_label}」。"
+                        )
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(message).size(12.5).color(theme::text()))
+                            .wrap(),
+                    );
+                });
+            modal_footer(ui, width, |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::small_button(ui, i18n::tr("删除文件夹"), Btn::Danger)
+                            .clicked()
+                        {
+                            confirmed = true;
+                        }
+                        if widgets::small_button(ui, i18n::tr("取消"), Btn::Ghost).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        });
+        if confirmed {
+            let Some((moved_profiles, moved_folders)) =
+                delete_folder_preserving_contents(&mut self.cfg, &folder)
+            else {
+                self.confirm_delete_folder = None;
+                return;
+            };
+            let parent = folder_parent(&folder).to_string();
+            let old_prefix = format!("{folder}/");
+            if self.calm_host_group == folder || self.calm_host_group.starts_with(&old_prefix) {
+                self.calm_host_group = parent.clone();
+            }
+            if self.manager_folder == folder || self.manager_folder.starts_with(&old_prefix) {
+                let next_manager_folder =
+                    if let Some(rest) = self.manager_folder.strip_prefix(&old_prefix) {
+                        join_folder_path(&parent, rest)
+                    } else {
+                        parent.clone()
+                    };
+                self.manager_folder = next_manager_folder;
+            }
+            if matches!(
+                &self.manager_selection,
+                Some(ManagerSelection::Folder(path))
+                    if path == &folder || path.starts_with(&old_prefix)
+            ) {
+                self.manager_selection = None;
+            }
+            self.manager_collapsed
+                .retain(|path| path != &folder && !path.starts_with(&old_prefix));
+            self.manager_inline_edit = None;
+            self.manager_inline_error = None;
+            self.confirm_delete_folder = None;
+            self.save_config();
+            let parent_label = if parent.is_empty() {
+                i18n::tr("全部（顶层）").to_string()
+            } else {
+                parent.replace('/', " / ")
+            };
+            self.toast(if moved_profiles == 0 && moved_folders == 0 {
+                if ui_en() {
+                    format!("Deleted empty folder: {}", folder.replace('/', " / "))
+                } else {
+                    format!("已删除空文件夹：{}", folder.replace('/', " / "))
+                }
+            } else if ui_en() {
+                format!(
+                    "Folder deleted; {moved_profiles} connection(s) and {moved_folders} subfolder(s) moved to {parent_label}"
+                )
+            } else {
+                format!(
+                    "已删除文件夹；{moved_profiles} 个连接、{moved_folders} 个子文件夹已移到「{parent_label}」"
+                )
+            });
+        } else if cancel {
+            self.confirm_delete_folder = None;
         }
     }
 
@@ -16030,6 +16148,7 @@ impl App {
             || self.show_conversation_picker
             || self.palette_open
             || self.confirm_delete.is_some()
+            || self.confirm_delete_folder.is_some()
             || !self.pending_approvals.is_empty()
             || self.tabs.iter().any(|tab| tab.files.editor_open())
     }
@@ -17583,6 +17702,64 @@ fn new_folder_path(parent: &str, name: &str) -> String {
     normalize_folder_path(&combined)
 }
 
+fn join_folder_path(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+/// Delete only the folder entry while keeping every connection and child
+/// folder. Contents are promoted to the deleted folder's parent (root when it
+/// has no parent); collisions merge into the existing folder. Returns the
+/// number of moved connections and descendant folders, or `None` if the
+/// folder no longer exists.
+fn delete_folder_preserving_contents(
+    cfg: &mut AppConfig,
+    folder: &str,
+) -> Option<(usize, usize)> {
+    let folder = normalize_folder_path(folder);
+    let folders = all_connection_folders(cfg);
+    if !folders.contains(&folder) {
+        return None;
+    }
+    let old_prefix = format!("{folder}/");
+    let parent = folder_parent(&folder).to_string();
+    let mut moved_profiles = 0usize;
+    for profile in &mut cfg.profiles {
+        let group = normalize_folder_path(&profile.group);
+        if group == folder {
+            profile.group = parent.clone();
+            moved_profiles += 1;
+        } else if let Some(rest) = group.strip_prefix(&old_prefix) {
+            profile.group = join_folder_path(&parent, rest);
+            moved_profiles += 1;
+        }
+    }
+    let moved_folders = folders
+        .iter()
+        .filter(|path| path.starts_with(&old_prefix))
+        .count();
+    let mut next_folders = BTreeSet::new();
+    for path in &folders {
+        if path == &folder {
+            continue;
+        }
+        let promoted = if let Some(rest) = path.strip_prefix(&old_prefix) {
+            join_folder_path(&parent, rest)
+        } else {
+            path.clone()
+        };
+        add_folder_with_prefixes(&mut next_folders, &promoted);
+    }
+    for profile in &cfg.profiles {
+        add_folder_with_prefixes(&mut next_folders, &profile.group);
+    }
+    cfg.connection_folders = next_folders.into_iter().collect();
+    Some((moved_profiles, moved_folders))
+}
+
 fn add_folder_with_prefixes(folders: &mut BTreeSet<String>, path: &str) {
     let path = normalize_folder_path(path);
     if path.is_empty() {
@@ -19050,6 +19227,74 @@ mod server_info_tests {
         assert_eq!(key_editor.key_path, "C:\\temp\\id_ed25519");
         assert_eq!(key_editor.passphrase, "unit-passphrase");
         assert_eq!(key_editor.password, "");
+    }
+
+    #[test]
+    fn deleting_folder_keeps_connections_and_promotes_subfolders() {
+        let mut cfg = AppConfig::default();
+        cfg.connection_folders = vec![
+            "prod".into(),
+            "prod/web".into(),
+            "prod/web/cache".into(),
+            "prod/empty".into(),
+            "staging".into(),
+        ];
+        let mut direct = ServerProfile::new("direct", "10.0.0.1", "root");
+        direct.group = "prod".into();
+        let mut web = ServerProfile::new("web", "10.0.0.2", "root");
+        web.group = "prod/web".into();
+        let mut cache = ServerProfile::new("cache", "10.0.0.3", "root");
+        cache.group = "prod/web/cache".into();
+        let mut staging = ServerProfile::new("staging", "10.0.0.4", "root");
+        staging.group = "staging".into();
+        cfg.profiles = vec![direct, web, cache, staging];
+
+        assert_eq!(delete_folder_preserving_contents(&mut cfg, "prod"), Some((3, 3)));
+        assert_eq!(cfg.profiles.len(), 4);
+        assert_eq!(cfg.profiles[0].group, "");
+        assert_eq!(cfg.profiles[1].group, "web");
+        assert_eq!(cfg.profiles[2].group, "web/cache");
+        assert_eq!(cfg.profiles[3].group, "staging");
+        let folders = all_connection_folders(&cfg);
+        assert!(!folders.contains("prod"));
+        for expected in ["web", "web/cache", "empty", "staging"] {
+            assert!(folders.contains(expected), "missing promoted folder {expected}");
+        }
+
+        // A nested folder promotes to its parent rather than to the root.
+        let mut nested = AppConfig::default();
+        nested.connection_folders = vec![
+            "a".into(),
+            "a/b".into(),
+            "a/b/c".into(),
+            "a/b/empty".into(),
+            "other".into(),
+        ];
+        let mut p1 = ServerProfile::new("p1", "10.0.0.5", "root");
+        p1.group = "a/b".into();
+        let mut p2 = ServerProfile::new("p2", "10.0.0.6", "root");
+        p2.group = "a/b/c".into();
+        let mut p3 = ServerProfile::new("p3", "10.0.0.7", "root");
+        p3.group = "a".into();
+        nested.profiles = vec![p1, p2, p3];
+        assert_eq!(
+            delete_folder_preserving_contents(&mut nested, "a/b"),
+            Some((2, 2))
+        );
+        assert_eq!(nested.profiles[0].group, "a");
+        assert_eq!(nested.profiles[1].group, "a/c");
+        assert_eq!(nested.profiles[2].group, "a");
+        let nested_folders = all_connection_folders(&nested);
+        assert!(!nested_folders.contains("a/b"));
+        assert!(nested_folders.contains("a/c"));
+        assert!(nested_folders.contains("a/empty"));
+
+        // An empty folder is removed, and a missing folder is a no-op.
+        let mut empty = AppConfig::default();
+        empty.connection_folders = vec!["empty".into()];
+        assert_eq!(delete_folder_preserving_contents(&mut empty, "empty"), Some((0, 0)));
+        assert!(empty.connection_folders.is_empty());
+        assert_eq!(delete_folder_preserving_contents(&mut empty, "missing"), None);
     }
 
     #[test]
