@@ -25,6 +25,7 @@ rs-shell 是一个用 Rust 从零编写的桌面 SSH / SFTP 终端与运维工�
 - **🦀 Rust 原生**：`russh` + `russh-sftp` + `vt100` + `tokio` + `eframe/egui`，从协议栈到界面一整套原生实现，不携带浏览器内核或 Node.js 运行时。
 - **🤖 Agent 就在终端里**：OpenAI 兼容、工具调用、流式输出、上下文压缩；命令真正送进你选中的 SSH 终端。
 - **🔐 权限由 Rust / UI 强制执行**：终端逐条审批，高危技能隔离，凭据用 Windows DPAPI / macOS Keychain 加密。
+- **📁 SFTP 文件传输**：树形浏览、拖拽上传、下载到默认文件夹；上传 / 下载显示实时百分比、大小与速度。
 - **📦 双平台发行**：Windows x64 便携 zip + macOS Universal `.app`（Apple Silicon + Intel，arm64 + x86_64）。
 
 ## 快速开始

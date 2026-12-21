@@ -10225,9 +10225,11 @@ impl App {
                     status_separator(ui);
                     let active_tab = self.tabs.get(self.active);
                     let context = match active_tab.map(|tab| tab.pane) {
-                        Some(MainView::Files) => {
-                            "SFTP · 64 KiB 分块传输 · 每 512 KiB 显示进度".to_string()
-                        }
+                        Some(MainView::Files) => if ui_en() {
+                            "SFTP · 64 KiB chunks · live upload/download progress".to_string()
+                        } else {
+                            "SFTP · 64 KiB 分块传输 · 实时上传/下载进度".to_string()
+                        },
                         Some(MainView::Monitor) => "性能监控 · 每 2 秒采样 · 只读".to_string(),
                         _ => "SSH · SFTP · 本地 Agent".to_string(),
                     };

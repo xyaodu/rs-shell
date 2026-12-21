@@ -25,6 +25,7 @@ rs-shell is a desktop SSH / SFTP terminal and operations workbench written from 
 - **🦀 Rust-native**: `russh` + `russh-sftp` + `vt100` + `tokio` + `eframe/egui` — a fully native implementation from the protocol stack to the interface, carrying no browser engine or Node.js runtime.
 - **🤖 The Agent lives in the terminal**: OpenAI-compatible, tool calling, streaming output, context compaction; commands actually go into the SSH terminal you selected.
 - **🔐 Permissions enforced in Rust / the UI**: per-action approval, high-risk skills quarantined, credentials encrypted with Windows DPAPI / macOS Keychain.
+- **📁 SFTP file transfer**: tree browsing, drag-and-drop uploads, downloads to the default folder, with live upload/download percentage, size, and speed.
 - **📦 Dual-platform distribution**: a Windows x64 portable zip plus a macOS Universal `.app` (Apple Silicon + Intel, arm64 + x86_64).
 
 ## Quick Start

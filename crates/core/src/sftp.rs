@@ -12,6 +12,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 const CHUNK: usize = 64 * 1024;
+/// Report progress after every chunk so small files show intermediate progress
+/// too, not only after the old 512 KiB threshold.
+const PROGRESS_STEP_BYTES: u64 = CHUNK as u64;
 
 #[derive(Debug, Clone)]
 pub struct RemoteEntry {
@@ -259,7 +262,7 @@ async fn handle_request(
                 }
                 local_file.write_all(&buf[..n]).await?;
                 transferred += n as u64;
-                if transferred - last_report >= 512 * 1024 {
+                if transferred - last_report >= PROGRESS_STEP_BYTES {
                     last_report = transferred;
                     let _ = ev_tx.send(SftpEvent::Progress {
                         id,
@@ -293,7 +296,7 @@ async fn handle_request(
                 }
                 remote_file.write_all(&buf[..n]).await?;
                 transferred += n as u64;
-                if transferred - last_report >= 512 * 1024 {
+                if transferred - last_report >= PROGRESS_STEP_BYTES {
                     last_report = transferred;
                     let _ = ev_tx.send(SftpEvent::Progress {
                         id,
