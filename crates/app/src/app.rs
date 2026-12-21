@@ -1714,6 +1714,16 @@ impl App {
             applied_terminal_font,
             toast: None,
         };
+        // Make the default download folder ready before the first transfer.
+        // Failures are non-fatal: download/open-folder paths retry the
+        // creation and report a clear error if the folder is unavailable.
+        let initial_download_dir = app.cfg.ui.download_dir_or_default();
+        if let Err(error) = std::fs::create_dir_all(&initial_download_dir) {
+            eprintln!(
+                "无法创建下载目录 {}：{error}",
+                initial_download_dir.display()
+            );
+        }
         app.start_agent(false);
         app
     }
@@ -12299,7 +12309,7 @@ impl App {
                                 widgets::text_input(
                                     ui,
                                     &mut dir,
-                                    i18n::tr("留空则使用 Downloads/rs-shell"),
+                                    i18n::tr("留空则使用桌面上的 rs-shell 文件夹"),
                                     width,
                                     27.0,
                                     false,

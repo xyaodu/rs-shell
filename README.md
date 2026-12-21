@@ -59,6 +59,7 @@ cargo build --release -p rs-shell -j 1
 
 - 本地配置：Windows `%APPDATA%\rs-shell\config.json`，macOS `~/Library/Application Support/rs-shell/config.json`；审批记录 `approvals.json`。
 - 凭据：Windows 用 DPAPI 加密为密文写入同目录 `secrets.json`；macOS 存入系统 Keychain，`secrets.json` 仅保存指向 Keychain 条目的随机索引。
+- 下载目录：SFTP 下载默认保存到桌面上的 `rs-shell` 文件夹（首次启动时自动创建）；可在「设置 → 窗口与布局 → SFTP 与布局 → 下载文件夹」配置自定义路径，留空恢复默认。
 - 升级兼容：大小写敏感系统上，若新 `rs-shell/config.json` 尚不存在但旧 `RS-shell/config.json` 存在，程序会回退使用旧目录；两者同时存在时以新目录为准，旧目录不合并、不删除。`RS_SHELL_CONFIG_DIR` / `RS_SHELL_AI_KEY` 环境变量名保留不变。
 
 ## 开发与贡献

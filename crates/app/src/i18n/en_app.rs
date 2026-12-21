@@ -587,7 +587,7 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "显示 Agent 左侧的任务列表" => "Show the task list to the left of the Agent",
         "可在标签栏左上角的文件夹按钮或顶部「连接」中打开；主机列表仅在使用时显示。" => "Open it from the folder button at the top left of the tab strip or Connection at the top; the host list only appears while in use.",
         "下载文件夹" => "Download folder",
-        "留空则使用 Downloads/rs-shell" => "Leave empty to use Downloads/rs-shell",
+        "留空则使用桌面上的 rs-shell 文件夹" => "Leave empty to use the rs-shell folder on your Desktop",
         "选择…" => "Choose…",
         "选择默认下载文件夹" => "Choose default download folder",
         "界面语言" => "Interface language",

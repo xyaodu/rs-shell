@@ -2,6 +2,12 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 变更
+
+- SFTP 默认下载目录改为桌面上的 `rs-shell` 文件夹；首次启动时自动创建，设置中仍可配置自定义默认下载路径。
+
 ## [1.0.2] - 2026-12-19
 
 ### 界面

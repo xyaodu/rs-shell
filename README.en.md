@@ -59,6 +59,7 @@ Permissions are enforced by Rust / the UI, not by prompts; the terminal is View-
 
 - Local configuration: Windows `%APPDATA%\rs-shell\config.json`, macOS `~/Library/Application Support/rs-shell/config.json`; approval records in `approvals.json`.
 - Credentials: on Windows they are encrypted with DPAPI into `secrets.json`; on macOS they are stored in the system Keychain, and `secrets.json` keeps only a random index into the Keychain entries.
+- Downloads: SFTP downloads go to the `rs-shell` folder on your Desktop by default (created on first launch). Change it under Settings → Window & layout → SFTP & layout → Download folder; leave the field empty to restore the default.
 - Upgrade compatibility: on case-sensitive filesystems, if the new `rs-shell/config.json` does not exist yet but a legacy `RS-shell/config.json` does, the app falls back to the legacy directory. If both exist, the new directory wins; the old one is not merged or deleted. The `RS_SHELL_CONFIG_DIR` / `RS_SHELL_AI_KEY` environment variable names remain unchanged.
 
 ## Development & Contributing
