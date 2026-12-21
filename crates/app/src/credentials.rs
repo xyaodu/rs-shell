@@ -311,6 +311,18 @@ impl SecretStore {
         self.set_profile_secret(profile_id, None, passphrase)
     }
 
+    /// Replace both profile credentials together. Passing `Some("")` clears
+    /// the corresponding entry, so saving a connection from the editor can
+    /// remove a credential the user deliberately erased.
+    pub fn store_profile_credentials(
+        &mut self,
+        profile_id: &str,
+        password: Option<&str>,
+        passphrase: Option<&str>,
+    ) -> Result<(), String> {
+        self.set_profile_secret(profile_id, password, passphrase)
+    }
+
     pub fn remove_profile(&mut self, profile_id: &str) -> bool {
         let Some(secret) = self.profiles.remove(profile_id) else {
             return false;
@@ -387,6 +399,36 @@ mod tests {
         assert!(!store.profiles.contains_key("profile-1"));
         store.store_api_key("").unwrap();
         assert!(store.api_key().unwrap().is_none());
+    }
+
+    #[test]
+    fn store_profile_credentials_replaces_both_slots_and_clears_on_empty() {
+        let mut store = SecretStore::default();
+        store
+            .store_profile_credentials("profile-2", Some("unit-password"), Some("unit-passphrase"))
+            .unwrap();
+        assert_eq!(
+            store.password_for("profile-2").unwrap().as_deref(),
+            Some("unit-password")
+        );
+        assert_eq!(
+            store.passphrase_for("profile-2").unwrap().as_deref(),
+            Some("unit-passphrase")
+        );
+
+        store
+            .store_profile_credentials("profile-2", Some(""), Some("new-passphrase"))
+            .unwrap();
+        assert!(store.password_for("profile-2").unwrap().is_none());
+        assert_eq!(
+            store.passphrase_for("profile-2").unwrap().as_deref(),
+            Some("new-passphrase")
+        );
+
+        store
+            .store_profile_credentials("profile-2", Some(""), Some(""))
+            .unwrap();
+        assert!(!store.profiles.contains_key("profile-2"));
     }
 
     #[test]

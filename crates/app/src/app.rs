@@ -680,6 +680,9 @@ struct ProfileEditor {
     username: String,
     auth_kind: usize,
     key_path: String,
+    password: String,
+    passphrase: String,
+    reveal_secret: bool,
     group: String,
     note: String,
     known_host_key: Option<String>,
@@ -691,11 +694,34 @@ struct ProfileEditor {
 }
 
 impl ProfileEditor {
-    fn from_profile(profile: &ServerProfile) -> Self {
+    fn from_profile(profile: &ServerProfile, secret_store: &credentials::SecretStore) -> Self {
         let (auth_kind, key_path) = match &profile.auth {
             AuthMethod::Password => (0, String::new()),
             AuthMethod::PrivateKey { path } => (1, path.clone()),
         };
+        let mut password = String::new();
+        let mut passphrase = String::new();
+        let mut error: Option<String> = None;
+        let loaded = match &profile.auth {
+            AuthMethod::Password => secret_store
+                .password_for(&profile.id)
+                .map(|saved| password = saved.unwrap_or_default()),
+            AuthMethod::PrivateKey { .. } => secret_store
+                .passphrase_for(&profile.id)
+                .map(|saved| passphrase = saved.unwrap_or_default()),
+        };
+        if let Err(issue) = loaded {
+            eprintln!(
+                "无法解密连接 {} 的已保存凭据：{issue}",
+                profile.id
+            );
+            let prefix = if ui_en() {
+                "Saved credentials could not be decrypted (they may be from another user or machine). Please enter them again."
+            } else {
+                "已保存的凭据无法解密（可能来自其他用户或机器），请重新输入。"
+            };
+            error = Some(format!("{prefix} {issue}"));
+        }
         Self {
             id: profile.id.clone(),
             is_new: false,
@@ -705,11 +731,14 @@ impl ProfileEditor {
             username: profile.username.clone(),
             auth_kind,
             key_path,
+            password,
+            passphrase,
+            reveal_secret: false,
             group: profile.group.clone(),
             note: profile.note.clone(),
             known_host_key: profile.known_host_key.clone(),
             last_connected_at: profile.last_connected_at,
-            error: None,
+            error,
             test_running: false,
             test_ok: None,
             test_message: None,
@@ -726,6 +755,9 @@ impl ProfileEditor {
             username: "root".into(),
             auth_kind: 0,
             key_path: String::new(),
+            password: String::new(),
+            passphrase: String::new(),
+            reveal_secret: false,
             group: String::new(),
             note: String::new(),
             known_host_key: None,
@@ -7441,7 +7473,8 @@ impl App {
             SidebarAction::Select(id) => self.selected_profile = Some(id),
             SidebarAction::Edit(id) => {
                 if let Some(profile) = self.cfg.find(&id).cloned() {
-                    self.editor = Some(ProfileEditor::from_profile(&profile));
+                    self.editor =
+                        Some(ProfileEditor::from_profile(&profile, &self.secret_store));
                 }
             }
             SidebarAction::Connect(profile) => self.begin_connect(profile),
@@ -10585,6 +10618,36 @@ impl App {
         }
     }
 
+    /// Persist the credentials typed in the connection editor through the
+    /// platform credential vault. The active auth method owns the secret;
+    /// the other slot is cleared so switching methods cannot leave stale
+    /// credentials behind. An empty value intentionally removes that secret.
+    fn apply_editor_credentials(
+        &mut self,
+        profile: &ServerProfile,
+        editor: &ProfileEditor,
+    ) -> Result<bool, String> {
+        let is_key = editor.auth_kind == 1;
+        let password = if is_key { "" } else { editor.password.as_str() };
+        let passphrase = if is_key {
+            editor.passphrase.as_str()
+        } else {
+            ""
+        };
+        let had_saved = self.secret_store.profiles.contains_key(&profile.id);
+        self.secret_store.store_profile_credentials(
+            &profile.id,
+            Some(password),
+            Some(passphrase),
+        )?;
+        let has_saved = self.secret_store.profiles.contains_key(&profile.id);
+        if had_saved || has_saved {
+            self.secret_store
+                .save(&self.config_path.with_file_name("secrets.json"))?;
+        }
+        Ok(has_saved)
+    }
+
     fn profile_editor_window(&mut self, ctx: &egui::Context) {
         if self.editor.is_some() && self.pending_approvals.is_empty() && escape_pressed(ctx) {
             self.editor = None;
@@ -10641,7 +10704,9 @@ impl App {
                         let options = [(0usize, i18n::tr("密码")), (1usize, i18n::tr("私钥"))];
                         widgets::segmented(ui, &mut editor.auth_kind, &options);
                         ui.label(
-                            RichText::new("连接时输入，可选加密保存")
+                            RichText::new(i18n::tr(
+                                "保存时加密存储到本机凭据库；留空则连接时再输入",
+                            ))
                                 .size(10.5)
                                 .color(theme::faint()),
                         );
@@ -10655,6 +10720,47 @@ impl App {
                                 input_width,
                                 29.0,
                                 true,
+                            );
+                        });
+                        form_row(ui, i18n::tr("私钥口令（没有则留空）"), 150.0, |ui| {
+                            ui.horizontal(|ui| {
+                                widgets::secret_input(
+                                    ui,
+                                    &mut editor.passphrase,
+                                    i18n::tr("留空则连接时再输入"),
+                                    input_width - 34.0,
+                                    29.0,
+                                    !editor.reveal_secret,
+                                );
+                                widgets::eye_toggle(ui, &mut editor.reveal_secret, 28.0);
+                            });
+                            ui.label(
+                                RichText::new(i18n::tr(
+                                    "使用本机凭据加密；不会明文写入 config.json，仅当前用户可解密。",
+                                ))
+                                .size(10.0)
+                                .color(theme::faint()),
+                            );
+                        });
+                    } else {
+                        form_row(ui, "密码", 150.0, |ui| {
+                            ui.horizontal(|ui| {
+                                widgets::secret_input(
+                                    ui,
+                                    &mut editor.password,
+                                    i18n::tr("留空则连接时再输入"),
+                                    input_width - 34.0,
+                                    29.0,
+                                    !editor.reveal_secret,
+                                );
+                                widgets::eye_toggle(ui, &mut editor.reveal_secret, 28.0);
+                            });
+                            ui.label(
+                                RichText::new(i18n::tr(
+                                    "使用本机凭据加密；不会明文写入 config.json，仅当前用户可解密。",
+                                ))
+                                .size(10.0)
+                                .color(theme::faint()),
                             );
                         });
                     }
@@ -10790,17 +10896,29 @@ impl App {
         if save {
             match editor.to_profile() {
                 Ok(profile) => {
-                    if editor.is_new {
-                        self.cfg.profiles.push(profile.clone());
-                    } else if let Some(existing) = self.cfg.find_mut(&profile.id) {
-                        *existing = profile.clone();
+                    match self.apply_editor_credentials(&profile, &editor) {
+                        Ok(credentials_saved) => {
+                            if editor.is_new {
+                                self.cfg.profiles.push(profile.clone());
+                            } else if let Some(existing) = self.cfg.find_mut(&profile.id) {
+                                *existing = profile.clone();
+                            }
+                            self.selected_profile = Some(profile.id);
+                            self.cfg.connection_folders =
+                                all_connection_folders(&self.cfg).into_iter().collect();
+                            self.save_config();
+                            self.toast(if credentials_saved {
+                                i18n::tr("连接已保存，凭据已加密保存")
+                            } else {
+                                i18n::tr("连接已保存")
+                            });
+                            self.editor = None;
+                        }
+                        Err(error) => {
+                            editor.error = Some(error);
+                            self.editor = Some(editor);
+                        }
                     }
-                    self.selected_profile = Some(profile.id);
-                    self.cfg.connection_folders =
-                        all_connection_folders(&self.cfg).into_iter().collect();
-                    self.save_config();
-                    self.toast(i18n::tr("连接已保存"));
-                    self.editor = None;
                 }
                 Err(error) => {
                     editor.error = Some(error);
@@ -18903,6 +19021,35 @@ mod server_info_tests {
         assert_eq!(new_folder_path("a", "b/c"), "a/b/c");
         assert_eq!(new_folder_path("a", "  "), "");
         assert_eq!(new_folder_path(" a ", "/b/"), "a/b");
+    }
+
+    #[test]
+    fn connection_editor_loads_saved_credentials_for_editing() {
+        let mut profile = ServerProfile::new("lab", "127.0.0.1", "dev");
+        profile.port = 2222;
+        let mut store = credentials::SecretStore::default();
+        store
+            .store_profile_password(&profile.id, Some("unit-password"))
+            .unwrap();
+
+        let editor = ProfileEditor::from_profile(&profile, &store);
+        assert_eq!(editor.auth_kind, 0);
+        assert_eq!(editor.password, "unit-password");
+        assert_eq!(editor.passphrase, "");
+        assert!(editor.error.is_none());
+
+        let mut key_profile = profile.clone();
+        key_profile.auth = AuthMethod::PrivateKey {
+            path: "C:\\temp\\id_ed25519".into(),
+        };
+        store
+            .store_profile_passphrase(&key_profile.id, Some("unit-passphrase"))
+            .unwrap();
+        let key_editor = ProfileEditor::from_profile(&key_profile, &store);
+        assert_eq!(key_editor.auth_kind, 1);
+        assert_eq!(key_editor.key_path, "C:\\temp\\id_ed25519");
+        assert_eq!(key_editor.passphrase, "unit-passphrase");
+        assert_eq!(key_editor.password, "");
     }
 
     #[test]
