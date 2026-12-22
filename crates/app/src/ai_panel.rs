@@ -2273,6 +2273,229 @@ fn render_markdown(ui: &mut Ui, text: &str, error: bool, width: f32, actions: &m
     }
 }
 
+fn markdown_heading(line: &str) -> Option<(usize, &str)> {
+    let level = line.chars().take_while(|ch| *ch == '#').count();
+    if level == 0 || level > 6 {
+        return None;
+    }
+    let text = line[level..].trim_start();
+    if text.is_empty() {
+        None
+    } else {
+        Some((level, text))
+    }
+}
+
+fn parse_markdown_table_row(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('|') {
+        return None;
+    }
+    let inner = trimmed.trim_matches('|');
+    let cells: Vec<String> = inner
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect();
+    if cells.is_empty() {
+        None
+    } else {
+        Some(cells)
+    }
+}
+
+fn is_markdown_table_separator(line: &str) -> bool {
+    let Some(cells) = parse_markdown_table_row(line) else {
+        return false;
+    };
+    !cells.is_empty()
+        && cells.iter().all(|cell| {
+            let trimmed = cell.trim().trim_matches(':');
+            !trimmed.is_empty() && trimmed.chars().all(|ch| ch == '-' || ch == ' ')
+        })
+}
+
+fn render_artifact_table(ui: &mut Ui, rows: &[Vec<String>]) {
+    if rows.is_empty() {
+        return;
+    }
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+    let salt = rows
+        .first()
+        .map(|row| row.join("|"))
+        .unwrap_or_default();
+    egui::ScrollArea::horizontal()
+        .id_salt(("artifact-md-table-scroll", salt.clone()))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            egui::Grid::new(("artifact-md-table", salt))
+                .num_columns(columns)
+                .striped(true)
+                .spacing([10.0, 4.0])
+                .show(ui, |ui| {
+                    for (row_index, cells) in rows.iter().enumerate() {
+                        for column in 0..columns {
+                            let text = cells
+                                .get(column)
+                                .map(String::as_str)
+                                .unwrap_or("")
+                                .trim_matches('`');
+                            ui.add(egui::Label::new(
+                                egui::RichText::new(text)
+                                    .font(if row_index == 0 {
+                                        theme::heading_font(10.8)
+                                    } else {
+                                        theme::body_font(10.8)
+                                    })
+                                    .color(if row_index == 0 {
+                                        theme::text()
+                                    } else {
+                                        theme::text_soft()
+                                    }),
+                            ));
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+fn render_artifact_prose(ui: &mut Ui, prose: &str, width: f32, body: Color32) {
+    let lines: Vec<&str> = prose.lines().collect();
+    let mut index = 0;
+    while index < lines.len() {
+        let trimmed = lines[index].trim();
+        if trimmed.is_empty() {
+            ui.add_space(5.0);
+            index += 1;
+            continue;
+        }
+        if parse_markdown_table_row(trimmed).is_some()
+            && index + 1 < lines.len()
+            && is_markdown_table_separator(lines[index + 1].trim())
+        {
+            let mut rows = Vec::new();
+            if let Some(header) = parse_markdown_table_row(trimmed) {
+                rows.push(header);
+            }
+            index += 2;
+            while index < lines.len() {
+                let row_line = lines[index].trim();
+                if row_line.is_empty() {
+                    break;
+                }
+                let Some(cells) = parse_markdown_table_row(row_line) else {
+                    break;
+                };
+                rows.push(cells);
+                index += 1;
+            }
+            render_artifact_table(ui, &rows);
+            ui.add_space(4.0);
+            continue;
+        }
+        if let Some((level, heading)) = markdown_heading(trimmed) {
+            let size = match level {
+                1 => 17.5,
+                2 => 14.5,
+                3 => 13.0,
+                _ => 12.2,
+            };
+            if level <= 2 {
+                ui.add_space(2.0);
+            }
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(heading)
+                        .font(theme::heading_font(size))
+                        .color(theme::text()),
+                )
+                .wrap(),
+            );
+            ui.add_space(1.0);
+            index += 1;
+            continue;
+        }
+        if matches!(trimmed, "---" | "***" | "___") {
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 0.0, theme::border());
+            ui.add_space(4.0);
+            index += 1;
+            continue;
+        }
+        if let Some(quote) = trimmed.strip_prefix('>') {
+            inline_label(
+                ui,
+                &format!("▎ {}", quote.trim_start()),
+                theme::text_dim(),
+                12.0,
+                width - 8.0,
+                false,
+            );
+            index += 1;
+            continue;
+        }
+        if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+        {
+            inline_label(
+                ui,
+                &format!("•  {item}"),
+                body,
+                12.2,
+                width - 6.0,
+                false,
+            );
+        } else {
+            inline_label(ui, trimmed, body, 12.2, width, false);
+        }
+        index += 1;
+    }
+}
+
+/// Read-only Markdown preview for generated artifacts. Reuses the chat
+/// renderer's inline emphasis (`**bold**`, `` `code` ``), lists and fenced
+/// code, with document-style heading sizes and simple table rendering. It
+/// never executes fenced shell blocks — artifacts are reference documents,
+/// not approvals.
+pub fn render_artifact_markdown(ui: &mut Ui, text: &str, width: f32) {
+    let width = width.max(80.0);
+    let body = theme::text_soft();
+    for segment in split_markdown(text) {
+        match segment {
+            MarkdownSegment::Prose(prose) => render_artifact_prose(ui, &prose, width, body),
+            MarkdownSegment::Code { lang, content } => {
+                egui::Frame::none()
+                    .fill(theme::input_bg())
+                    .stroke(Stroke::new(1.0_f32, theme::border()))
+                    .rounding(Rounding::same(theme::radius::SM))
+                    .inner_margin(Margin::symmetric(9.0, 7.0))
+                    .show(ui, |ui| {
+                        ui.set_width((width - 20.0).max(60.0));
+                        if !lang.trim().is_empty() {
+                            ui.label(
+                                egui::RichText::new(lang.trim())
+                                    .font(theme::mono_font(9.2))
+                                    .color(theme::muted()),
+                            );
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(content.trim_end())
+                                    .font(theme::mono_font(10.8))
+                                    .color(theme::text_dim()),
+                            )
+                            .wrap(),
+                        );
+                    });
+                ui.add_space(4.0);
+            }
+        }
+    }
+}
+
 fn inline_label(
     ui: &mut Ui,
     text: &str,
@@ -3357,5 +3580,14 @@ mod english_render_audit {
             chinese.is_empty(),
             "untranslated UI text rendered in English mode: {chinese:#?}"
         );
+    }
+
+    #[test]
+    fn artifact_markdown_headings_are_level_aware_and_plain_text_unchanged() {
+        assert_eq!(markdown_heading("# 部署 Nginx"), Some((1, "部署 Nginx")));
+        assert_eq!(markdown_heading("###  检查清单"), Some((3, "检查清单")));
+        assert_eq!(markdown_heading("####### too deep"), None);
+        assert_eq!(markdown_heading("普通段落"), None);
+        assert_eq!(markdown_heading("#"), None);
     }
 }

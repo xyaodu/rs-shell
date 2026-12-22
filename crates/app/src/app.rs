@@ -5730,7 +5730,13 @@ impl App {
                                         });
                                     });
                                     ui.add_space(6.0);
-                                    let tree_row_width = ui.available_width();
+                                    let tree_scroll_height = (body_height - 104.0).max(140.0);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("manager-folder-tree")
+                                        .max_height(tree_scroll_height)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            let tree_row_width = ui.available_width();
                                     if calm_folder_tree_all_row(
                                         ui,
                                         total,
@@ -5785,6 +5791,7 @@ impl App {
                                             collapsed_prefixes.push(child_prefix);
                                         }
                                     }
+                                        });
                                     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                                         ui.add_space(6.0);
                                         ui.label(
@@ -6126,6 +6133,12 @@ impl App {
                                         let card_width = (content_inner_width
                                             - gap * (columns.saturating_sub(1) as f32))
                                             / columns as f32;
+                                        let cards_scroll_height = (body_height - 210.0).max(160.0);
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("manager-host-cards")
+                                            .max_height(cards_scroll_height)
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
                                         for chunk in visible.chunks(columns) {
                                             ui.horizontal_top(|ui| {
                                                 for (column, index) in chunk.iter().enumerate() {
@@ -6149,6 +6162,7 @@ impl App {
                                             });
                                             ui.add_space(gap);
                                         }
+                                            });
                                     }
                                     ui.add_space(8.0);
                                 });
@@ -9835,6 +9849,7 @@ impl App {
                         );
                         ui.add_space(4.0);
                         let preview_height = (ui.available_height() - 4.0).max(120.0);
+                        let preview_width = (ui.available_width() - 8.0).max(80.0);
                         egui::ScrollArea::vertical()
                             .id_salt("artifact-preview")
                             .max_height(preview_height)
@@ -9842,14 +9857,23 @@ impl App {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&artifact.content)
-                                            .font(theme::mono_font(10.2))
-                                            .color(theme::text_dim()),
-                                    )
-                                    .wrap(),
-                                );
+                                if artifact.name.to_ascii_lowercase().ends_with(".md") {
+                                    crate::ai_panel::render_artifact_markdown(
+                                        ui,
+                                        &artifact.content,
+                                        preview_width,
+                                    );
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&artifact.content)
+                                                .font(theme::mono_font(10.2))
+                                                .color(theme::text_dim()),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                ui.add_space(4.0);
                             });
                     });
             });
