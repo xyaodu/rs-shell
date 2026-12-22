@@ -302,9 +302,6 @@ pub struct AiPanel {
     /// First pending approval rendered as a pinned card inside the drawer.
     /// The host rebuilds it every frame; `None` hides the tray.
     pub approval: Option<ApprovalView>,
-    /// Record id whose card currently owns keyboard focus; used so Esc denies
-    /// only while the inline card is focused, never while the terminal has it.
-    focused_approval: Option<u64>,
     pub deepseek: bool,
     pub deepseek_thinking: ReasoningEffort,
     composer_menu: Option<ComposerMenu>,
@@ -342,7 +339,6 @@ impl Default for AiPanel {
             model_choices: Vec::new(),
             terminal_targets: Vec::new(),
             approval: None,
-            focused_approval: None,
             deepseek: false,
         deepseek_thinking: ReasoningEffort::High,
             composer_menu: None,
@@ -1041,7 +1037,6 @@ impl AiPanel {
         view: &ApprovalView,
         actions: &mut Vec<AiAction>,
         panel_width: f32,
-        focused_approval: &mut Option<u64>,
     ) {
         let risk_color = match view.risk {
             ApprovalRisk::Normal => theme::ok(),
@@ -1085,16 +1080,21 @@ impl AiPanel {
                         }
                     });
                 });
-                let focus_id = ui.make_persistent_id(("approval-card-focus", view.record_id));
+                // A fixed, panel-independent Id keeps focus alive across
+                // frames while the card's height/timer labels change.
+                let focus_id = egui::Id::new(("rs-shell-approval-card-focus", view.record_id));
                 let focus = ui.interact(header.response.rect, focus_id, egui::Sense::click());
-                if *focused_approval != Some(view.record_id) {
-                    focus.request_focus();
-                    *focused_approval = Some(view.record_id);
-                }
                 if focus.clicked() {
                     focus.request_focus();
                 }
-                if focus.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                // Esc denies only when the card owns focus, or when no other
+                // widget does (the state right after clicking Send). If the
+                // terminal or composer holds focus, Esc stays with that widget.
+                let focused_elsewhere = ui
+                    .memory(|memory| memory.focused())
+                    .is_some_and(|id| id != focus_id);
+                let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+                if escape && (focus.has_focus() || !focused_elsewhere) {
                     actions.push(AiAction::DenyApproval);
                 }
                 if let Some(reason) = view.risk_reason.as_deref() {
@@ -1372,16 +1372,8 @@ impl AiPanel {
             ui.add_space(6.0);
         }
         if let Some(approval) = self.approval.clone() {
-            Self::draw_approval_card(
-                ui,
-                &approval,
-                actions,
-                panel_width,
-                &mut self.focused_approval,
-            );
+            Self::draw_approval_card(ui, &approval, actions, panel_width);
             ui.add_space(8.0);
-        } else {
-            self.focused_approval = None;
         }
 
         // ScrollArea's content UI can report an unbounded width to its
