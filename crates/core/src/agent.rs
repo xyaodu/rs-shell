@@ -1494,7 +1494,7 @@ fn execute_local_tool(name: &str, args: &Value, config: &AgentConfig) -> ToolRep
 
 /// The model may only write Markdown/text artifacts into this single folder;
 /// everything else stays read-only.
-fn sanitize_artifact_name(input: &str) -> Option<String> {
+pub fn sanitize_artifact_name(input: &str) -> Option<String> {
     let leaf = input.trim().rsplit(['/', '\\']).next()?.trim();
     if leaf.is_empty() {
         return None;

@@ -125,6 +125,16 @@ fn load_artifacts(work_dir: &Path) -> Vec<ArtifactEntry> {
     artifacts
 }
 
+fn filter_artifacts_for_session(
+    artifacts: Vec<ArtifactEntry>,
+    names: &[String],
+) -> Vec<ArtifactEntry> {
+    artifacts
+        .into_iter()
+        .filter(|artifact| names.iter().any(|name| name == &artifact.name))
+        .collect()
+}
+
 fn format_artifact_age(modified: u64) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -368,6 +378,11 @@ struct SessionRecord {
     /// are never persisted/re-attached across app restarts.
     #[serde(skip)]
     terminal_targets: Vec<TerminalTarget>,
+    /// Artifact file names produced by this conversation. The files live under
+    /// `work_dir/artifacts`; this list scopes a shared directory to the
+    /// conversation that produced each document.
+    #[serde(default)]
+    artifact_names: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -398,6 +413,7 @@ impl SessionRecord {
             items: Vec::new(),
             archived: false,
             terminal_targets: Vec::new(),
+            artifact_names: Vec::new(),
         }
     }
 }
@@ -1695,7 +1711,29 @@ impl App {
             .unwrap_or(0);
         let active_session = session_store.sessions[active_idx].id.clone();
         let active_work_dir = PathBuf::from(&session_store.sessions[active_idx].work_dir);
-        let artifacts = load_artifacts(&active_work_dir);
+        let all_artifacts = load_artifacts(&active_work_dir);
+        // Older conversations predate per-conversation artifact names. On the
+        // first run after this field exists, attach the files already in the
+        // active work directory to the currently open conversation.
+        if session_store
+            .sessions
+            .iter()
+            .all(|session| session.artifact_names.is_empty())
+            && !all_artifacts.is_empty()
+        {
+            session_store.sessions[active_idx].artifact_names = all_artifacts
+                .iter()
+                .map(|artifact| artifact.name.clone())
+                .collect();
+            let _ = save_session_store(
+                &config_path.with_file_name("sessions.json"),
+                &session_store,
+            );
+        }
+        let artifacts = filter_artifacts_for_session(
+            all_artifacts,
+            &session_store.sessions[active_idx].artifact_names,
+        );
         let selected_artifact = artifacts.first().map(|artifact| artifact.name.clone());
         let resume_context_pending = !session_store.sessions[active_idx].items.is_empty();
         let initial_items = agent_items_from_session(&session_store.sessions[active_idx].items);
@@ -2014,7 +2052,7 @@ impl App {
         self.ai.items = agent_items_from_session(&items);
         self.start_agent(false);
         self.resume_context_pending = !items.is_empty();
-        self.artifacts = load_artifacts(&self.active_work_dir());
+        self.artifacts = self.load_session_artifacts();
         self.selected_artifact = self.artifacts.first().map(|artifact| artifact.name.clone());
         self.new_task_open = false;
         self.new_task_error = None;
@@ -2047,7 +2085,7 @@ impl App {
         self.ai.input.clear();
         self.start_agent(false);
         self.resume_context_pending = false;
-        self.artifacts = load_artifacts(&self.active_work_dir());
+        self.artifacts = self.load_session_artifacts();
         self.selected_artifact = self.artifacts.first().map(|artifact| artifact.name.clone());
         self.show_ai = true;
         self.cfg.ui.show_ai_panel = true;
@@ -2157,8 +2195,16 @@ impl App {
 
     /// Re-read Agent-created documents and, when a new/updated document
     /// arrives, open the artifact preview column and select the newest file.
+    fn load_session_artifacts(&self) -> Vec<ArtifactEntry> {
+        let all = load_artifacts(&self.active_work_dir());
+        let Some(index) = self.active_session_index() else {
+            return all;
+        };
+        filter_artifacts_for_session(all, &self.sessions[index].artifact_names)
+    }
+
     fn reload_artifacts(&mut self, auto_open: bool) {
-        let loaded = load_artifacts(&self.active_work_dir());
+        let loaded = self.load_session_artifacts();
         let changed = loaded.len() != self.artifacts.len()
             || loaded.iter().zip(self.artifacts.iter()).any(|(new, old)| {
                 new.name != old.name || new.modified != old.modified || new.content != old.content
@@ -2653,6 +2699,8 @@ impl App {
         }
         let had_events = !events.is_empty();
         let mut artifacts_changed = false;
+        let mut pending_artifact: Option<String> = None;
+        let mut written_artifact: Option<String> = None;
         for event in events {
             match event {
                 AgentEvent::TerminalTool {
@@ -2662,12 +2710,33 @@ impl App {
                     reply,
                 } => self.handle_terminal_tool(&id, &name, &args, reply),
                 other => {
+                    if let AgentEvent::ToolStart { name, args, .. } = &other {
+                        if name == "write_artifact" {
+                            pending_artifact = args
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .and_then(agent::sanitize_artifact_name);
+                        }
+                    }
                     if let AgentEvent::ToolEnd { name, is_error, .. } = &other {
-                        if name == "write_artifact" && !*is_error {
-                            artifacts_changed = true;
+                        if name == "write_artifact" {
+                            if !*is_error {
+                                artifacts_changed = true;
+                                written_artifact = pending_artifact.take();
+                            } else {
+                                pending_artifact = None;
+                            }
                         }
                     }
                     self.ai.handle_event(other);
+                }
+            }
+        }
+        if let Some(name) = written_artifact {
+            if let Some(index) = self.active_session_index() {
+                let names = &mut self.sessions[index].artifact_names;
+                if !names.contains(&name) {
+                    names.push(name);
                 }
             }
         }
@@ -4887,31 +4956,6 @@ impl App {
                                     toggle_theme = true;
                                 }
                                 ui.add_space(4.0);
-                                let artifacts_on = self.show_artifacts;
-                                let artifacts_label = if self.artifacts.is_empty() {
-                                    i18n::tr("产出").to_string()
-                                } else {
-                                    format!("{} {}", i18n::tr("产出"), self.artifacts.len())
-                                };
-                                if widgets::small_button(
-                                    ui,
-                                    &artifacts_label,
-                                    if artifacts_on {
-                                        Btn::Accent
-                                    } else {
-                                        Btn::Subtle
-                                    },
-                                )
-                                .on_hover_text(i18n::tr(
-                                    "显示 / 隐藏右侧产出文件预览（Agent 生成的部署文档与操作手册）",
-                                ))
-                                .clicked()
-                                {
-                                    self.show_artifacts = !artifacts_on;
-                                    self.cfg.ui.show_artifacts_panel = self.show_artifacts;
-                                    self.save_config();
-                                }
-                                ui.add_space(2.0);
                             } else {
                             let light = matches!(self.cfg.ui.theme, config::ThemeMode::Light);
                             if widgets::small_button(
@@ -9640,13 +9684,27 @@ impl App {
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if widgets::icon_button(ui, "»")
-                                    .on_hover_text(i18n::tr("收起产出文件预览栏（顶部「产出」可恢复）"))
+                                    .on_hover_text(i18n::tr("收起产出文件预览栏（左侧「产出文件」可恢复）"))
                                     .clicked()
                                 {
                                     hide = true;
                                 }
                             });
                         });
+                        let conversation_title = self
+                            .sessions
+                            .iter()
+                            .find(|session| session.id == self.active_session)
+                            .map(|session| session_display_title(&session.title))
+                            .unwrap_or_else(|| i18n::tr("未命名对话").to_string());
+                        ui.label(
+                            RichText::new(format!(
+                                "当前对话 · {}",
+                                truncate_chars(&conversation_title, 26)
+                            ))
+                            .size(9.8)
+                            .color(theme::muted()),
+                        );
                         ui.label(
                             RichText::new("Agent 生成的部署文档 / 操作手册")
                                 .size(9.8)
@@ -9658,7 +9716,7 @@ impl App {
                             ui.add_space(10.0);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new("还没有产出文件")
+                                    RichText::new("当前对话还没有产出文件")
                                         .size(11.5)
                                         .color(theme::text_dim()),
                                 )
@@ -16917,6 +16975,7 @@ impl App {
         let mut open_skills = false;
         let mut open_approvals = false;
         let mut open_tasks = false;
+        let mut open_artifacts = false;
         let mut open_settings = false;
         let mut quick_new = false;
         let mut go_workbench = false;
@@ -17085,7 +17144,7 @@ impl App {
                             })
                             .collect();
 
-                        let reserve = 290.0;
+                        let reserve = 325.0;
                         let host_scroll_height = (ui.available_height() - reserve).max(120.0);
                         let host_row_width = (ui.available_width() - 2.0).max(120.0);
                         egui::ScrollArea::vertical()
@@ -17361,7 +17420,7 @@ impl App {
                         ui.separator();
                         ui.add_space(2.0);
                         let pending = self.pending_approvals.len();
-                        let nav_items: [(u8, &str, Option<String>, bool); 7] = [
+                        let nav_items: [(u8, &str, Option<String>, bool); 8] = [
                             (0, i18n::tr("工作台"), None, !self.calm_page_open()),
                             (
                                 1,
@@ -17393,6 +17452,12 @@ impl App {
                                 Some(self.sessions.len().to_string()),
                                 self.show_sessions,
                             ),
+                            (
+                                7,
+                                i18n::tr("产出文件"),
+                                Some(self.artifacts.len().to_string()),
+                                self.show_artifacts,
+                            ),
                             (6, i18n::tr("设置"), None, self.settings.is_some()),
                         ];
                         for (index, label, trailing, active) in nav_items {
@@ -17413,6 +17478,7 @@ impl App {
                                     3 => open_skills = true,
                                     4 => open_approvals = true,
                                     5 => open_tasks = true,
+                                    7 => open_artifacts = true,
                                     6 => open_settings = true,
                                     _ => {}
                                 }
@@ -17451,6 +17517,11 @@ impl App {
             if !self.calm_folder_collapsed.remove(&folder) {
                 self.calm_folder_collapsed.insert(folder);
             }
+        }
+        if open_artifacts {
+            self.show_artifacts = !self.show_artifacts;
+            self.cfg.ui.show_artifacts_panel = self.show_artifacts;
+            self.save_config();
         }
         if go_workbench || open_workbench {
             self.activate_calm_nav(0);
