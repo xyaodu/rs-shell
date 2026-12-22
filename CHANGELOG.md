@@ -2,7 +2,9 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [1.3.0] - 2026-12-23
+
+本版本为 Graphite UI 重构：保留原有 SSH / SFTP / Agent / 审批 / 凭据 / 模型 / Skill / 知识库逻辑，重做工作台、主机栏、终端标签、产出文件与对话排版。
 
 ### 界面
 
