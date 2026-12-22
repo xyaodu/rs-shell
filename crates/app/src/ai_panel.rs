@@ -1040,7 +1040,6 @@ impl AiPanel {
                 });
             ui.add_space(6.0);
         }
-
         // ScrollArea's content UI can report an unbounded width to its
         // children. Pin the column to the real panel width so labels (and
         // glyph-level wrapping for long terminal output) stay inside the
@@ -1305,27 +1304,27 @@ impl AiPanel {
                                 };
                             }
 
-                            // Keep model selection visible at every width: the
-                            // prototype's default 382px drawer fits the full
-                            // "模型：deepseek-flash"; at the minimum 330px
-                            // drawer the same menu is a compact "模型" chip
-                            // (current model name is in its hover text).
-                            // English permission chips are wider, so keep the
-                            // compact chip until the drawer can hold the full
-                            // label plus the longest permission names.
-                            let show_full_model_label = if i18n::language() == UiLanguage::En {
-                                inner_width >= 430.0
-                            } else {
-                                inner_width >= 326.0
-                            };
-                            let model_label = if show_full_model_label {
+                            // The model selector belongs with the conversation:
+                            // always show the current model name here (rather
+                            // than only in the top bar or on hover).
+                            let narrow_composer = inner_width < 295.0;
+                            let model_label = if current_model.trim().is_empty() {
+                                i18n::tr("未配置模型").to_string()
+                            } else if narrow_composer {
+                                // At the minimum drawer width the usage ring is
+                                // hidden, leaving room for the full prefix and
+                                // a 14-char model name (e.g. deepseek-flash).
                                 format!(
                                     "{}{}",
                                     i18n::tr("模型："),
-                                    truncate_chars(&current_model, 18)
+                                    truncate_chars(current_model.trim(), 14)
                                 )
                             } else {
-                                i18n::tr("模型").to_string()
+                                format!(
+                                    "{}{}",
+                                    i18n::tr("模型："),
+                                    truncate_chars(current_model.trim(), 16)
+                                )
                             };
                             let model_hover = match i18n::language() {
                                 UiLanguage::En => format!(
@@ -1396,24 +1395,26 @@ impl AiPanel {
                                         send_clicked = true;
                                     }
                                 }
-                                ui.add_space(7.0);
-                                let (context_rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(34.0, 34.0),
-                                    egui::Sense::hover(),
-                                );
-                                let context_response = draw_context_usage(
-                                    ui,
-                                    context_rect,
-                                    used,
-                                    self.context_window,
-                                    reported,
-                                );
-                                if context_response.clicked() {
-                                    menu_choice = if menu_choice == Some(ComposerMenu::Model) {
-                                        None
-                                    } else {
-                                        Some(ComposerMenu::Model)
-                                    };
+                                if !narrow_composer {
+                                    ui.add_space(7.0);
+                                    let (context_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(34.0, 34.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let context_response = draw_context_usage(
+                                        ui,
+                                        context_rect,
+                                        used,
+                                        self.context_window,
+                                        reported,
+                                    );
+                                    if context_response.clicked() {
+                                        menu_choice = if menu_choice == Some(ComposerMenu::Model) {
+                                            None
+                                        } else {
+                                            Some(ComposerMenu::Model)
+                                        };
+                                    }
                                 }
                             });
                         });
@@ -2199,6 +2200,225 @@ fn split_markdown(text: &str) -> Vec<MarkdownSegment> {
     segments
 }
 
+fn render_chat_table(ui: &mut Ui, rows: &[Vec<String>], width: f32, body: Color32) {
+    if rows.is_empty() {
+        return;
+    }
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+    if columns != 2 || rows.len() < 2 {
+        render_artifact_table(ui, rows);
+        ui.add_space(4.0);
+        return;
+    }
+    let header = &rows[0];
+    let body_rows = &rows[1..];
+    let mut label_width = 54.0_f32;
+    for row in body_rows {
+        let label = row.first().map(String::as_str).unwrap_or("");
+        let measured = ui.fonts(|fonts| {
+            fonts
+                .layout(
+                    label.to_owned(),
+                    theme::heading_font(11.2),
+                    Color32::PLACEHOLDER,
+                    f32::INFINITY,
+                )
+                .size()
+                .x
+        });
+        label_width = label_width.max(measured);
+    }
+    let label_width = label_width.clamp(54.0, 96.0);
+    let gap = 10.0;
+    let value_width = (width - label_width - gap).max(80.0);
+    // A two-column table gets cramped in a narrow chat column. Below a
+    // readable threshold, stack each row as a label followed by its value so
+    // long entries keep the full width instead of breaking identifiers apart.
+    if value_width < 190.0 {
+        for (row_index, row) in body_rows.iter().enumerate() {
+            let label = row.first().map(String::as_str).unwrap_or("");
+            let value = row.get(1).map(String::as_str).unwrap_or("");
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(label)
+                        .font(theme::heading_font(11.2))
+                        .color(theme::text()),
+                )
+                .wrap(),
+            );
+            ui.add_space(2.0);
+            let indent = 10.0;
+            let value_width = (width - indent).max(80.0);
+            ui.horizontal_top(|ui| {
+                ui.add_space(indent);
+                ui.vertical(|ui| {
+                    ui.set_width(value_width);
+                    inline_label(ui, value, body, 11.9, value_width, false);
+                });
+            });
+            if row_index + 1 < body_rows.len() {
+                ui.add_space(4.0);
+                let (line_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(width.max(40.0), 1.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(line_rect, 0.0, theme::soft());
+                ui.add_space(5.0);
+            }
+        }
+        return;
+    }
+    let header_font = theme::heading_font(9.6);
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(label_width, 16.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(
+                    egui::RichText::new(header.first().map(String::as_str).unwrap_or(""))
+                        .font(header_font.clone())
+                        .color(theme::faint()),
+                );
+            },
+        );
+        ui.add_space(gap);
+        ui.label(
+            egui::RichText::new(header.get(1).map(String::as_str).unwrap_or(""))
+                .font(header_font)
+                .color(theme::faint()),
+        );
+    });
+    let (rule_rect, _) =
+        ui.allocate_exact_size(Vec2::new(width.max(40.0), 1.0), egui::Sense::hover());
+    ui.painter().rect_filled(rule_rect, 0.0, theme::soft());
+    ui.add_space(5.0);
+    for row in body_rows {
+        let label = row.first().map(String::as_str).unwrap_or("");
+        let value = row.get(1).map(String::as_str).unwrap_or("");
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(label_width);
+                inline_label(ui, label, theme::text(), 11.2, label_width, true);
+            });
+            ui.add_space(gap);
+            ui.vertical(|ui| {
+                ui.set_width(value_width);
+                inline_label(ui, value, body, 11.9, value_width, false);
+            });
+        });
+        ui.add_space(5.0);
+    }
+}
+
+fn render_chat_prose(ui: &mut Ui, prose: &str, width: f32, base_color: Color32) {
+    let lines: Vec<&str> = prose.lines().collect();
+    let mut index = 0;
+    let mut last_was_list = false;
+    while index < lines.len() {
+        let raw = lines[index];
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            ui.add_space(6.0);
+            last_was_list = false;
+            index += 1;
+            continue;
+        }
+        if parse_markdown_table_row(trimmed).is_some()
+            && index + 1 < lines.len()
+            && is_markdown_table_separator(lines[index + 1].trim())
+        {
+            let mut rows = Vec::new();
+            if let Some(header) = parse_markdown_table_row(trimmed) {
+                rows.push(header);
+            }
+            index += 2;
+            while index < lines.len() {
+                let row_line = lines[index].trim();
+                if row_line.is_empty() {
+                    break;
+                }
+                let Some(cells) = parse_markdown_table_row(row_line) else {
+                    break;
+                };
+                rows.push(cells);
+                index += 1;
+            }
+            render_chat_table(ui, &rows, width, base_color);
+            last_was_list = false;
+            continue;
+        }
+        if let Some((level, heading)) = markdown_heading(trimmed) {
+            let size = match level {
+                1 => 15.5,
+                2 => 14.2,
+                3 => 13.2,
+                _ => 12.6,
+            };
+            ui.add_space(3.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(heading)
+                        .font(theme::heading_font(size))
+                        .color(theme::text()),
+                )
+                .wrap(),
+            );
+            ui.add_space(2.0);
+            last_was_list = false;
+            index += 1;
+            continue;
+        }
+        if matches!(trimmed, "---" | "***" | "___") {
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(width.max(40.0), 1.0), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 0.0, theme::soft());
+            ui.add_space(5.0);
+            last_was_list = false;
+            index += 1;
+            continue;
+        }
+        if let Some(quote) = trimmed.strip_prefix('>') {
+            render_markdown_list_item(
+                ui,
+                "▎",
+                quote.trim_start(),
+                0,
+                theme::text_dim(),
+                12.0,
+                width,
+                theme::muted(),
+            );
+            last_was_list = false;
+            index += 1;
+            continue;
+        }
+        if let Some((depth, marker, content)) = markdown_list_item(raw) {
+            if !last_was_list {
+                ui.add_space(1.0);
+            }
+            render_markdown_list_item(
+                ui,
+                &marker,
+                content,
+                depth,
+                base_color,
+                12.2,
+                width,
+                theme::muted(),
+            );
+            last_was_list = true;
+            index += 1;
+            continue;
+        }
+        if last_was_list {
+            ui.add_space(2.0);
+            last_was_list = false;
+        }
+        inline_label(ui, trimmed, base_color, 12.3, width, false);
+        index += 1;
+    }
+}
+
 fn render_markdown(ui: &mut Ui, text: &str, error: bool, width: f32, actions: &mut Vec<AiAction>) {
     let base_color = if error {
         theme::danger()
@@ -2207,46 +2427,7 @@ fn render_markdown(ui: &mut Ui, text: &str, error: bool, width: f32, actions: &m
     };
     for segment in split_markdown(text) {
         match segment {
-            MarkdownSegment::Prose(prose) => {
-                for line in prose.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        ui.add_space(4.0);
-                        continue;
-                    }
-                    if trimmed.starts_with('#') {
-                        let heading = trimmed.trim_start_matches('#').trim();
-                        if !heading.is_empty() {
-                            ui.label(
-                                egui::RichText::new(heading)
-                                    .font(theme::heading_font(12.5))
-                                    .color(theme::text()),
-                            );
-                            continue;
-                        }
-                    }
-                    if let Some(item) = trimmed
-                        .strip_prefix("- ")
-                        .or_else(|| trimmed.strip_prefix("* "))
-                        .or_else(|| trimmed.strip_prefix("• "))
-                    {
-                        // Keep the bullet in the same finite-width layout job.
-                        // A horizontal wrapper gives egui Label an effectively
-                        // unbounded width on the main axis, which used to let a
-                        // long bullet widen the entire chat viewport.
-                        inline_label(
-                            ui,
-                            &format!("•  {item}"),
-                            base_color,
-                            12.3,
-                            width,
-                            false,
-                        );
-                    } else {
-                        inline_label(ui, trimmed, base_color, 12.3, width, false);
-                    }
-                }
-            }
+            MarkdownSegment::Prose(prose) => render_chat_prose(ui, &prose, width, base_color),
             MarkdownSegment::Code { lang, content } => {
                 let is_shell = matches!(
                     lang.to_ascii_lowercase().as_str(),
@@ -2272,6 +2453,324 @@ fn render_markdown(ui: &mut Ui, text: &str, error: bool, width: f32, actions: &m
     }
 }
 
+fn markdown_heading(line: &str) -> Option<(usize, &str)> {
+    let level = line.chars().take_while(|ch| *ch == '#').count();
+    if level == 0 || level > 6 {
+        return None;
+    }
+    let text = line[level..].trim_start();
+    if text.is_empty() {
+        None
+    } else {
+        Some((level, text))
+    }
+}
+
+/// Parse an unordered or ordered Markdown list item, preserving nesting depth.
+/// Returns `(depth, marker, content)`.
+fn markdown_list_item(line: &str) -> Option<(usize, String, &str)> {
+    let trimmed = line.trim_start();
+    let leading = &line[..line.len() - trimmed.len()];
+    let indent_chars: usize = leading
+        .chars()
+        .map(|ch| if ch == '\t' { 2 } else { 1 })
+        .sum();
+    let depth = (indent_chars / 2).min(4);
+    if let Some(item) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("• "))
+    {
+        let (marker, content) = if let Some(rest) = item.strip_prefix("[ ] ") {
+            ("☐", rest)
+        } else if let Some(rest) = item
+            .strip_prefix("[x] ")
+            .or_else(|| item.strip_prefix("[X] "))
+        {
+            ("☑", rest)
+        } else {
+            ("•", item)
+        };
+        return Some((depth, marker.to_string(), content.trim_end()));
+    }
+    let digits = trimmed.chars().take_while(|ch| ch.is_ascii_digit()).count();
+    if (1..=3).contains(&digits) {
+        let rest = &trimmed[digits..];
+        let mut chars = rest.chars();
+        if matches!(chars.next(), Some('.' | ')')) && matches!(chars.next(), Some(' ')) {
+            let content = rest[2..].trim_start();
+            if !content.is_empty() {
+                return Some((
+                    depth,
+                    trimmed[..digits + 1].to_string(),
+                    content.trim_end(),
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn render_markdown_list_item(
+    ui: &mut Ui,
+    marker: &str,
+    content: &str,
+    depth: usize,
+    color: Color32,
+    size: f32,
+    width: f32,
+    marker_color: Color32,
+) {
+    let indent = depth as f32 * 14.0;
+    let font = theme::body_font(size);
+    let marker_width = ui
+        .fonts(|fonts| {
+            fonts
+                .layout(
+                    marker.to_owned(),
+                    font.clone(),
+                    Color32::PLACEHOLDER,
+                    f32::INFINITY,
+                )
+                .size()
+                .x
+        })
+        .max(6.0);
+    let gap = 6.0;
+    let available = width.min(ui.available_width()).max(80.0);
+    let content_width = (available - indent - marker_width - gap).max(60.0);
+    ui.horizontal_top(|ui| {
+        ui.add_space(indent);
+        let line_height = ui.fonts(|fonts| fonts.row_height(&font));
+        let (rect, _) = ui.allocate_exact_size(
+            Vec2::new(marker_width, line_height),
+            egui::Sense::hover(),
+        );
+        ui.painter().text(
+            rect.left_top(),
+            Align2::LEFT_TOP,
+            marker,
+            font.clone(),
+            marker_color,
+        );
+        ui.add_space(gap);
+        ui.vertical(|ui| {
+            ui.set_width(content_width);
+            inline_label(ui, content, color, size, content_width, false);
+        });
+    });
+    ui.add_space(3.0);
+}
+
+fn parse_markdown_table_row(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('|') {
+        return None;
+    }
+    let inner = trimmed.trim_matches('|');
+    let cells: Vec<String> = inner
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect();
+    if cells.is_empty() {
+        None
+    } else {
+        Some(cells)
+    }
+}
+
+fn is_markdown_table_separator(line: &str) -> bool {
+    let Some(cells) = parse_markdown_table_row(line) else {
+        return false;
+    };
+    !cells.is_empty()
+        && cells.iter().all(|cell| {
+            let trimmed = cell.trim().trim_matches(':');
+            !trimmed.is_empty() && trimmed.chars().all(|ch| ch == '-' || ch == ' ')
+        })
+}
+
+fn render_artifact_table(ui: &mut Ui, rows: &[Vec<String>]) {
+    if rows.is_empty() {
+        return;
+    }
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+    let salt = rows
+        .first()
+        .map(|row| row.join("|"))
+        .unwrap_or_default();
+    egui::ScrollArea::horizontal()
+        .id_salt(("artifact-md-table-scroll", salt.clone()))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            egui::Grid::new(("artifact-md-table", salt))
+                .num_columns(columns)
+                .striped(true)
+                .spacing([10.0, 4.0])
+                .show(ui, |ui| {
+                    for (row_index, cells) in rows.iter().enumerate() {
+                        for column in 0..columns {
+                            let text = cells
+                                .get(column)
+                                .map(String::as_str)
+                                .unwrap_or("")
+                                .trim_matches('`');
+                            ui.add(egui::Label::new(
+                                egui::RichText::new(text)
+                                    .font(if row_index == 0 {
+                                        theme::heading_font(10.8)
+                                    } else {
+                                        theme::body_font(10.8)
+                                    })
+                                    .color(if row_index == 0 {
+                                        theme::text()
+                                    } else {
+                                        theme::text_soft()
+                                    }),
+                            ));
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+fn render_artifact_prose(ui: &mut Ui, prose: &str, width: f32, body: Color32) {
+    let lines: Vec<&str> = prose.lines().collect();
+    let mut index = 0;
+    while index < lines.len() {
+        let trimmed = lines[index].trim();
+        if trimmed.is_empty() {
+            ui.add_space(5.0);
+            index += 1;
+            continue;
+        }
+        if parse_markdown_table_row(trimmed).is_some()
+            && index + 1 < lines.len()
+            && is_markdown_table_separator(lines[index + 1].trim())
+        {
+            let mut rows = Vec::new();
+            if let Some(header) = parse_markdown_table_row(trimmed) {
+                rows.push(header);
+            }
+            index += 2;
+            while index < lines.len() {
+                let row_line = lines[index].trim();
+                if row_line.is_empty() {
+                    break;
+                }
+                let Some(cells) = parse_markdown_table_row(row_line) else {
+                    break;
+                };
+                rows.push(cells);
+                index += 1;
+            }
+            render_artifact_table(ui, &rows);
+            ui.add_space(4.0);
+            continue;
+        }
+        if let Some((level, heading)) = markdown_heading(trimmed) {
+            let size = match level {
+                1 => 17.5,
+                2 => 14.5,
+                3 => 13.0,
+                _ => 12.2,
+            };
+            if level <= 2 {
+                ui.add_space(2.0);
+            }
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(heading)
+                        .font(theme::heading_font(size))
+                        .color(theme::text()),
+                )
+                .wrap(),
+            );
+            ui.add_space(1.0);
+            index += 1;
+            continue;
+        }
+        if matches!(trimmed, "---" | "***" | "___") {
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 0.0, theme::border());
+            ui.add_space(4.0);
+            index += 1;
+            continue;
+        }
+        if let Some(quote) = trimmed.strip_prefix('>') {
+            inline_label(
+                ui,
+                &format!("▎ {}", quote.trim_start()),
+                theme::text_dim(),
+                12.0,
+                width - 8.0,
+                false,
+            );
+            index += 1;
+            continue;
+        }
+        if let Some((depth, marker, content)) = markdown_list_item(lines[index]) {
+            render_markdown_list_item(
+                ui,
+                &marker,
+                content,
+                depth,
+                body,
+                12.2,
+                width,
+                theme::muted(),
+            );
+            index += 1;
+            continue;
+        }
+        inline_label(ui, trimmed, body, 12.2, width, false);
+        index += 1;
+    }
+}
+
+/// Read-only Markdown preview for generated artifacts. Reuses the chat
+/// renderer's inline emphasis (`**bold**`, `` `code` ``), lists and fenced
+/// code, with document-style heading sizes and simple table rendering. It
+/// never executes fenced shell blocks — artifacts are reference documents,
+/// not approvals.
+pub fn render_artifact_markdown(ui: &mut Ui, text: &str, width: f32) {
+    let width = width.max(80.0);
+    let body = theme::text_soft();
+    for segment in split_markdown(text) {
+        match segment {
+            MarkdownSegment::Prose(prose) => render_artifact_prose(ui, &prose, width, body),
+            MarkdownSegment::Code { lang, content } => {
+                egui::Frame::none()
+                    .fill(theme::input_bg())
+                    .stroke(Stroke::new(1.0_f32, theme::border()))
+                    .rounding(Rounding::same(theme::radius::SM))
+                    .inner_margin(Margin::symmetric(9.0, 7.0))
+                    .show(ui, |ui| {
+                        ui.set_width((width - 20.0).max(60.0));
+                        if !lang.trim().is_empty() {
+                            ui.label(
+                                egui::RichText::new(lang.trim())
+                                    .font(theme::mono_font(9.2))
+                                    .color(theme::muted()),
+                            );
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(content.trim_end())
+                                    .font(theme::mono_font(10.8))
+                                    .color(theme::text_dim()),
+                            )
+                            .wrap(),
+                        );
+                    });
+                ui.add_space(4.0);
+            }
+        }
+    }
+}
+
 fn inline_label(
     ui: &mut Ui,
     text: &str,
@@ -2282,10 +2781,11 @@ fn inline_label(
 ) {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap_width.max(40.0);
-    // Long terminal output / markdown tables often contain unbroken tokens.
-    // Allow glyph-level wrapping so the answer can never slide under the panel
-    // edge or be clipped on narrow windows.
-    job.wrap.break_anywhere = true;
+    // Prefer word boundaries so English identifiers (e.g. `defaults`) and
+    // timestamps (`15:52`) are not split mid-token. epaint still falls back to
+    // character-level breaks for an over-long unbroken token, so the answer
+    // can never slide under the panel edge or be clipped on narrow windows.
+    job.wrap.break_anywhere = false;
     let base_font = if heading {
         theme::heading_font(size)
     } else {
@@ -2499,34 +2999,14 @@ fn tool_arg_lines(name: &str, args: &Value) -> Vec<String> {
 }
 
 fn tool_badges(item: &AgentItem) -> Vec<(String, Color32)> {
-    let AgentItem::Tool {
-        name,
-        args,
-        output,
-        is_error,
-        running,
-        approval,
-        ..
-    } = item
+    let AgentItem::Tool { name, args, .. } = item
     else {
         return Vec::new();
     };
     let mut badges = Vec::new();
-    if let Some(approval) = approval {
-        let color = match approval {
-            ToolApproval::Pending => theme::warn(),
-            ToolApproval::Approved => theme::ok(),
-            ToolApproval::Denied => theme::danger(),
-            ToolApproval::Cancelled => theme::muted(),
-        };
-        badges.push((i18n::tr(approval.label()).to_string(), color));
-    } else if *running {
-        badges.push((i18n::tr("运行中").into(), theme::warn()));
-    } else if *is_error {
-        badges.push((i18n::tr("失败").into(), theme::danger()));
-    } else if output.is_some() {
-        badges.push((i18n::tr("完成").into(), theme::ok()));
-    }
+    // Lifecycle state (等待审批 / 运行中 / 已回读 / 失败 / 已拒绝 / 已取消)
+    // is rendered once, in the header's right-hand status cluster. Badges here
+    // describe the tool's kind and risk only.
     if name == "terminal_execute" {
         if let Some(command) = args.get("command").and_then(Value::as_str) {
             let risk = rs_shell_core::safety::assess(command);
@@ -2562,7 +3042,7 @@ fn is_read_only_tool(name: &str) -> bool {
     )
 }
 
-fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
+fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
     let AgentItem::Tool {
         id,
         name,
@@ -2570,88 +3050,188 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
         output,
         is_error,
         running,
+        approval,
+        started,
         elapsed,
         ..
     } = item
     else {
         return;
     };
-    let read_only = is_read_only_tool(name);
     let expand_state_id = ui.id().with(("ai-tool-expanded", id.as_str()));
-    let mut expanded = if read_only {
-        ui.ctx()
-            .data(|data| data.get_temp::<bool>(expand_state_id))
-            .unwrap_or(false)
+    let auto_expanded = *running || *is_error;
+    let mut expanded = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(expand_state_id))
+        .unwrap_or(auto_expanded);
+    let pending_approval = matches!(approval, Some(ToolApproval::Pending));
+    let (status, status_color) = if pending_approval {
+        (i18n::tr("等待审批"), theme::warn())
+    } else if *running {
+        (i18n::tr("运行中"), theme::warn())
+    } else if matches!(approval, Some(ToolApproval::Denied)) {
+        (i18n::tr("已拒绝"), theme::danger())
+    } else if matches!(approval, Some(ToolApproval::Cancelled)) {
+        (i18n::tr("已取消"), theme::muted())
+    } else if *is_error {
+        (i18n::tr("失败"), theme::danger())
+    } else if name == "terminal_execute" && output.is_some() {
+        (i18n::tr("已回读"), theme::ok())
     } else {
-        true
+        (i18n::tr("完成"), theme::ok())
     };
+    let duration = if *running {
+        Some(format_duration(started.elapsed()))
+    } else {
+        elapsed.map(format_duration)
+    };
+    let exit = output.as_deref().and_then(parse_exit_code);
+    let arg_lines = tool_arg_lines(name, args);
+    let summary = arg_lines
+        .first()
+        .map(|line| truncate_chars(line, 96))
+        .unwrap_or_default();
+    let border_color = if *is_error {
+        theme::danger()
+    } else if *running {
+        theme::warn()
+    } else {
+        theme::border()
+    };
+
     egui::Frame::none()
         .fill(theme::panel3())
-        .stroke(Stroke::new(1.0_f32, theme::border()))
-        .rounding(Rounding::same(8.0))
+        .stroke(Stroke::new(1.0_f32, border_color))
+        .rounding(Rounding::same(theme::radius::MD))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::Frame::none()
-                .inner_margin(Margin::symmetric(10.0, 7.0))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let header = ui.horizontal_wrapped(|ui| {
-                        if read_only {
-                            ui.label(
-                                RichText::new(if expanded { "▾" } else { "▸" })
-                                    .font(theme::mono_font(10.5))
-                                    .color(theme::text_dim()),
-                            );
+            let header = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new(if expanded { "▾" } else { "▸" })
+                            .font(theme::mono_font(10.0))
+                            .color(theme::muted()),
+                    );
+                    let _ = widgets::dot(ui, status_color, 2.0);
+                    ui.label(
+                        RichText::new(name)
+                            .font(theme::mono_font(11.0))
+                            .color(theme::text()),
+                    );
+                    for (label, color) in tool_badges(item) {
+                        let _ = widgets::badge(
+                            ui,
+                            &label,
+                            color,
+                            theme::alpha(color, 16),
+                            theme::alpha(color, 70),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if *running && !pending_approval {
+                            ui.spinner();
                         }
                         ui.label(
-                            RichText::new("工具")
-                                .font(theme::mono_font(10.5))
-                                .color(theme::text_dim()),
+                            RichText::new(status)
+                                .size(10.2)
+                                .color(status_color),
                         );
-                        ui.label(
-                            egui::RichText::new(name)
-                                .font(theme::mono_font(11.0))
-                                .color(theme::text()),
-                        );
-                        for (label, color) in tool_badges(item) {
-                            let _ = widgets::badge(
-                                ui,
-                                &label,
-                                color,
-                                theme::alpha(color, 18),
-                                theme::alpha(color, 85),
+                        if let Some(duration) = &duration {
+                            ui.label(
+                                RichText::new(duration)
+                                    .font(theme::mono_font(9.6))
+                                    .color(theme::muted()),
                             );
+                        }
+                        if name == "terminal_execute" {
+                            if let Some(exit) = exit {
+                                ui.label(
+                                    RichText::new(format!("exit {exit}"))
+                                        .font(theme::mono_font(9.6))
+                                        .color(if exit == 0 {
+                                            theme::muted()
+                                        } else {
+                                            theme::danger()
+                                        }),
+                                );
+                            }
                         }
                     });
-                    if read_only {
-                        let click = ui
-                            .interact(
-                                header.response.rect,
-                                ui.id().with(("ai-tool-toggle", id.as_str())),
-                                egui::Sense::click(),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(i18n::tr("点击展开 / 收起只读工具详情"));
-                        if click.clicked() {
-                            expanded = !expanded;
-                            ui.ctx()
-                                .data_mut(|data| data.insert_temp(expand_state_id, expanded));
-                        }
-                    }
-                });
+                })
+                .response;
+            let toggle = ui
+                .interact(
+                    header.rect,
+                    ui.id().with(("ai-tool-toggle", id.as_str())),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(i18n::tr("点击展开 / 收起工具详情"));
+            if toggle.clicked() {
+                expanded = !expanded;
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(expand_state_id, expanded));
+            }
+
+            if !expanded && !summary.is_empty() {
+                ui.add_space(1.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&summary)
+                            .font(theme::mono_font(10.2))
+                            .color(theme::muted()),
+                    )
+                    .truncate(),
+                );
+            }
+
             if expanded {
-                let (rect, _) = ui
-                    .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 1.0),
+                    egui::Sense::hover(),
+                );
                 ui.painter().rect_filled(rect, 0.0, theme::soft());
-                let lines = tool_arg_lines(name, args);
                 let has_output = output.is_some();
-                if !lines.is_empty() || has_output {
+                if !arg_lines.is_empty() || has_output {
                     egui::Frame::none()
                         .fill(theme::input_bg())
                         .inner_margin(Margin::symmetric(10.0, 7.0))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            for (index, line) in lines.iter().enumerate() {
+                            if let Some(command) = args
+                                .get("command")
+                                .and_then(|value| value.as_str())
+                                .or_else(|| {
+                                    (name == "terminal_type")
+                                        .then(|| args.get("text").and_then(|v| v.as_str()))
+                                        .flatten()
+                                })
+                            {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(if name == "terminal_type" {
+                                            i18n::tr("写入输入行（不回车）")
+                                        } else {
+                                            i18n::tr("命令")
+                                        })
+                                        .size(10.0)
+                                        .color(theme::muted()),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if widgets::small_button(
+                                            ui,
+                                            i18n::tr("复制命令"),
+                                            Btn::Ghost,
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(AiAction::Copy(command.to_string()));
+                                        }
+                                    });
+                                });
+                            }
+                            for (index, line) in arg_lines.iter().enumerate() {
                                 let color = if name == "terminal_execute" && index == 0 {
                                     theme::text()
                                 } else {
@@ -2659,7 +3239,7 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
                                 };
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(truncate_chars(line, 2000))
+                                        RichText::new(truncate_chars(line, 2000))
                                             .font(theme::mono_font(11.5))
                                             .color(color),
                                     )
@@ -2669,10 +3249,10 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
                             if let Some(output) = output {
                                 let preview = truncate_chars(output.trim_end(), 1800);
                                 if !preview.is_empty() {
-                                    ui.add_space(2.0);
+                                    ui.add_space(4.0);
                                     ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(preview)
+                                            RichText::new(preview)
                                                 .font(theme::mono_font(11.0))
                                                 .color(if *is_error {
                                                     theme::danger()
@@ -2685,51 +3265,8 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
                                 }
                             }
                         });
-                    let (rect, _) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 1.0),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter().rect_filled(rect, 0.0, theme::soft());
                 }
             }
-            egui::Frame::none()
-                .inner_margin(Margin::symmetric(10.0, 5.0))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let (status, color) = if *running {
-                        (i18n::tr("运行中…"), theme::warn())
-                    } else if *is_error {
-                        (i18n::tr("失败/被拒绝"), theme::danger())
-                    } else {
-                        (i18n::tr("完成"), theme::ok())
-                    };
-                    let exit = output.as_deref().and_then(parse_exit_code);
-                    let mut parts = vec![status.to_string()];
-                    if let Some(exit) = exit {
-                        if name == "terminal_execute" {
-                            parts.push(format!("exit {exit}"));
-                        }
-                    }
-                    if let Some(duration) = tool_duration_label(*running, *elapsed) {
-                        parts.push(duration);
-                    }
-                    if name == "terminal_execute" {
-                        parts.push(i18n::tr("独立 exec 通道").into());
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(parts.join(" · "))
-                                .size(10.5)
-                                .color(theme::faint()),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if *running {
-                                ui.spinner();
-                            }
-                        });
-                    });
-                    let _ = color;
-                });
         });
 }
 
@@ -3319,5 +3856,50 @@ mod english_render_audit {
             chinese.is_empty(),
             "untranslated UI text rendered in English mode: {chinese:#?}"
         );
+    }
+
+    #[test]
+    fn artifact_markdown_headings_are_level_aware_and_plain_text_unchanged() {
+        assert_eq!(markdown_heading("# 部署 Nginx"), Some((1, "部署 Nginx")));
+        assert_eq!(markdown_heading("###  检查清单"), Some((3, "检查清单")));
+        assert_eq!(markdown_heading("####### too deep"), None);
+        assert_eq!(markdown_heading("普通段落"), None);
+        assert_eq!(markdown_heading("#"), None);
+    }
+
+    #[test]
+    fn chat_markdown_list_items_keep_nesting_and_markers() {
+        assert_eq!(
+            markdown_list_item("- 第一项"),
+            Some((0, "•".to_string(), "第一项"))
+        );
+        assert_eq!(
+            markdown_list_item("  - 子项"),
+            Some((1, "•".to_string(), "子项"))
+        );
+        assert_eq!(
+            markdown_list_item("1. 更新软件包"),
+            Some((0, "1.".to_string(), "更新软件包"))
+        );
+        assert_eq!(
+            markdown_list_item("  12) 编号项"),
+            Some((1, "12)".to_string(), "编号项"))
+        );
+        assert_eq!(
+            markdown_list_item("- [x] 已确认"),
+            Some((0, "☑".to_string(), "已确认"))
+        );
+        assert_eq!(markdown_list_item("普通段落"), None);
+    }
+
+    #[test]
+    fn chat_markdown_tables_require_a_separator_row() {
+        assert!(is_markdown_table_separator("| --- | --- |"));
+        assert!(is_markdown_table_separator("|:---|---:|"));
+        assert_eq!(
+            parse_markdown_table_row("| 类型 | 条目 |"),
+            Some(vec!["类型".to_string(), "条目".to_string()])
+        );
+        assert!(!is_markdown_table_separator("| 不是分隔行 |"));
     }
 }

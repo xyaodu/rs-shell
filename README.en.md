@@ -8,7 +8,7 @@
 <p align="center"><b>Pure-Rust native SSH / SFTP terminal · native, auditable AI Agent</b></p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.1.0-blue.svg" alt="version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.3.0-blue.svg" alt="version"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2021-orange.svg?logo=rust" alt="Rust"></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="license"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2F%20macOS%20Universal-lightgrey.svg" alt="platform">
@@ -20,12 +20,15 @@
 
 rs-shell is a desktop SSH / SFTP terminal and operations workbench written from scratch in Rust. SSH sessions are driven by `russh`, the terminal is parsed by `vt100` and natively rendered with `egui`, and the embedded AI Agent runs in the same process — reading, analyzing, getting your approval, executing, and reading back against the very SSH terminal you are using.
 
+Starting with v1.3.0, the interface ships a dark-first **Graphite workbench**: a resizable host folder tree, two-line terminal tabs with OSC 7 working directories, collapsible Agent tool cards, an artifact preview that follows the current conversation and renders Markdown, and a redesigned layout for lists and tables in AI replies. SSH / SFTP, Agent, approval, credential, and knowledge-base behavior is unchanged.
+
 ## Highlights
 
 - **🦀 Rust-native**: `russh` + `russh-sftp` + `vt100` + `tokio` + `eframe/egui` — a fully native implementation from the protocol stack to the interface, carrying no browser engine or Node.js runtime.
 - **🤖 The Agent lives in the terminal**: OpenAI-compatible, tool calling, streaming output, context compaction; commands actually go into the SSH terminal you selected.
 - **🔐 Permissions enforced in Rust / the UI**: per-action approval, high-risk skills quarantined, credentials encrypted with Windows DPAPI / macOS Keychain.
 - **📁 SFTP file transfer**: tree browsing, drag-and-drop uploads, downloads to the default folder, with live upload/download percentage, size, and speed.
+- **🎨 Graphite workbench**: dark-first with a light theme; the host rail follows real folder nesting with search, favorites, and scrolling; model and permission controls stay in the composer, and artifacts open per conversation from the left rail.
 - **📦 Dual-platform distribution**: a Windows x64 portable zip plus a macOS Universal `.app` (Apple Silicon + Intel, arm64 + x86_64).
 
 ## Quick Start
@@ -51,6 +54,9 @@ After building, run: Windows `.\target\release\rs-shell.exe`, macOS `./target/re
 ## Quick Tips
 
 - **Model**: fill in Base URL / model / API Key in Settings, or "Fetch Models" to pull and multi-select / select all; the model menu at the bottom of the AI panel switches models, context budget, and reasoning effort.
+- **Layout**: the left rail holds the host folder tree and navigation (Workbench, Connections, Knowledge base, Skill Center, Approval log, Recent tasks, Artifacts, Settings); the right side is the Agent panel. The model selector is fixed in the composer and shows the current model name; terminal and directory permissions also live in the composer. Below 1440 px, the artifact preview takes the right slot and returns to the Agent panel when collapsed.
+- **Artifacts**: documents written by the Agent through `write_artifact` appear in the right preview panel. Open or collapse it from **Artifacts** in the left rail; the list and preview follow the current conversation. `.md` files render as Markdown (headings, lists, code blocks, tables); `.txt` stays monospaced, and "Copy all" copies the original text.
+- **Approvals**: terminal commands are approved one at a time in a centered modal dialog showing command parsing, write effect, expected result, and risk. `Esc` or closing the dialog rejects; there is no "allow for this session" option.
 - **Skills**: built-in troubleshooting skills + your own `SKILL.md`, with ZIP / single-file / folder / link import (quarantine + static scan + review) and soft-delete / restore.
 - **Language**: switch between Simplified Chinese and English instantly; Simplified Chinese is the default.
 
@@ -75,5 +81,5 @@ Permissions are enforced by Rust / the UI, not by prompts; the terminal is View-
 
 ## Documentation and License
 
-- [Changelog](CHANGELOG.md) · [v1.1.0 release notes](docs/release-notes-v1.1.0.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
+- [Changelog](CHANGELOG.md) · [v1.3.0 release notes](docs/release-notes-v1.3.0.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 - License: dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

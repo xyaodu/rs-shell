@@ -479,6 +479,10 @@ pub struct UiSettings {
     pub ai_panel_width: f32,
     /// Width of the connection tree (resizable sidebar).
     pub connections_width: f32,
+    /// UI-only pinned host ids for the left host rail. Never affects how a
+    /// connection authenticates or whether it is reachable.
+    #[serde(default)]
+    pub favorite_profile_ids: Vec<String>,
     /// Whether a newly opened SSH tab shows the docked remote SFTP browser.
     pub sftp_dock_open: bool,
     /// Height of the docked SFTP browser below the terminal.
@@ -505,6 +509,14 @@ pub struct UiSettings {
     /// defaults (legacy rails collapsed); later user toggles are respected.
     #[serde(default)]
     pub calm_desk_layout_migrated: bool,
+    /// One-time interface-v2 migration: adopt the dark-first theme and the
+    /// three-column workbench defaults. Later user choices are respected.
+    #[serde(default)]
+    pub ui_v2_migrated: bool,
+    /// One-time repair after the first UI-v2 pass accidentally hid the
+    /// artifact preview panel. Later user toggles are respected.
+    #[serde(default)]
+    pub ui_v2_artifacts_restored: bool,
     /// User-chosen virtual skill directory per skill name (skill center drag
     /// moves). This never changes files on disk; it only overrides the menu
     /// grouping. Keys are skill names, values are category names.
@@ -531,7 +543,7 @@ impl Default for UiSettings {
             ui_font_size: 12.5,
             ui_font: UiFont::System,
             terminal_font: TerminalFont::Consolas,
-            theme: ThemeMode::Light,
+            theme: ThemeMode::Dark,
             language: UiLanguage::default(),
             scrollback: 5000,
             // The AI workspace stays on the right by default; hiding it is
@@ -542,6 +554,7 @@ impl Default for UiSettings {
             // 382px assistant-card width for new profiles.
             ai_panel_width: 394.0,
             connections_width: 236.0,
+            favorite_profile_ids: Vec::new(),
             sftp_dock_open: false,
             sftp_dock_height: 272.0,
             show_perf_rail: false,
@@ -552,6 +565,8 @@ impl Default for UiSettings {
             show_sessions_panel: false,
             sessions_panel_width: 280.0,
             calm_desk_layout_migrated: false,
+            ui_v2_migrated: false,
+            ui_v2_artifacts_restored: false,
             skill_category_overrides: BTreeMap::new(),
             hidden_skills: BTreeSet::new(),
             download_dir: String::new(),

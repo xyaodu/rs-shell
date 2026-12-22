@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 
 use std::num::NonZeroU16;
-use vt100::{Parser, Screen};
+use std::sync::{Arc, Mutex};
+use vt100::{Callbacks, Parser, Screen};
 
 fn nz(value: u16) -> NonZeroU16 {
     NonZeroU16::new(value.max(1)).expect("non-zero terminal dimension")
@@ -13,7 +14,8 @@ fn nz(value: u16) -> NonZeroU16 {
 const RAW_CAP: usize = 2 * 1024 * 1024;
 
 pub struct TerminalBuffer {
-    parser: Parser,
+    parser: Parser<CwdCallbacks>,
+    cwd: Arc<Mutex<Option<String>>>,
     cols: u16,
     rows: u16,
     raw: Vec<u8>,
@@ -21,17 +23,87 @@ pub struct TerminalBuffer {
     pub generation: u64,
 }
 
+/// Reads the shell's OSC 7 working-directory report (read-only display
+/// metadata). Anything malformed is ignored: the UI shows "not reported"
+/// instead of inventing a path from output.
+#[derive(Clone, Default)]
+struct CwdCallbacks {
+    cwd: Arc<Mutex<Option<String>>>,
+}
+
+impl Callbacks for CwdCallbacks {
+    fn unhandled_osc(&mut self, _screen: &mut Screen, params: &[&[u8]]) {
+        if params.first().copied() != Some(b"7".as_slice()) {
+            return;
+        }
+        let Some(uri) = params.get(1) else {
+            return;
+        };
+        let uri = String::from_utf8_lossy(uri);
+        let Some(rest) = uri.strip_prefix("file://") else {
+            return;
+        };
+        let Some(path) = rest.find('/').map(|index| &rest[index..]) else {
+            return;
+        };
+        if path.is_empty() {
+            return;
+        }
+        let path = percent_decode(path);
+        if let Ok(mut slot) = self.cwd.lock() {
+            *slot = Some(path);
+        }
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                out.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 impl TerminalBuffer {
     pub fn new(cols: u16, rows: u16, scrollback: usize) -> Self {
         let cols = cols.max(2);
         let rows = rows.max(1);
+        let cwd = Arc::new(Mutex::new(None));
+        let callbacks = CwdCallbacks {
+            cwd: Arc::clone(&cwd),
+        };
         Self {
-            parser: Parser::new(nz(rows), nz(cols), scrollback),
+            parser: Parser::new_with_callbacks(nz(rows), nz(cols), scrollback, callbacks),
+            cwd,
             cols,
             rows,
             raw: Vec::new(),
             generation: 0,
         }
+    }
+
+    /// Latest OSC 7 directory reported by the remote shell, if any.
+    pub fn cwd(&self) -> Option<String> {
+        self.cwd.lock().ok().and_then(|slot| slot.clone())
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
@@ -233,5 +305,17 @@ mod tests {
         assert!(lines.iter().any(|line| line == "line-00"));
         assert!(lines.iter().any(|line| line == "line-11"));
         assert_eq!(lines.len(), buf.scrollback_len() + buf.size().1 as usize);
+    }
+
+    #[test]
+    fn reads_osc7_cwd_and_ignores_other_osc_sequences() {
+        let mut buf = TerminalBuffer::new(40, 5, 100);
+        assert!(buf.cwd().is_none());
+        buf.feed(b"\x1b]2;not-a-cwd\x07");
+        assert!(buf.cwd().is_none());
+        buf.feed(b"\x1b]7;file://host/home/dev/my%20project\x07");
+        assert_eq!(buf.cwd().as_deref(), Some("/home/dev/my project"));
+        buf.feed(b"\x1b]7;not-a-file-uri\x07");
+        assert_eq!(buf.cwd().as_deref(), Some("/home/dev/my project"));
     }
 }

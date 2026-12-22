@@ -11,6 +11,7 @@ mod i18n;
 mod monitor_panel;
 mod terminal_view;
 mod theme;
+mod ui;
 mod widgets;
 
 fn report_startup_failure(error: &eframe::Error) {

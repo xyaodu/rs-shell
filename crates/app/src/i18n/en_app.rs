@@ -35,6 +35,11 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "监听端口必须是 1–65535 的数字" => "Listen port must be a number from 1 to 65535",
         "目标端口必须是 1–65535 的数字" => "Target port must be a number from 1 to 65535",
         "管理文件夹" => "Manage folders",
+        "管理" => "Manage",
+        "筛选主机…" => "Filter hosts…",
+        "还没有主机。点击上方「新建连接」添加。" => {
+            "No hosts yet. Click “New connection” above to add one."
+        }
         "返回对话" => "Back to conversation",
         "默认会话" => "Default conversation",
         "该目录已经在知识库中" => "This folder is already in the knowledge base",
