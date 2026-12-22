@@ -1,6 +1,7 @@
 use crate::ai_panel::{
-    AgentItem, AgentStatus, AiAction, AiPanel, AiReference, SelectionPopup, TerminalPermission,
-    TerminalTargetChoice, ToolApproval, CONTEXT_WINDOW_PRESETS,
+    AgentItem, AgentStatus, AiAction, AiPanel, AiReference, ApprovalRisk, ApprovalView,
+    SelectionPopup, TerminalPermission, TerminalTargetChoice, ToolApproval,
+    CONTEXT_WINDOW_PRESETS,
 };
 use crate::approval_log;
 use crate::approval_log::{ApprovalRecordKind, ApprovalStatus};
@@ -602,6 +603,11 @@ struct Tab {
     sftp_only: bool,
     /// Manual dock toggle for SFTP below the terminal of an SSH tab.
     show_sftp_dock: bool,
+    /// Display-only remote working directory captured from terminal metadata.
+    /// `None` means the shell has not reported one; never guessed from output.
+    cwd_hint: Option<String>,
+    /// True when the tab produced output while the user was looking elsewhere.
+    unread_output: bool,
     status: String,
     exit_status: Option<u32>,
     /// Plaintext exists only in memory until this connection actually
@@ -659,6 +665,8 @@ impl Tab {
             system_info: None,
             sftp_only,
             show_sftp_dock,
+            cwd_hint: None,
+            unread_output: false,
             status: "正在连接…".into(),
             exit_status: None,
             pending_secret_save: None,
@@ -1510,6 +1518,9 @@ pub struct App {
     /// page sheet is open (sheets shield the main canvas, but the sidebar
     /// stays a live navigation rail).
     calm_nav_hits: Vec<(u8, Rect)>,
+    /// Width of the left host rail from the last rendered frame. Used by page
+    /// views that are positioned next to the rail.
+    shell_left_width: f32,
     confirm_delete: Option<String>,
     confirm_delete_folder: Option<String>,
 
@@ -1625,10 +1636,13 @@ impl App {
             // host rail, narrower Agent rail. The user can switch theme or drag
             // either width afterwards; this migration runs only once.
             cfg.ui.theme = config::ThemeMode::Dark;
+            cfg.ui.show_artifacts_panel = false;
+            cfg.ui.show_sessions_panel = false;
+            cfg.ui.show_perf_rail = false;
             if (cfg.ui.connections_width - 236.0).abs() < 1.0 {
                 cfg.ui.connections_width = 264.0;
             }
-            if (cfg.ui.ai_panel_width - 394.0).abs() < 1.0 {
+            if cfg.ui.ai_panel_width < 360.0 || (cfg.ui.ai_panel_width - 394.0).abs() < 1.0 {
                 cfg.ui.ai_panel_width = 360.0;
             }
             cfg.ui.ui_v2_migrated = true;
@@ -1721,6 +1735,7 @@ impl App {
             palette_query: String::new(),
             palette_focus_pending: false,
             calm_nav_hits: Vec::new(),
+            shell_left_width: theme::control::LEFT_RAIL_DEFAULT,
             confirm_delete: None,
             confirm_delete_folder: None,
             ai: {
@@ -3531,6 +3546,7 @@ impl App {
                 self.split_view = false;
             }
             self.active = index;
+            self.tabs[index].unread_output = false;
             self.focus_terminal();
         }
     }
@@ -3742,6 +3758,8 @@ impl App {
         let mut connected_any = false;
         let mut pending_secret_saves: Vec<PendingSecretSave> = Vec::new();
         let auto_start_tunnels = self.cfg.tunnels.clone();
+        let active_tab_id = self.tabs.get(self.active).map(|tab| tab.id);
+        let split_view = self.split_view;
         for tab in &mut self.tabs {
             let mut events = Vec::new();
             if let Some(session) = &tab.session {
@@ -3797,7 +3815,15 @@ impl App {
                             }
                         }
                     }
-                    SessionEvent::Data(bytes) => tab.buffer.feed(&bytes),
+                    SessionEvent::Data(bytes) => {
+                        tab.buffer.feed(&bytes);
+                        if let Some(cwd) = tab.buffer.cwd() {
+                            tab.cwd_hint = Some(cwd);
+                        }
+                        if !split_view && Some(tab.id) != active_tab_id {
+                            tab.unread_output = true;
+                        }
+                    }
                     SessionEvent::Metrics(metrics) => tab.monitor.push(metrics),
                     SessionEvent::SystemInfo { request_id, result } => {
                         info_results.push((tab.id, request_id, result));
@@ -4443,7 +4469,7 @@ impl App {
             None => i18n::tr("本地工作台").to_string(),
         } };
         egui::TopBottomPanel::top("titlebar")
-            .exact_height(64.0)
+            .exact_height(theme::control::TOPBAR)
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
@@ -4843,6 +4869,42 @@ impl App {
                                     toggle_theme = true;
                                 }
                                 ui.add_space(4.0);
+                                let terminal_perm = TerminalPermission::from_config(
+                                    self.cfg.agent.mode,
+                                    self.cfg.agent.read_terminal,
+                                    self.cfg.agent.terminal_full_access,
+                                );
+                                if widgets::small_button(
+                                    ui,
+                                    i18n::tr(terminal_perm.label()),
+                                    Btn::Subtle,
+                                )
+                                .on_hover_text(i18n::tr(
+                                    "当前终端权限。点击打开 AI 面板，在输入区切换权限模式。",
+                                ))
+                                .clicked()
+                                {
+                                    self.show_ai = true;
+                                    self.cfg.ui.show_ai_panel = true;
+                                    self.save_config();
+                                }
+                                ui.add_space(2.0);
+                                let provider = ProviderPreset::detect(&self.cfg.ai.base_url);
+                                let model_name = self.cfg.ai.model.trim();
+                                let model_label = if model_name.is_empty() {
+                                    i18n::tr("未配置模型").to_string()
+                                } else {
+                                    format!("{} · {}", i18n::tr(provider.short_label()), model_name)
+                                };
+                                if widgets::small_button(ui, &model_label, Btn::Subtle)
+                                    .on_hover_text(i18n::tr(
+                                        "当前使用的模型。点击打开模型与上下文设置。",
+                                    ))
+                                    .clicked()
+                                {
+                                    self.open_settings();
+                                }
+                                ui.add_space(4.0);
                             } else {
                             let light = matches!(self.cfg.ui.theme, config::ThemeMode::Light);
                             if widgets::small_button(
@@ -5048,7 +5110,7 @@ impl App {
             || !self.pending_exec.is_empty();
 
         egui::TopBottomPanel::top("tabstrip")
-            .exact_height(38.0)
+            .exact_height(theme::control::TABSTRIP)
             .frame(egui::Frame::none().fill(theme::bg()))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
@@ -5074,11 +5136,12 @@ impl App {
                 let tabs_width = (ui.available_width() - right_width).max(180.0);
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(
-                        Vec2::new(tabs_width, 38.0),
+                        Vec2::new(tabs_width, theme::control::TABSTRIP),
                         Layout::top_down(Align::Min),
                         |ui| {
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
                                 if connection_manager_button(ui, manager_open).clicked() {
                                     pending_manager = true;
                                 }
@@ -5102,6 +5165,9 @@ impl App {
                                                     !tab.sftp_only && tab.connected();
                                                 let can_duplicate = tab.profile_id.is_some();
                                                 let response = paint_tab(ui, tab, active);
+                                                if active {
+                                                    response.scroll_to_me(Some(Align::Center));
+                                                }
                                                 if response.middle_clicked() {
                                                     pending_close = Some(index);
                                                 }
@@ -5468,7 +5534,7 @@ impl App {
         let mut import_connections = false;
         let mut export_connections = false;
         let mut open_tunnels_requested = false;
-        widgets::page_view(ctx, "connections", 244.0, 64.0, |ui| {
+        widgets::page_view(ctx, "connections", self.shell_left_width, theme::control::TOPBAR, |ui| {
             let view_width = ui.available_width();
             let shell_width = (view_width - 48.0).min(1240.0).max(360.0);
             let side = ((view_width - shell_width) * 0.5).max(0.0);
@@ -6367,7 +6433,7 @@ impl App {
         let can_run = current_target.is_some();
         let profiles_exist = !profile_choices.is_empty();
 
-        widgets::page_view(ctx, "tunnels", 244.0, 64.0, |ui| {
+        widgets::page_view(ctx, "tunnels", self.shell_left_width, theme::control::TOPBAR, |ui| {
             let view_width = ui.available_width();
             let shell_width = (view_width - 48.0).clamp(680.0, 1140.0);
             let side = ((view_width - shell_width) * 0.5).max(0.0);
@@ -8756,6 +8822,118 @@ impl App {
         }
     }
 
+    /// Assemble the presentation-only approval card view from existing state:
+    /// the queued `Approval`, the target tab, the safety assessment, the tool
+    /// item and the nearest preceding user message. No approval decision is
+    /// made or changed here.
+    fn build_approval_view(&self) -> Option<ApprovalView> {
+        let approval = self.pending_approvals.first()?;
+        let (risk, risk_label, risk_reason) = match safety::assess(&approval.command) {
+            safety::Risk::Safe => (ApprovalRisk::Normal, i18n::tr("普通"), None),
+            safety::Risk::Caution(reason) => (
+                ApprovalRisk::Caution,
+                i18n::tr("谨慎"),
+                Some(i18n::tr(&reason).to_string()),
+            ),
+            safety::Risk::Dangerous(reason) => (
+                ApprovalRisk::Danger,
+                i18n::tr("高危"),
+                Some(i18n::tr(&reason).to_string()),
+            ),
+        };
+        let (kind_label, approve_label) = match approval.kind {
+            ApprovalKind::Execute => (i18n::tr("执行命令"), i18n::tr("批准并执行")),
+            ApprovalKind::Type => (i18n::tr("写入输入行（不回车）"), i18n::tr("批准写入")),
+        };
+        let (target_valid, target_status) = match self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == approval.tab_id)
+        {
+            Some(tab) if tab.connected() => (true, i18n::tr("目标有效").to_string()),
+            Some(_) => (false, i18n::tr("已断开").to_string()),
+            None => (false, i18n::tr("已关闭").to_string()),
+        };
+        let tool_index = self.ai.items.iter().position(|item| {
+            matches!(item, AgentItem::Tool { id, .. } if id == &approval.tool_id)
+        });
+        let mut source_text: Option<String> = None;
+        let mut round: Option<usize> = None;
+        let mut tool_name: Option<String> = None;
+        if let Some(index) = tool_index {
+            if let AgentItem::Tool { name, .. } = &self.ai.items[index] {
+                tool_name = Some(name.clone());
+            }
+            for item in self.ai.items[..index].iter().rev() {
+                if let AgentItem::User { text, .. } = item {
+                    let text = text.trim().replace('\n', " ");
+                    if !text.is_empty() {
+                        source_text = Some(truncate_chars(&text, 180));
+                    }
+                    break;
+                }
+            }
+            round = self.ai.items[..=index].iter().rev().find_map(|item| {
+                if let AgentItem::Assistant { round, .. } = item {
+                    Some(*round)
+                } else {
+                    None
+                }
+            });
+        }
+        let source = source_text.map(|text| match round {
+            Some(round) if ui_en() => format!("Round {round} · User “{text}”"),
+            Some(round) => format!("第 {round} 轮 · 用户 “{text}”"),
+            None if ui_en() => format!("User “{text}”"),
+            None => format!("用户 “{text}”"),
+        });
+        let waiting = self
+            .approval_log
+            .records
+            .iter()
+            .find(|record| record.id == approval.record_id)
+            .map(|record| {
+                let secs = now_secs().saturating_sub(record.requested_at);
+                if ui_en() {
+                    if secs < 60 {
+                        format!("{secs}s waiting")
+                    } else {
+                        format!("{}m waiting", secs / 60)
+                    }
+                } else if secs < 60 {
+                    format!("等待 {secs}s")
+                } else {
+                    format!("等待 {}m", secs / 60)
+                }
+            });
+        Some(ApprovalView {
+            kind_label: kind_label.to_string(),
+            approve_label: approve_label.to_string(),
+            risk,
+            risk_label: risk_label.to_string(),
+            risk_reason,
+            host: approval.host.clone(),
+            target_status,
+            target_valid,
+            cwd: i18n::tr("未上报").to_string(),
+            command: approval.command.clone(),
+            purpose: approval.purpose.clone(),
+            effect: approval.effect.clone(),
+            expected: approval.expected.clone(),
+            reason: approval.reason.clone(),
+            source,
+            tool_label: format!(
+                "#{:04} · {} · {}",
+                approval.record_id,
+                tool_name.unwrap_or_else(|| i18n::tr("终端工具").to_string()),
+                i18n::tr("逐条审批")
+            ),
+            queue_index: 1,
+            queue_len: self.pending_approvals.len(),
+            waiting,
+        })
+    }
+
     fn right_panel(&mut self, ctx: &egui::Context) {
         if !self.show_ai {
             return;
@@ -8782,21 +8960,27 @@ impl App {
         self.ai.deepseek_thinking = self.cfg.ai.deepseek_thinking;
         self.ai.model_choices = model_choices_for(&self.cfg.ai);
         self.ai.terminal_targets = self.terminal_target_choices();
+        self.ai.approval = self.build_approval_view();
         let mut actions = Vec::new();
-        const AI_GUTTER: f32 = 12.0;
+        const AI_GUTTER: f32 = 8.0;
         egui::SidePanel::right("ai_panel")
             .resizable(true)
-            .default_width(self.cfg.ui.ai_panel_width.clamp(330.0, 580.0))
-            .width_range(330.0..=580.0)
+            .default_width(
+                self.cfg
+                    .ui
+                    .ai_panel_width
+                    .clamp(theme::control::AI_MIN, theme::control::AI_MAX),
+            )
+            .width_range(theme::control::AI_MIN..=theme::control::AI_MAX)
             // The drawer floats as a paper card with a real gutter on the
             // canvas (as in the prototype), rather than a flush browser-like
             // side panel. The right gutter is included in the persisted width
             // so resizing the drawer cannot gradually shrink it frame by frame.
             .frame(egui::Frame::none().fill(theme::bg()).inner_margin(Margin {
                 left: 0.0,
-                right: AI_GUTTER,
-                top: 10.0,
-                bottom: 12.0,
+                right: 8.0,
+                top: 8.0,
+                bottom: 8.0,
             }))
             .show(ctx, |ui| {
                 self.cfg.ui.ai_panel_width = ui.available_width() + AI_GUTTER;
@@ -9717,6 +9901,12 @@ impl App {
 
     fn handle_ai_action(&mut self, ctx: &egui::Context, action: AiAction) {
         match action {
+            AiAction::ApproveApproval => {
+                self.answer_approval(true);
+            }
+            AiAction::DenyApproval => {
+                self.answer_approval(false);
+            }
             AiAction::Send(prompt) => {
                 let references = self.ai.references.clone();
                 let title_source = prompt.clone();
@@ -10179,10 +10369,10 @@ impl App {
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(theme::bg()).inner_margin(Margin {
-                left: 20.0,
-                right: 20.0,
-                top: 10.0,
-                bottom: 14.0,
+                left: 12.0,
+                right: 12.0,
+                top: 8.0,
+                bottom: 10.0,
             }))
             .show(ctx, |ui| {
                 if self.tabs.is_empty() {
@@ -10193,6 +10383,10 @@ impl App {
                     if let Some(tab) = self.tabs.get(self.active) {
                         let title = tab.title.clone();
                         let endpoint = tab.endpoint.clone();
+                        let cwd = tab
+                            .cwd_hint
+                            .clone()
+                            .unwrap_or_else(|| i18n::tr("目录未上报").to_string());
                         let current = tab.pane;
                         let state_color = if tab.connected() {
                             theme::ok()
@@ -10203,25 +10397,37 @@ impl App {
                                 _ => theme::faint(),
                             }
                         };
-                        ui.add_space(2.0);
+                        ui.add_space(1.0);
                         ui.horizontal(|ui| {
                             ui.allocate_ui_with_layout(
-                                Vec2::new((ui.available_width() - 160.0).max(160.0), 38.0),
+                                Vec2::new((ui.available_width() - 170.0).max(160.0), 32.0),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     let _ = widgets::dot(ui, state_color, 2.0);
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(title)
-                                                .font(theme::heading_font(22.5))
+                                                .font(theme::heading_font(14.0))
                                                 .color(theme::text()),
                                         )
                                         .truncate(),
                                     );
-                                    ui.add_space(2.0);
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(endpoint)
+                                                .font(theme::mono_font(9.8))
+                                                .color(theme::muted()),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.label(
+                                        RichText::new("·")
+                                            .size(10.0)
+                                            .color(theme::faint()),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(cwd)
                                                 .font(theme::mono_font(9.8))
                                                 .color(theme::muted()),
                                         )
@@ -10244,7 +10450,7 @@ impl App {
                                 }
                             });
                         });
-                        ui.add_space(8.0);
+                        ui.add_space(4.0);
                     }
                 }
                 if self.split_view
@@ -10819,7 +11025,7 @@ impl App {
 
     fn status_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("statusbar")
-            .exact_height(24.0)
+            .exact_height(theme::control::STATUSBAR)
             .frame(
                 egui::Frame::none()
                     .fill(theme::input_bg())
@@ -10924,6 +11130,12 @@ impl App {
     }
 
     fn approval_window(&mut self, ctx: &egui::Context) {
+        // With the Agent drawer visible, the pinned approval card in the
+        // drawer is the primary decision surface. Keep the modal only for
+        // layouts where the drawer is hidden or a page replaced the workbench.
+        if self.show_ai && !self.calm_page_open() {
+            return;
+        }
         let Some(first) = self.pending_approvals.first() else {
             return;
         };
@@ -11699,7 +11911,7 @@ impl App {
                 left.cmp(&right)
             }
         });
-        widgets::page_view(ctx, "approvals", 244.0, 64.0, |ui| {
+        widgets::page_view(ctx, "approvals", self.shell_left_width, theme::control::TOPBAR, |ui| {
             let view_width = ui.available_width();
             let shell_width = (view_width - 48.0).clamp(600.0, 1140.0);
             let side = ((view_width - shell_width) * 0.5).max(0.0);
@@ -12164,7 +12376,7 @@ impl App {
         // tab rail + 20px gutter, white panel on the right. The existing
         // settings draft, fields, connection test and save path remain intact.
         let max_body_height = (ctx.screen_rect().height() - 245.0).clamp(240.0, 760.0);
-        widgets::page_view(ctx, "settings", 244.0, 64.0, |ui| {
+        widgets::page_view(ctx, "settings", self.shell_left_width, theme::control::TOPBAR, |ui| {
             let view_width = ui.available_width();
             let shell_width = (view_width - 48.0).clamp(600.0, 1140.0);
             let side = ((view_width - shell_width) * 0.5).max(0.0);
@@ -13735,7 +13947,7 @@ impl App {
         };
         let mut current_skills_list_rect: Option<Rect> = None;
 
-        widgets::page_view(ctx, "skills", 244.0, 64.0, |ui| {
+        widgets::page_view(ctx, "skills", self.shell_left_width, theme::control::TOPBAR, |ui| {
             let view_width = ui.available_width();
             let shell_width = (view_width - 48.0).clamp(600.0, 1140.0);
             let side = ((view_width - shell_width) * 0.5).max(0.0);
@@ -15166,7 +15378,7 @@ impl App {
         let mut new_doc_selected: Option<usize> = None;
         let mut copied = false;
 
-        widgets::page_view(ctx, "knowledge", 244.0, 64.0, |ui| {
+        widgets::page_view(ctx, "knowledge", self.shell_left_width, theme::control::TOPBAR, |ui| {
             let view_width = ui.available_width();
             let shell_width = (view_width - 48.0).clamp(600.0, 1140.0);
             let side = ((view_width - shell_width) * 0.5).max(0.0);
@@ -16809,42 +17021,21 @@ impl App {
         let mut open_tasks = false;
         let mut open_settings = false;
         let mut quick_new = false;
-        let pending = self.pending_approvals.len();
-        let profiles = self.cfg.profiles.len();
-        let knowledge_docs = self.knowledge_index.documents.len();
-        let skills = self.ai.skills.len();
-        let conversations = self.sessions.len();
-        let mut recent_sessions: Vec<(u64, String, String, String, bool)> = self
-            .sessions
-            .iter()
-            .filter(|session| !session.archived)
-            .map(|session| {
-                (
-                    session.updated_at,
-                    session.id.clone(),
-                    session_display_title(&session.title),
-                    if ui_en() { format!("{} records · {}", session.items.len(),
-                        format_artifact_age(session.updated_at)) } else { format!(
-                        "{} 条记录 · {}",
-                        session.items.len(),
-                        format_artifact_age(session.updated_at)
-                    ) },
-                    session.id == self.active_session,
-                )
-            })
-            .collect();
-        recent_sessions.sort_by(|a, b| b.0.cmp(&a.0));
-        recent_sessions.truncate(3);
-        let mut pick_session: Option<String> = None;
-        let workbench_active = !(self.show_connections
-            || self.show_tunnels
-            || self.show_knowledge
-            || self.show_skills
-            || self.show_approval_log
-            || self.settings.is_some());
-        egui::SidePanel::left("calm_nav")
-            .resizable(false)
-            .exact_width(244.0)
+        let mut go_workbench = false;
+        let mut select_tab: Option<usize> = None;
+        let mut connect_profile: Option<ServerProfile> = None;
+        let mut toggle_favorite: Option<String> = None;
+        let now = now_secs();
+
+        let panel_width = self
+            .cfg
+            .ui
+            .connections_width
+            .clamp(theme::control::LEFT_RAIL_MIN, theme::control::LEFT_RAIL_MAX);
+        let _response = egui::SidePanel::left("calm_nav")
+            .resizable(true)
+            .default_width(panel_width)
+            .width_range(theme::control::LEFT_RAIL_MIN..=theme::control::LEFT_RAIL_MAX)
             .frame(egui::Frame::none().fill(theme::panel_alt()))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
@@ -16857,217 +17048,455 @@ impl App {
                 );
                 egui::Frame::none()
                     .inner_margin(Margin {
-                        left: 14.0,
-                        right: 14.0,
-                        top: 16.0,
-                        bottom: 12.0,
+                        left: 12.0,
+                        right: 12.0,
+                        top: 10.0,
+                        bottom: 10.0,
                     })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             let (logo_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
+                                ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
                             ui.painter().rect_filled(
                                 logo_rect,
-                                Rounding::same(10.0),
+                                Rounding::same(theme::radius::MD),
                                 theme::accent_dark(),
                             );
-                            paint_logo_glyph(ui.painter(), logo_rect, 1.25);
-                            ui.add_space(2.0);
+                            paint_logo_glyph(ui.painter(), logo_rect, 1.05);
+                            ui.add_space(1.0);
                             ui.vertical(|ui| {
-                                ui.add_space(1.0);
                                 ui.label(
                                     RichText::new("rs-shell")
-                                        .font(theme::heading_font(16.0))
+                                        .font(theme::heading_font(15.0))
                                         .color(theme::text()),
                                 );
                                 ui.label(
                                     RichText::new("LOCAL SSH WORKBENCH")
-                                        .font(theme::mono_font(8.0))
+                                        .font(theme::mono_font(7.4))
                                         .color(theme::muted()),
                                 );
                             });
                         });
-                        ui.add_space(16.0);
-                        let workspace = egui::Frame::none()
-                            .fill(theme::panel())
-                            .stroke(Stroke::new(1.0_f32, theme::alpha(theme::border(), 170)))
-                            .rounding(Rounding::same(11.0))
-                            .inner_margin(Margin::symmetric(10.0, 8.0))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    let (glyph_rect, _) = ui.allocate_exact_size(
-                                        Vec2::splat(23.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().rect_filled(
-                                        glyph_rect,
-                                        Rounding::same(7.0),
-                                        theme::alpha(theme::accent(), 18),
-                                    );
-                                    calm_nav_icon(
-                                        ui.painter(),
-                                        glyph_rect.center(),
-                                        0,
-                                        theme::accent(),
-                                    );
-                                    ui.add_space(2.0);
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new("当前工作区")
-                                                .size(8.8)
-                                                .color(theme::muted()),
-                                        );
-                                        ui.label(
-                                            RichText::new("本地工作区")
-                                                .size(12.2)
-                                                .color(theme::text()),
-                                        );
-                                    });
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new("›").size(24.0).color(theme::text_dim()),
-                                        );
-                                    });
-                                });
-                            })
-                            .response
-                            .interact(egui::Sense::click())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(i18n::tr("打开对话与工作区列表（最近任务）"));
-                        if workspace.clicked() {
-                            open_tasks = true;
-                        }
                         ui.add_space(8.0);
-                        if widgets::block_button(ui, i18n::tr("＋ 新建连接"), Btn::Primary, 32.0, 11.5)
-                            .on_hover_text(i18n::tr("新建 SSH / 仅 SFTP 连接 (Ctrl+Shift+T)"))
-                            .clicked()
+                        if widgets::block_button(
+                            ui,
+                            i18n::tr("＋ 新建连接"),
+                            Btn::Primary,
+                            30.0,
+                            11.5,
+                        )
+                        .on_hover_text(i18n::tr("新建 SSH / 仅 SFTP 连接 (Ctrl+Shift+T)"))
+                        .clicked()
                         {
                             quick_new = true;
                         }
-                        ui.add_space(14.0);
-                        calm_nav_section(ui, "工作台");
-                        let workbench_row = calm_nav_row(ui, 0, "工作台", None, workbench_active, false);
-                        self.calm_nav_hits.push((0, workbench_row.rect));
-                        if workbench_row
-                            .on_hover_text(i18n::tr("回到 SSH 终端工作台"))
-                            .clicked()
-                        {
-                            open_workbench = true;
-                        }
+                        ui.add_space(8.0);
+                        widgets::search_box(ui, &mut self.profiles_search, i18n::tr("筛选主机…"));
+                        ui.add_space(8.0);
 
-                        calm_nav_section(ui, "资源与记录");
-                        let connections_row = calm_nav_row(
-                            ui,
-                            1,
-                            "连接列表",
-                            Some(&profiles.to_string()),
-                            self.show_connections || self.show_tunnels,
-                            false,
-                        );
-                        self.calm_nav_hits.push((1, connections_row.rect));
-                        if connections_row.clicked() {
-                            open_connections = true;
-                        }
-                        let knowledge_row = calm_nav_row(
-                            ui,
-                            2,
-                            "知识库",
-                            Some(&knowledge_docs.to_string()),
-                            self.show_knowledge,
-                            false,
-                        );
-                        self.calm_nav_hits.push((2, knowledge_row.rect));
-                        if knowledge_row.clicked() {
-                            open_knowledge = true;
-                        }
-                        let skills_row = calm_nav_row(
-                            ui,
-                            3,
-                            "技能中心",
-                            Some(&skills.to_string()),
-                            self.show_skills,
-                            false,
-                        );
-                        self.calm_nav_hits.push((3, skills_row.rect));
-                        if skills_row.clicked() {
-                            open_skills = true;
-                        }
-                        let approval_trailing = if pending > 0 {
-                            Some(pending.to_string())
-                        } else {
-                            None
-                        };
-                        let approvals_row = calm_nav_row(
-                            ui,
-                            4,
-                            "审批记录",
-                            approval_trailing.as_deref(),
-                            self.show_approval_log,
-                            pending > 0,
-                        );
-                        self.calm_nav_hits.push((4, approvals_row.rect));
-                        if approvals_row.clicked() {
-                            open_approvals = true;
-                        }
-
-                        calm_nav_section(ui, "对话与上下文");
-                        let tasks_row = calm_nav_row(
-                            ui,
-                            5,
-                            "最近任务",
-                            Some(&conversations.to_string()),
-                            self.show_sessions,
-                            false,
-                        );
-                        self.calm_nav_hits.push((5, tasks_row.rect));
-                        if tasks_row.clicked() {
-                            open_tasks = true;
-                        }
-                        if !recent_sessions.is_empty() {
-                            ui.add_space(4.0);
-                            for (_, id, title, meta, active) in &recent_sessions {
-                                if calm_recent_row(ui, title, meta, *active).clicked() {
-                                    pick_session = Some(id.clone());
-                                }
-                                ui.add_space(2.0);
-                            }
-                        }
-
-                        // Keep the settings row pinned to the bottom edge, as
-                        // in the Calm Desk prototype. The nav above still
-                        // scrolls naturally on small windows.
-                        let remaining = ui.available_height();
-                        if remaining > 0.0 {
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(ui.available_width(), remaining),
-                                Layout::bottom_up(Align::LEFT),
-                                |ui| {
-                                    let settings_row = calm_nav_row(
-                                        ui,
-                                        6,
-                                        "设置",
-                                        None,
-                                        self.settings.is_some(),
-                                        false,
-                                    );
-                                    self.calm_nav_hits.push((6, settings_row.rect));
-                                    if settings_row.clicked() {
-                                        open_settings = true;
-                                    }
-                                },
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(i18n::tr("主机"))
+                                    .font(theme::heading_font(12.0))
+                                    .color(theme::text()),
                             );
+                            ui.label(
+                                RichText::new(format!("{}", self.cfg.profiles.len()))
+                                    .size(10.0)
+                                    .color(theme::muted()),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if widgets::small_button(ui, i18n::tr("管理"), Btn::Subtle)
+                                    .on_hover_text(i18n::tr("打开连接列表：文件夹、连接与导入"))
+                                    .clicked()
+                                {
+                                    open_connections = true;
+                                }
+                                if widgets::small_button(ui, "＋", Btn::Subtle)
+                                    .on_hover_text(i18n::tr("新建连接"))
+                                    .clicked()
+                                {
+                                    quick_new = true;
+                                }
+                            });
+                        });
+                        ui.add_space(2.0);
+
+                        let query = self.profiles_search.trim().to_lowercase();
+                        let favorites = self.cfg.ui.favorite_profile_ids.clone();
+                        let active_profile = self
+                            .tabs
+                            .get(self.active)
+                            .and_then(|tab| tab.profile_id.clone());
+                        let rows: Vec<ServerProfile> = self
+                            .cfg
+                            .profiles
+                            .iter()
+                            .filter(|profile| {
+                                query.is_empty()
+                                    || profile.name.to_lowercase().contains(&query)
+                                    || profile.host.to_lowercase().contains(&query)
+                                    || profile.username.to_lowercase().contains(&query)
+                                    || profile.group.to_lowercase().contains(&query)
+                                    || profile.note.to_lowercase().contains(&query)
+                            })
+                            .cloned()
+                            .collect();
+
+                        let reserve = 290.0;
+                        let host_scroll_height = (ui.available_height() - reserve).max(120.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("host-rail")
+                            .auto_shrink([false, false])
+                            .max_height(host_scroll_height)
+                            .show(ui, |ui| {
+                                if rows.is_empty() {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(if self.cfg.profiles.is_empty() {
+                                            i18n::tr("还没有主机。点击上方「新建连接」添加。")
+                                        } else {
+                                            i18n::tr("没有匹配的主机。")
+                                        })
+                                        .size(11.0)
+                                        .color(theme::muted()),
+                                    );
+                                    if !self.cfg.profiles.is_empty()
+                                        && widgets::small_button(
+                                            ui,
+                                            i18n::tr("清空筛选"),
+                                            Btn::Subtle,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.profiles_search.clear();
+                                    }
+                                    return;
+                                }
+
+                                let mut render_host = |ui: &mut Ui, profile: &ServerProfile| {
+                                    let tab_index = self
+                                        .tabs
+                                        .iter()
+                                        .position(|tab| {
+                                            tab.profile_id.as_deref() == Some(profile.id.as_str())
+                                                && tab.id
+                                                    == self
+                                                        .tabs
+                                                        .iter()
+                                                        .find(|t| {
+                                                            t.profile_id.as_deref()
+                                                                == Some(profile.id.as_str())
+                                                        })
+                                                        .map(|t| t.id)
+                                                        .unwrap_or(u64::MAX)
+                                        })
+                                        .or_else(|| {
+                                            self.tabs.iter().position(|tab| {
+                                                tab.profile_id.as_deref()
+                                                    == Some(profile.id.as_str())
+                                            })
+                                        });
+                                    let tab = tab_index.and_then(|index| self.tabs.get(index));
+                                    let is_active = active_profile.as_deref()
+                                        == Some(profile.id.as_str())
+                                        && tab_index.is_some();
+                                    let (state_color, state_label) = match tab.map(|tab| tab.state) {
+                                        Some(ConnState::Ready) => {
+                                            (theme::ok(), i18n::tr("已连接"))
+                                        }
+                                        Some(ConnState::Connecting) => {
+                                            (theme::warn(), i18n::tr("连接中"))
+                                        }
+                                        Some(ConnState::Failed) => {
+                                            (theme::danger(), i18n::tr("连接失败"))
+                                        }
+                                        Some(ConnState::Closed) => {
+                                            (theme::faint(), i18n::tr("已断开"))
+                                        }
+                                        None => (theme::faint(), i18n::tr("未连接")),
+                                    };
+                                    let latency = tab
+                                        .and_then(|tab| {
+                                            tab.monitor
+                                                .metrics
+                                                .as_ref()
+                                                .and_then(|metrics| metrics.probe_latency_ms)
+                                        });
+                                    let os_name = tab.and_then(|tab| {
+                                        tab.system_info
+                                            .as_ref()
+                                            .map(|info| info.os_name.clone())
+                                    });
+                                    let is_favorite = favorites.contains(&profile.id);
+                                    let width = ui.available_width().max(120.0);
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        Vec2::new(width, theme::control::HOST_ROW),
+                                        egui::Sense::click(),
+                                    );
+                                    let hovered = response.hovered();
+                                    if is_active {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            Rounding::same(theme::radius::SM),
+                                            theme::selection(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            Rect::from_min_size(
+                                                Pos2::new(rect.left(), rect.top() + 7.0),
+                                                Vec2::new(2.0, rect.height() - 14.0),
+                                            ),
+                                            Rounding::same(1.0),
+                                            theme::accent(),
+                                        );
+                                    } else if hovered {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            Rounding::same(theme::radius::SM),
+                                            theme::hover_bg(),
+                                        );
+                                    }
+                                    let dot_center = Pos2::new(rect.left() + 10.0, rect.center().y - 7.0);
+                                    ui.painter().circle_filled(
+                                        dot_center,
+                                        4.4,
+                                        theme::alpha(state_color, 24),
+                                    );
+                                    ui.painter().circle_filled(dot_center, 2.3, state_color);
+                                    let name_color = if is_active {
+                                        theme::text()
+                                    } else {
+                                        theme::text_dim()
+                                    };
+                                    let name_clip = Rect::from_min_max(
+                                        Pos2::new(rect.left() + 21.0, rect.top()),
+                                        Pos2::new(rect.right() - 26.0, rect.top() + 23.0),
+                                    );
+                                    ui.painter().with_clip_rect(name_clip).text(
+                                        Pos2::new(rect.left() + 21.0, rect.top() + 13.0),
+                                        Align2::LEFT_CENTER,
+                                        &profile.name,
+                                        if is_active {
+                                            theme::heading_font(12.2)
+                                        } else {
+                                            theme::body_font(12.2)
+                                        },
+                                        name_color,
+                                    );
+                                    let trailing = match (latency, os_name.as_deref()) {
+                                        (Some(latency), Some(os)) => {
+                                            format!("{latency} ms · {}", truncate_chars(os, 14))
+                                        }
+                                        (Some(latency), None) => format!("{latency} ms"),
+                                        (None, Some(os)) => truncate_chars(os, 18),
+                                        (None, None) => String::new(),
+                                    };
+                                    ui.painter().text(
+                                        Pos2::new(rect.left() + 21.0, rect.top() + 30.0),
+                                        Align2::LEFT_CENTER,
+                                        truncate_chars(&profile.endpoint(), 30),
+                                        theme::mono_font(9.8),
+                                        if is_active {
+                                            theme::muted()
+                                        } else {
+                                            theme::faint()
+                                        },
+                                    );
+                                    ui.painter().text(
+                                        Pos2::new(rect.right() - 8.0, rect.top() + 13.0),
+                                        Align2::RIGHT_CENTER,
+                                        if is_favorite { "★" } else { "☆" },
+                                        theme::body_font(12.0),
+                                        if is_favorite {
+                                            theme::warn()
+                                        } else {
+                                            theme::faint()
+                                        },
+                                    );
+                                    ui.painter().with_clip_rect(Rect::from_min_max(
+                                        Pos2::new(rect.left() + 21.0, rect.top() + 24.0),
+                                        Pos2::new(rect.right() - 8.0, rect.bottom()),
+                                    )).text(
+                                        Pos2::new(rect.right() - 8.0, rect.top() + 30.0),
+                                        Align2::RIGHT_CENTER,
+                                        trailing,
+                                        theme::body_font(9.5),
+                                        theme::muted(),
+                                    );
+                                    let response = response.on_hover_text(format!(
+                                        "{}\n{} · {}\n{}",
+                                        profile.name,
+                                        profile.endpoint(),
+                                        state_label,
+                                        if profile.last_connected_at > 0 {
+                                            relative_time(profile.last_connected_at, now)
+                                        } else {
+                                            i18n::tr("尚未连接").to_string()
+                                        }
+                                    ));
+                                    if response.clicked() {
+                                        let pointer_x = ui
+                                            .ctx()
+                                            .pointer_interact_pos()
+                                            .map(|pos| pos.x)
+                                            .unwrap_or(-1.0);
+                                        if pointer_x >= rect.right() - 28.0 {
+                                            toggle_favorite = Some(profile.id.clone());
+                                        } else {
+                                            go_workbench = true;
+                                            if let Some(index) = tab_index {
+                                                select_tab = Some(index);
+                                            } else {
+                                                connect_profile = Some(profile.clone());
+                                            }
+                                        }
+                                    }
+                                };
+
+                                if query.is_empty() && !favorites.is_empty() {
+                                    let favorite_rows: Vec<ServerProfile> = rows
+                                        .iter()
+                                        .filter(|profile| favorites.contains(&profile.id))
+                                        .cloned()
+                                        .collect();
+                                    if !favorite_rows.is_empty() {
+                                        ui.label(
+                                            RichText::new(i18n::tr("收藏"))
+                                                .font(theme::heading_font(10.5))
+                                                .color(theme::muted()),
+                                        );
+                                        ui.add_space(2.0);
+                                        for profile in &favorite_rows {
+                                            render_host(ui, profile);
+                                        }
+                                        ui.add_space(6.0);
+                                    }
+                                }
+                                let mut last_group: Option<String> = None;
+                                for profile in &rows {
+                                    if query.is_empty() && favorites.contains(&profile.id) {
+                                        continue;
+                                    }
+                                    let group = if profile.group.trim().is_empty() {
+                                        i18n::tr("未分组").to_string()
+                                    } else {
+                                        profile.group.replace('/', " / ")
+                                    };
+                                    if last_group.as_deref() != Some(group.as_str()) {
+                                        if last_group.is_some() {
+                                            ui.add_space(4.0);
+                                        }
+                                        ui.label(
+                                            RichText::new(&group)
+                                                .font(theme::heading_font(10.5))
+                                                .color(theme::muted()),
+                                        );
+                                        ui.add_space(2.0);
+                                        last_group = Some(group);
+                                    }
+                                    render_host(ui, profile);
+                                }
+                            });
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+                        let pending = self.pending_approvals.len();
+                        let nav_items: [(u8, &str, Option<String>, bool); 7] = [
+                            (0, i18n::tr("工作台"), None, !self.calm_page_open()),
+                            (
+                                1,
+                                i18n::tr("连接列表"),
+                                Some(self.cfg.profiles.len().to_string()),
+                                self.show_connections || self.show_tunnels,
+                            ),
+                            (
+                                2,
+                                i18n::tr("知识库"),
+                                Some(self.knowledge_index.documents.len().to_string()),
+                                self.show_knowledge,
+                            ),
+                            (
+                                3,
+                                i18n::tr("技能中心"),
+                                Some(self.ai.skills.len().to_string()),
+                                self.show_skills,
+                            ),
+                            (
+                                4,
+                                i18n::tr("审批记录"),
+                                (pending > 0).then(|| pending.to_string()),
+                                self.show_approval_log,
+                            ),
+                            (
+                                5,
+                                i18n::tr("最近任务"),
+                                Some(self.sessions.len().to_string()),
+                                self.show_sessions,
+                            ),
+                            (6, i18n::tr("设置"), None, self.settings.is_some()),
+                        ];
+                        for (index, label, trailing, active) in nav_items {
+                            let row = calm_nav_row(
+                                ui,
+                                index,
+                                label,
+                                trailing.as_deref(),
+                                active,
+                                index == 4 && pending > 0,
+                            );
+                            self.calm_nav_hits.push((index, row.rect));
+                            if row.clicked() {
+                                match index {
+                                    0 => open_workbench = true,
+                                    1 => open_connections = true,
+                                    2 => open_knowledge = true,
+                                    3 => open_skills = true,
+                                    4 => open_approvals = true,
+                                    5 => open_tasks = true,
+                                    6 => open_settings = true,
+                                    _ => {}
+                                }
+                            }
                         }
                     });
             });
-        if let Some(id) = pick_session {
-            self.activate_calm_nav(5);
-            self.activate_session(id);
+        // `response.rect` is the inner content rect after the frame margins;
+        // the next panel's available left edge is the actual rail width, which
+        // keeps the persisted width stable across frames.
+        self.shell_left_width = ctx
+            .available_rect()
+            .left()
+            .clamp(theme::control::LEFT_RAIL_MIN, theme::control::LEFT_RAIL_MAX);
+        if (self.cfg.ui.connections_width - self.shell_left_width).abs() > 0.5 {
+            self.cfg.ui.connections_width = self.shell_left_width;
+            self.save_config();
         }
-        let nav_target = if open_workbench {
-            Some(0)
-        } else if open_connections {
+        if let Some(id) = toggle_favorite {
+            if let Some(position) = self
+                .cfg
+                .ui
+                .favorite_profile_ids
+                .iter()
+                .position(|fav| fav == &id)
+            {
+                self.cfg.ui.favorite_profile_ids.remove(position);
+            } else {
+                self.cfg.ui.favorite_profile_ids.push(id);
+            }
+            self.save_config();
+        }
+        if go_workbench || open_workbench {
+            self.activate_calm_nav(0);
+        }
+        if let Some(index) = select_tab {
+            self.select_tab(index);
+        }
+        if let Some(profile) = connect_profile {
+            self.begin_connect(profile);
+        }
+        let nav_target = if open_connections {
             Some(1)
         } else if open_knowledge {
             Some(2)
@@ -17089,6 +17518,7 @@ impl App {
             self.apply_sidebar_action(ctx, SidebarAction::New);
         }
     }
+
 }
 
 impl eframe::App for App {
@@ -19383,95 +19813,151 @@ fn quick_row(ui: &mut Ui, profile: &ServerProfile, time_text: &str, width: f32) 
 }
 
 fn paint_tab(ui: &mut Ui, tab: &Tab, active: bool) -> egui::Response {
-    let font_name = FontId::proportional(11.8);
-    let font_host = theme::mono_font(9.4);
+    let font_name = if active {
+        theme::heading_font(12.0)
+    } else {
+        theme::body_font(12.0)
+    };
     let name_width = ui.fonts(|fonts| {
         fonts
             .layout_no_wrap(tab.title.clone(), font_name.clone(), theme::text())
             .size()
             .x
     });
-    let host_width = ui.fonts(|fonts| {
-        fonts
-            .layout_no_wrap(tab.host.clone(), font_host.clone(), theme::text())
-            .size()
-            .x
-    });
-    let width =
-        (10.0 + 6.0 + 7.0 + name_width + 7.0 + host_width + 9.0 + 18.0 + 6.0).clamp(136.0, 228.0);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+    let width = (name_width + 50.0).clamp(154.0, 240.0);
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(width, theme::control::TAB),
+        Sense::click(),
+    );
     let hovered = response.hovered();
-    let rounding = Rounding::same(8.0);
+    let rounding = Rounding::same(theme::radius::SM);
     if active {
-        ui.painter().rect_filled(rect, rounding, theme::selection());
-        ui.painter()
-            .rect_stroke(rect, rounding, Stroke::new(1.0_f32, theme::alpha(theme::accent(), 72)));
+        ui.painter().rect_filled(rect, rounding, theme::input_bg());
+        ui.painter().rect_stroke(
+            rect,
+            rounding,
+            Stroke::new(1.0_f32, theme::alpha(theme::accent(), 135)),
+        );
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                Pos2::new(rect.left() + 6.0, rect.top()),
+                Vec2::new(rect.width() - 12.0, 2.0),
+            ),
+            Rounding::same(1.0),
+            theme::accent(),
+        );
     } else if hovered {
-        ui.painter().rect_filled(rect, rounding, theme::hover_bg());
+        ui.painter()
+            .rect_filled(rect, rounding, theme::hover_bg());
     }
-    let center_y = rect.center().y;
     let state_color = match tab.state {
         ConnState::Ready => theme::ok(),
         ConnState::Connecting => theme::warn(),
         ConnState::Closed => theme::faint(),
         ConnState::Failed => theme::danger(),
     };
-    let dot_center = Pos2::new(rect.left() + 13.0, center_y);
+    let dot_center = Pos2::new(rect.left() + 11.0, rect.top() + 13.0);
     ui.painter()
-        .circle_filled(dot_center, 3.7, theme::alpha(state_color, 22));
-    ui.painter().circle_filled(dot_center, 2.1, state_color);
-    let name_left = rect.left() + 24.0;
-    let name_clip_right = (name_left + name_width).min(rect.right() - 28.0);
+        .circle_filled(dot_center, 4.4, theme::alpha(state_color, 24));
+    ui.painter().circle_filled(dot_center, 2.3, state_color);
+    let name_left = rect.left() + 20.0;
+    let close_left = rect.right() - 23.0;
     let name_clip = Rect::from_min_max(
-        Pos2::new(name_left, rect.top()),
-        Pos2::new(name_clip_right, rect.bottom()),
+        Pos2::new(name_left, rect.top() + 1.0),
+        Pos2::new((close_left - 2.0).max(name_left), rect.top() + 23.0),
     );
     ui.painter().with_clip_rect(name_clip).text(
-        Pos2::new(name_left, center_y),
+        Pos2::new(name_left, rect.top() + 12.0),
         Align2::LEFT_CENTER,
         &tab.title,
         font_name,
-        if active {
-            theme::accent_text()
-        } else {
-            theme::muted()
-        },
+        if active { theme::text() } else { theme::text_dim() },
     );
-    let host_left = name_left + name_width + 7.0;
-    let close_left = rect.right() - 23.0;
-    let host_clip = Rect::from_min_max(
-        Pos2::new(host_left, rect.top()),
-        Pos2::new((close_left - 4.0).max(host_left), rect.bottom()),
+    let cwd = if tab.sftp_only {
+        i18n::tr("SFTP 文件").to_string()
+    } else {
+        tab.cwd_hint
+            .as_deref()
+            .map(|cwd| truncate_chars(cwd, 28))
+            .unwrap_or_else(|| "—".to_string())
+    };
+    let meta_clip = Rect::from_min_max(
+        Pos2::new(name_left, rect.top() + 19.0),
+        Pos2::new(rect.right() - 8.0, rect.bottom()),
     );
-    ui.painter().with_clip_rect(host_clip).text(
-        Pos2::new(host_left, center_y),
+    ui.painter().with_clip_rect(meta_clip).text(
+        Pos2::new(name_left, rect.top() + 28.0),
         Align2::LEFT_CENTER,
-        &tab.host,
-        font_host,
-        if active { theme::accent_text() } else { theme::faint() },
+        cwd,
+        theme::mono_font(9.5),
+        if active { theme::muted() } else { theme::faint() },
     );
+    let (right_text, right_color) = if let Some(code) = tab.exit_status.filter(|code| *code != 0) {
+        (format!("退出 {code}"), theme::danger())
+    } else if tab.unread_output {
+        (i18n::tr("未读").to_string(), theme::accent_text())
+    } else {
+        match tab.state {
+            ConnState::Failed => (i18n::tr("连接失败").to_string(), theme::danger()),
+            ConnState::Connecting => (i18n::tr("连接中").to_string(), theme::warn()),
+            ConnState::Closed => (i18n::tr("已断开").to_string(), theme::muted()),
+            ConnState::Ready => (String::new(), theme::muted()),
+        }
+    };
+    if !right_text.is_empty() {
+        ui.painter().text(
+            Pos2::new(rect.right() - 30.0, rect.top() + 28.0),
+            Align2::RIGHT_CENTER,
+            right_text,
+            theme::body_font(9.6),
+            right_color,
+        );
+    }
     let pointer_near_close = ui
         .ctx()
         .pointer_interact_pos()
         .map(|pos| pos.x >= close_left && pos.y >= rect.top() && pos.y <= rect.bottom())
         .unwrap_or(false);
     ui.painter().text(
-        Pos2::new(rect.right() - 13.0, center_y),
+        Pos2::new(rect.right() - 12.0, rect.top() + 13.0),
         Align2::CENTER_CENTER,
         "×",
-        FontId::proportional(9.5),
+        FontId::proportional(10.0),
         if pointer_near_close && hovered {
             theme::text()
+        } else if active {
+            theme::text_dim()
         } else {
-            if active { theme::accent_text() } else { theme::faint() }
+            theme::muted()
         },
     );
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            Rounding::same(theme::radius::MD),
+            Stroke::new(2.0_f32, theme::focus_ring()),
+        );
+    }
+    let tooltip = format!(
+        "{}\n{} · {}\n{}",
+        tab.title,
+        tab.host,
+        tab.endpoint,
+        if tab.cwd_hint.is_some() {
+            tab.cwd_hint.clone().unwrap_or_default()
+        } else {
+            i18n::tr("目录未上报").to_string()
+        }
+    );
+    let response = response.on_hover_text(tooltip);
     if hovered {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
         response
     }
 }
+
+/// Compact per-pane header used by multi-terminal split view.
 
 /// Compact per-pane header used by multi-terminal split view.
 fn split_terminal_header(ui: &mut Ui, tab: &Tab, active: bool) -> bool {
@@ -19576,7 +20062,7 @@ fn terminal_bar(
         .show(ui, |ui| {
             let inner_width = ui.available_width();
             ui.allocate_ui_with_layout(
-                Vec2::new(inner_width, 46.0),
+                Vec2::new(inner_width, theme::control::TERMINAL_HEADER),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     let state_color = if connected {
@@ -19638,6 +20124,16 @@ fn terminal_bar(
                             && widgets::small_button(ui, i18n::tr("回到底部"), Btn::Subtle).clicked()
                         {
                             tab.buffer.scroll_to_bottom();
+                        }
+                        if widgets::small_button(ui, i18n::tr("清屏"), Btn::Subtle)
+                            .on_hover_text(i18n::tr(
+                                "清除本地回滚缓冲；不会清空远端 shell 历史或当前屏幕",
+                            ))
+                            .clicked()
+                        {
+                            tab.buffer.clear_scrollback();
+                            tab.buffer.scroll_to_bottom();
+                            toasts.push(i18n::tr("已清空本地回滚缓冲").into());
                         }
                         let copy_clicked = ui
                             .add_enabled_ui(selection.is_some(), |ui| {

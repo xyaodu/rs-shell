@@ -137,6 +137,8 @@ pub enum AiAction {
     SetDirectoryPermission(DirectoryPermission),
     SetTerminalPermission(TerminalPermission),
     SetTerminalTargets(Vec<String>),
+    ApproveApproval,
+    DenyApproval,
     ContinueReadonlyReview,
     SelectModel(String),
     SetContextWindow(u32),
@@ -240,6 +242,39 @@ pub enum AgentItem {
     Notice(String),
 }
 
+/// Presentation-only snapshot of the first pending approval. Built by the host
+/// from the existing `Approval`, `Tab`, safety assessment and transcript. The
+/// component never reads or mutates approval state itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalRisk {
+    Normal,
+    Caution,
+    Danger,
+}
+
+#[derive(Clone)]
+pub struct ApprovalView {
+    pub kind_label: String,
+    pub approve_label: String,
+    pub risk: ApprovalRisk,
+    pub risk_label: String,
+    pub risk_reason: Option<String>,
+    pub host: String,
+    pub target_status: String,
+    pub target_valid: bool,
+    pub cwd: String,
+    pub command: String,
+    pub purpose: Option<String>,
+    pub effect: Option<String>,
+    pub expected: Option<String>,
+    pub reason: Option<String>,
+    pub source: Option<String>,
+    pub tool_label: String,
+    pub queue_index: usize,
+    pub queue_len: usize,
+    pub waiting: Option<String>,
+}
+
 pub struct AiPanel {
     pub input: String,
     pub references: Vec<AiReference>,
@@ -262,6 +297,9 @@ pub struct AiPanel {
     /// toggle. Filled by the host app immediately before `draw`.
     pub model_choices: Vec<String>,
     pub terminal_targets: Vec<TerminalTargetChoice>,
+    /// First pending approval rendered as a pinned card inside the drawer.
+    /// The host rebuilds it every frame; `None` hides the tray.
+    pub approval: Option<ApprovalView>,
     pub deepseek: bool,
     pub deepseek_thinking: ReasoningEffort,
     composer_menu: Option<ComposerMenu>,
@@ -298,6 +336,7 @@ impl Default for AiPanel {
             terminal_permission: TerminalPermission::Observe,
             model_choices: Vec::new(),
             terminal_targets: Vec::new(),
+            approval: None,
             deepseek: false,
         deepseek_thinking: ReasoningEffort::High,
             composer_menu: None,
@@ -991,6 +1030,270 @@ impl AiPanel {
         actions
     }
 
+    fn draw_approval_card(
+        ui: &mut Ui,
+        view: &ApprovalView,
+        actions: &mut Vec<AiAction>,
+        panel_width: f32,
+    ) {
+        let risk_color = match view.risk {
+            ApprovalRisk::Normal => theme::ok(),
+            ApprovalRisk::Caution => theme::warn(),
+            ApprovalRisk::Danger => theme::danger(),
+        };
+        let risk_soft = theme::alpha(risk_color, 16);
+        let card_width = (panel_width - 24.0).max(220.0);
+        egui::Frame::none()
+            .fill(theme::panel3())
+            .stroke(Stroke::new(1.0_f32, theme::alpha(risk_color, 140)))
+            .rounding(Rounding::same(theme::radius::LG))
+            .inner_margin(Margin::symmetric(12.0, 10.0))
+            .show(ui, |ui| {
+                ui.set_width(card_width - 24.0);
+                ui.horizontal_wrapped(|ui| {
+                    let _ = widgets::badge(
+                        ui,
+                        &view.risk_label,
+                        risk_color,
+                        risk_soft,
+                        theme::alpha(risk_color, 80),
+                    );
+                    ui.label(
+                        RichText::new(&view.kind_label)
+                            .font(theme::heading_font(11.0))
+                            .color(theme::text()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{} / {}", view.queue_index, view.queue_len))
+                                .font(theme::mono_font(9.8))
+                                .color(theme::muted()),
+                        );
+                        if let Some(waiting) = &view.waiting {
+                            ui.label(
+                                RichText::new(waiting)
+                                    .font(theme::mono_font(9.5))
+                                    .color(theme::muted()),
+                            );
+                        }
+                    });
+                });
+                if let Some(reason) = view.risk_reason.as_deref() {
+                    ui.label(
+                        RichText::new(reason)
+                            .size(10.5)
+                            .color(risk_color),
+                    );
+                }
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(i18n::tr("主机"))
+                            .size(9.8)
+                            .color(theme::muted()),
+                    );
+                    ui.label(
+                        RichText::new(&view.host)
+                            .size(11.2)
+                            .color(theme::text()),
+                    );
+                    let target_color = if view.target_valid {
+                        theme::ok()
+                    } else {
+                        theme::danger()
+                    };
+                    let _ = widgets::badge(
+                        ui,
+                        &view.target_status,
+                        target_color,
+                        theme::alpha(target_color, 14),
+                        theme::alpha(target_color, 70),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(i18n::tr("目录"))
+                            .size(9.8)
+                            .color(theme::muted()),
+                    );
+                    ui.label(
+                        RichText::new(&view.cwd)
+                            .font(theme::mono_font(10.2))
+                            .color(theme::muted()),
+                    );
+                });
+                ui.add_space(5.0);
+                egui::Frame::none()
+                    .fill(theme::input_bg())
+                    .stroke(Stroke::new(1.0_f32, theme::border()))
+                    .rounding(Rounding::same(theme::radius::SM))
+                    .inner_margin(Margin::symmetric(9.0, 7.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(i18n::tr("将执行并回车"))
+                                    .size(9.8)
+                                    .color(theme::muted()),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if widgets::small_button(ui, i18n::tr("复制命令"), Btn::Ghost)
+                                    .clicked()
+                                {
+                                    actions.push(AiAction::Copy(view.command.clone()));
+                                }
+                            });
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&view.command)
+                                    .font(theme::mono_font(11.5))
+                                    .color(theme::text()),
+                            )
+                            .wrap(),
+                        );
+                    });
+                ui.add_space(5.0);
+                let explanations = [
+                    (i18n::tr("做什么"), view.purpose.as_deref()),
+                    (i18n::tr("影响"), view.effect.as_deref()),
+                    (i18n::tr("预期"), view.expected.as_deref()),
+                ];
+                if explanations
+                    .iter()
+                    .all(|(_, value)| value.map(str::trim).unwrap_or("").is_empty())
+                {
+                    ui.label(
+                        RichText::new(i18n::tr("Agent 未提供说明，请谨慎批准"))
+                            .size(10.5)
+                            .color(theme::warn()),
+                    );
+                }
+                for (label, value) in explanations {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.set_max_width(ui.available_width());
+                        ui.label(
+                            RichText::new(label)
+                                .size(9.8)
+                                .color(theme::muted()),
+                        );
+                        let text = value
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())
+                            .unwrap_or(i18n::tr("未提供"));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(text)
+                                    .size(11.5)
+                                    .color(if value.map(str::trim).unwrap_or("").is_empty() {
+                                        theme::muted()
+                                    } else {
+                                        theme::text()
+                                    }),
+                            )
+                            .wrap(),
+                        );
+                    });
+                }
+                if let Some(reason) = view.reason.as_deref().filter(|value| !value.trim().is_empty()) {
+                    ui.label(
+                        RichText::new(format!("{}：{}", i18n::tr("原因"), reason.trim()))
+                            .size(10.5)
+                            .color(theme::muted()),
+                    );
+                }
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(i18n::tr("来源"))
+                            .size(9.8)
+                            .color(theme::muted()),
+                    );
+                    ui.label(
+                        RichText::new(
+                            view.source
+                                .as_deref()
+                                .unwrap_or(i18n::tr("来源未知")),
+                        )
+                        .size(11.0)
+                        .color(theme::text_dim()),
+                    );
+                });
+                if !view.tool_label.is_empty() {
+                    ui.label(
+                        RichText::new(&view.tool_label)
+                            .font(theme::mono_font(9.5))
+                            .color(theme::muted()),
+                    );
+                }
+                if !view.target_valid {
+                    egui::Frame::none()
+                        .fill(theme::alpha(theme::danger(), 14))
+                        .stroke(Stroke::new(1.0_f32, theme::alpha(theme::danger(), 70)))
+                        .rounding(Rounding::same(theme::radius::SM))
+                        .inner_margin(Margin::symmetric(8.0, 5.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(i18n::tr(
+                                    "目标终端已不可用：批准不会执行，请在终端重连后重新请求。",
+                                ))
+                                .size(10.5)
+                                .color(theme::danger()),
+                            );
+                        });
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if widgets::small_button(
+                        ui,
+                        i18n::tr("只读复核当前回显"),
+                        Btn::Subtle,
+                    )
+                    .on_hover_text(i18n::tr("让 Agent 只读检查当前终端屏幕，不执行新命令"))
+                    .clicked()
+                    {
+                        actions.push(AiAction::ContinueReadonlyReview);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(view.target_valid, |ui| {
+                            let kind = if view.risk == ApprovalRisk::Danger {
+                                Btn::Danger
+                            } else {
+                                Btn::Primary
+                            };
+                            if widgets::button_sized(
+                                ui,
+                                &view.approve_label,
+                                kind,
+                                28.0,
+                                11.0,
+                            )
+                            .clicked()
+                            {
+                                actions.push(AiAction::ApproveApproval);
+                            }
+                        });
+                        if widgets::button_sized(
+                            ui,
+                            i18n::tr("拒绝"),
+                            Btn::Ghost,
+                            28.0,
+                            11.0,
+                        )
+                        .clicked()
+                        {
+                            actions.push(AiAction::DenyApproval);
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(i18n::tr("逐条审批：只对当前请求生效，处理后会记录到审批记录"))
+                        .size(9.4)
+                        .color(theme::muted()),
+                );
+            });
+    }
+
     fn draw_chat(&mut self, ui: &mut Ui, actions: &mut Vec<AiAction>, panel_width: f32) {
         if let AgentStatus::Failed(message) = &self.status {
             let message = message.clone();
@@ -1039,6 +1342,10 @@ impl AiPanel {
                     }
                 });
             ui.add_space(6.0);
+        }
+        if let Some(approval) = self.approval.clone() {
+            Self::draw_approval_card(ui, &approval, actions, panel_width);
+            ui.add_space(8.0);
         }
 
         // ScrollArea's content UI can report an unbounded width to its
@@ -2562,7 +2869,7 @@ fn is_read_only_tool(name: &str) -> bool {
     )
 }
 
-fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
+fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
     let AgentItem::Tool {
         id,
         name,
@@ -2570,88 +2877,185 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
         output,
         is_error,
         running,
+        approval,
+        started,
         elapsed,
         ..
     } = item
     else {
         return;
     };
-    let read_only = is_read_only_tool(name);
     let expand_state_id = ui.id().with(("ai-tool-expanded", id.as_str()));
-    let mut expanded = if read_only {
-        ui.ctx()
-            .data(|data| data.get_temp::<bool>(expand_state_id))
-            .unwrap_or(false)
+    let auto_expanded = *running || *is_error;
+    let mut expanded = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(expand_state_id))
+        .unwrap_or(auto_expanded);
+    let (status, status_color) = if *running {
+        (i18n::tr("运行中"), theme::warn())
+    } else if matches!(approval, Some(ToolApproval::Denied)) {
+        (i18n::tr("已拒绝"), theme::danger())
+    } else if matches!(approval, Some(ToolApproval::Cancelled)) {
+        (i18n::tr("已取消"), theme::muted())
+    } else if *is_error {
+        (i18n::tr("失败"), theme::danger())
+    } else if name == "terminal_execute" && output.is_some() {
+        (i18n::tr("已回读"), theme::ok())
     } else {
-        true
+        (i18n::tr("完成"), theme::ok())
     };
+    let duration = if *running {
+        Some(format_duration(started.elapsed()))
+    } else {
+        elapsed.map(format_duration)
+    };
+    let exit = output.as_deref().and_then(parse_exit_code);
+    let arg_lines = tool_arg_lines(name, args);
+    let summary = arg_lines
+        .first()
+        .map(|line| truncate_chars(line, 96))
+        .unwrap_or_default();
+    let border_color = if *is_error {
+        theme::danger()
+    } else if *running {
+        theme::warn()
+    } else {
+        theme::border()
+    };
+
     egui::Frame::none()
         .fill(theme::panel3())
-        .stroke(Stroke::new(1.0_f32, theme::border()))
-        .rounding(Rounding::same(8.0))
+        .stroke(Stroke::new(1.0_f32, border_color))
+        .rounding(Rounding::same(theme::radius::MD))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::Frame::none()
-                .inner_margin(Margin::symmetric(10.0, 7.0))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let header = ui.horizontal_wrapped(|ui| {
-                        if read_only {
-                            ui.label(
-                                RichText::new(if expanded { "▾" } else { "▸" })
-                                    .font(theme::mono_font(10.5))
-                                    .color(theme::text_dim()),
-                            );
+            let header = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new(if expanded { "▾" } else { "▸" })
+                            .font(theme::mono_font(10.0))
+                            .color(theme::muted()),
+                    );
+                    let _ = widgets::dot(ui, status_color, 2.0);
+                    ui.label(
+                        RichText::new(name)
+                            .font(theme::mono_font(11.0))
+                            .color(theme::text()),
+                    );
+                    for (label, color) in tool_badges(item) {
+                        let _ = widgets::badge(
+                            ui,
+                            &label,
+                            color,
+                            theme::alpha(color, 16),
+                            theme::alpha(color, 70),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if *running {
+                            ui.spinner();
                         }
                         ui.label(
-                            RichText::new("工具")
-                                .font(theme::mono_font(10.5))
-                                .color(theme::text_dim()),
+                            RichText::new(status)
+                                .size(10.2)
+                                .color(status_color),
                         );
-                        ui.label(
-                            egui::RichText::new(name)
-                                .font(theme::mono_font(11.0))
-                                .color(theme::text()),
-                        );
-                        for (label, color) in tool_badges(item) {
-                            let _ = widgets::badge(
-                                ui,
-                                &label,
-                                color,
-                                theme::alpha(color, 18),
-                                theme::alpha(color, 85),
+                        if let Some(duration) = &duration {
+                            ui.label(
+                                RichText::new(duration)
+                                    .font(theme::mono_font(9.6))
+                                    .color(theme::muted()),
                             );
+                        }
+                        if name == "terminal_execute" {
+                            if let Some(exit) = exit {
+                                ui.label(
+                                    RichText::new(format!("exit {exit}"))
+                                        .font(theme::mono_font(9.6))
+                                        .color(if exit == 0 {
+                                            theme::muted()
+                                        } else {
+                                            theme::danger()
+                                        }),
+                                );
+                            }
                         }
                     });
-                    if read_only {
-                        let click = ui
-                            .interact(
-                                header.response.rect,
-                                ui.id().with(("ai-tool-toggle", id.as_str())),
-                                egui::Sense::click(),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(i18n::tr("点击展开 / 收起只读工具详情"));
-                        if click.clicked() {
-                            expanded = !expanded;
-                            ui.ctx()
-                                .data_mut(|data| data.insert_temp(expand_state_id, expanded));
-                        }
-                    }
-                });
+                })
+                .response;
+            let toggle = ui
+                .interact(
+                    header.rect,
+                    ui.id().with(("ai-tool-toggle", id.as_str())),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(i18n::tr("点击展开 / 收起工具详情"));
+            if toggle.clicked() {
+                expanded = !expanded;
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(expand_state_id, expanded));
+            }
+
+            if !expanded && !summary.is_empty() {
+                ui.add_space(1.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&summary)
+                            .font(theme::mono_font(10.2))
+                            .color(theme::muted()),
+                    )
+                    .truncate(),
+                );
+            }
+
             if expanded {
-                let (rect, _) = ui
-                    .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 1.0),
+                    egui::Sense::hover(),
+                );
                 ui.painter().rect_filled(rect, 0.0, theme::soft());
-                let lines = tool_arg_lines(name, args);
                 let has_output = output.is_some();
-                if !lines.is_empty() || has_output {
+                if !arg_lines.is_empty() || has_output {
                     egui::Frame::none()
                         .fill(theme::input_bg())
                         .inner_margin(Margin::symmetric(10.0, 7.0))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            for (index, line) in lines.iter().enumerate() {
+                            if let Some(command) = args
+                                .get("command")
+                                .and_then(|value| value.as_str())
+                                .or_else(|| {
+                                    (name == "terminal_type")
+                                        .then(|| args.get("text").and_then(|v| v.as_str()))
+                                        .flatten()
+                                })
+                            {
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if widgets::small_button(
+                                            ui,
+                                            i18n::tr("复制命令"),
+                                            Btn::Ghost,
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(AiAction::Copy(command.to_string()));
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new(if name == "terminal_type" {
+                                            i18n::tr("写入输入行（不回车）")
+                                        } else {
+                                            i18n::tr("命令")
+                                        })
+                                        .size(10.0)
+                                        .color(theme::muted()),
+                                    );
+                                });
+                            }
+                            for (index, line) in arg_lines.iter().enumerate() {
                                 let color = if name == "terminal_execute" && index == 0 {
                                     theme::text()
                                 } else {
@@ -2659,7 +3063,7 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
                                 };
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(truncate_chars(line, 2000))
+                                        RichText::new(truncate_chars(line, 2000))
                                             .font(theme::mono_font(11.5))
                                             .color(color),
                                     )
@@ -2669,10 +3073,10 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
                             if let Some(output) = output {
                                 let preview = truncate_chars(output.trim_end(), 1800);
                                 if !preview.is_empty() {
-                                    ui.add_space(2.0);
+                                    ui.add_space(4.0);
                                     ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(preview)
+                                            RichText::new(preview)
                                                 .font(theme::mono_font(11.0))
                                                 .color(if *is_error {
                                                     theme::danger()
@@ -2685,51 +3089,8 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, _actions: &mut Vec<AiAction>) {
                                 }
                             }
                         });
-                    let (rect, _) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 1.0),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter().rect_filled(rect, 0.0, theme::soft());
                 }
             }
-            egui::Frame::none()
-                .inner_margin(Margin::symmetric(10.0, 5.0))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let (status, color) = if *running {
-                        (i18n::tr("运行中…"), theme::warn())
-                    } else if *is_error {
-                        (i18n::tr("失败/被拒绝"), theme::danger())
-                    } else {
-                        (i18n::tr("完成"), theme::ok())
-                    };
-                    let exit = output.as_deref().and_then(parse_exit_code);
-                    let mut parts = vec![status.to_string()];
-                    if let Some(exit) = exit {
-                        if name == "terminal_execute" {
-                            parts.push(format!("exit {exit}"));
-                        }
-                    }
-                    if let Some(duration) = tool_duration_label(*running, *elapsed) {
-                        parts.push(duration);
-                    }
-                    if name == "terminal_execute" {
-                        parts.push(i18n::tr("独立 exec 通道").into());
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(parts.join(" · "))
-                                .size(10.5)
-                                .color(theme::faint()),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if *running {
-                                ui.spinner();
-                            }
-                        });
-                    });
-                    let _ = color;
-                });
         });
 }
 

@@ -479,6 +479,10 @@ pub struct UiSettings {
     pub ai_panel_width: f32,
     /// Width of the connection tree (resizable sidebar).
     pub connections_width: f32,
+    /// UI-only pinned host ids for the left host rail. Never affects how a
+    /// connection authenticates or whether it is reachable.
+    #[serde(default)]
+    pub favorite_profile_ids: Vec<String>,
     /// Whether a newly opened SSH tab shows the docked remote SFTP browser.
     pub sftp_dock_open: bool,
     /// Height of the docked SFTP browser below the terminal.
@@ -546,6 +550,7 @@ impl Default for UiSettings {
             // 382px assistant-card width for new profiles.
             ai_panel_width: 394.0,
             connections_width: 236.0,
+            favorite_profile_ids: Vec::new(),
             sftp_dock_open: false,
             sftp_dock_height: 272.0,
             show_perf_rail: false,
