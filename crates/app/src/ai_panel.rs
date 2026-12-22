@@ -1640,27 +1640,27 @@ impl AiPanel {
                                 };
                             }
 
-                            // Keep model selection visible at every width: the
-                            // prototype's default 382px drawer fits the full
-                            // "模型：deepseek-flash"; at the minimum 330px
-                            // drawer the same menu is a compact "模型" chip
-                            // (current model name is in its hover text).
-                            // English permission chips are wider, so keep the
-                            // compact chip until the drawer can hold the full
-                            // label plus the longest permission names.
-                            let show_full_model_label = if i18n::language() == UiLanguage::En {
-                                inner_width >= 430.0
-                            } else {
-                                inner_width >= 326.0
-                            };
-                            let model_label = if show_full_model_label {
+                            // The model selector belongs with the conversation:
+                            // always show the current model name here (rather
+                            // than only in the top bar or on hover).
+                            let narrow_composer = inner_width < 295.0;
+                            let model_label = if current_model.trim().is_empty() {
+                                i18n::tr("未配置模型").to_string()
+                            } else if narrow_composer {
+                                // At the minimum drawer width the usage ring is
+                                // hidden, leaving room for the full prefix and
+                                // a 14-char model name (e.g. deepseek-flash).
                                 format!(
                                     "{}{}",
                                     i18n::tr("模型："),
-                                    truncate_chars(&current_model, 18)
+                                    truncate_chars(current_model.trim(), 14)
                                 )
                             } else {
-                                i18n::tr("模型").to_string()
+                                format!(
+                                    "{}{}",
+                                    i18n::tr("模型："),
+                                    truncate_chars(current_model.trim(), 16)
+                                )
                             };
                             let model_hover = match i18n::language() {
                                 UiLanguage::En => format!(
@@ -1731,24 +1731,26 @@ impl AiPanel {
                                         send_clicked = true;
                                     }
                                 }
-                                ui.add_space(7.0);
-                                let (context_rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(34.0, 34.0),
-                                    egui::Sense::hover(),
-                                );
-                                let context_response = draw_context_usage(
-                                    ui,
-                                    context_rect,
-                                    used,
-                                    self.context_window,
-                                    reported,
-                                );
-                                if context_response.clicked() {
-                                    menu_choice = if menu_choice == Some(ComposerMenu::Model) {
-                                        None
-                                    } else {
-                                        Some(ComposerMenu::Model)
-                                    };
+                                if !narrow_composer {
+                                    ui.add_space(7.0);
+                                    let (context_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(34.0, 34.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let context_response = draw_context_usage(
+                                        ui,
+                                        context_rect,
+                                        used,
+                                        self.context_window,
+                                        reported,
+                                    );
+                                    if context_response.clicked() {
+                                        menu_choice = if menu_choice == Some(ComposerMenu::Model) {
+                                            None
+                                        } else {
+                                            Some(ComposerMenu::Model)
+                                        };
+                                    }
                                 }
                             });
                         });

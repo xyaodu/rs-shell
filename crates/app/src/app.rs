@@ -4762,11 +4762,11 @@ impl App {
                         );
                         {
                             let available = ui.available_width();
-                            // Reserve room for the right-hand context cluster
-                            // (model, permission, theme, presence, window
-                            // controls) so the search field cannot overlap it.
-                            let search_width = 280.0_f32.min((available - 470.0).max(170.0));
-                            let gap = ((available - 470.0 - search_width) / 2.0).max(6.0);
+                            // Reserve room for theme, presence and window
+                            // controls; model and permission live in the
+                            // conversation composer instead of the top bar.
+                            let search_width = 300.0_f32.min((available - 340.0).max(170.0));
+                            let gap = ((available - 340.0 - search_width) / 2.0).max(6.0);
                             ui.add_space(gap);
                             let response = egui::Frame::none()
                                 .fill(theme::input_bg())
@@ -4876,50 +4876,6 @@ impl App {
                                     .clicked()
                                 {
                                     toggle_theme = true;
-                                }
-                                ui.add_space(4.0);
-                                let terminal_perm = TerminalPermission::from_config(
-                                    self.cfg.agent.mode,
-                                    self.cfg.agent.read_terminal,
-                                    self.cfg.agent.terminal_full_access,
-                                );
-                                if widgets::small_button(
-                                    ui,
-                                    i18n::tr(terminal_perm.label()),
-                                    Btn::Subtle,
-                                )
-                                .on_hover_text(i18n::tr(
-                                    "当前终端权限。点击打开 AI 面板，在输入区切换权限模式。",
-                                ))
-                                .clicked()
-                                {
-                                    self.show_ai = true;
-                                    self.cfg.ui.show_ai_panel = true;
-                                    self.save_config();
-                                }
-                                ui.add_space(2.0);
-                                let provider = ProviderPreset::detect(&self.cfg.ai.base_url);
-                                let model_name = self.cfg.ai.model.trim();
-                                let model_label = if model_name.is_empty() {
-                                    i18n::tr("未配置模型").to_string()
-                                } else {
-                                    let provider_label = i18n::tr(provider.short_label());
-                                    if model_name
-                                        .to_lowercase()
-                                        .contains(&provider_label.to_lowercase())
-                                    {
-                                        model_name.to_string()
-                                    } else {
-                                        format!("{provider_label} · {model_name}")
-                                    }
-                                };
-                                if widgets::small_button(ui, &model_label, Btn::Subtle)
-                                    .on_hover_text(i18n::tr(
-                                        "当前使用的模型。点击打开模型与上下文设置。",
-                                    ))
-                                    .clicked()
-                                {
-                                    self.open_settings();
                                 }
                                 ui.add_space(4.0);
                             } else {
@@ -17063,6 +17019,7 @@ impl App {
         let mut select_tab: Option<usize> = None;
         let mut connect_profile: Option<ServerProfile> = None;
         let mut toggle_favorite: Option<String> = None;
+        let mut toggle_folder: Option<String> = None;
         let now = now_secs();
 
         let compact_layout = ctx.screen_rect().width() < 1440.0;
@@ -17172,27 +17129,61 @@ impl App {
 
                         let query = self.profiles_search.trim().to_lowercase();
                         let favorites = self.cfg.ui.favorite_profile_ids.clone();
-                        let active_profile = self
-                            .tabs
-                            .get(self.active)
-                            .and_then(|tab| tab.profile_id.clone());
                         let rows: Vec<ServerProfile> = self
                             .cfg
                             .profiles
                             .iter()
                             .filter(|profile| {
-                                query.is_empty()
-                                    || profile.name.to_lowercase().contains(&query)
-                                    || profile.host.to_lowercase().contains(&query)
-                                    || profile.username.to_lowercase().contains(&query)
-                                    || profile.group.to_lowercase().contains(&query)
-                                    || profile.note.to_lowercase().contains(&query)
+                                query.is_empty() || profile_matches_search(profile, &query)
                             })
                             .cloned()
+                            .collect();
+                        let mut profiles_by_group: BTreeMap<String, Vec<ServerProfile>> =
+                            BTreeMap::new();
+                        for profile in &rows {
+                            profiles_by_group
+                                .entry(normalize_folder_path(&profile.group))
+                                .or_default()
+                                .push(profile.clone());
+                        }
+                        for list in profiles_by_group.values_mut() {
+                            list.sort_by(|a, b| {
+                                favorites
+                                    .contains(&b.id)
+                                    .cmp(&favorites.contains(&a.id))
+                                    .then_with(|| {
+                                        a.name.to_lowercase().cmp(&b.name.to_lowercase())
+                                    })
+                            });
+                        }
+                        let tree_folders: Vec<(String, usize)> = all_connection_folders(&self.cfg)
+                            .iter()
+                            .filter(|folder| {
+                                query.is_empty()
+                                    || profiles_by_group.keys().any(|group| {
+                                        group.as_str() == folder.as_str()
+                                            || group
+                                                .strip_prefix(&format!("{folder}/"))
+                                                .is_some()
+                                    })
+                            })
+                            .map(|folder| {
+                                let prefix = format!("{folder}/");
+                                let count = profiles_by_group
+                                    .iter()
+                                    .filter(|(group, _)| {
+                                        group.as_str() == folder.as_str()
+                                            || group.starts_with(&prefix)
+                                    })
+                                    .map(|(_, list)| list.len())
+                                    .sum();
+                                (folder.clone(), count)
+                            })
                             .collect();
 
                         let reserve = 290.0;
                         let host_scroll_height = (ui.available_height() - reserve).max(120.0);
+                        let host_row_width = (ui.available_width() - 2.0).max(120.0);
                         egui::ScrollArea::vertical()
                             .id_salt("host-rail")
                             .auto_shrink([false, false])
@@ -17222,33 +17213,25 @@ impl App {
                                     return;
                                 }
 
-                                let mut render_host = |ui: &mut Ui, profile: &ServerProfile| {
-                                    let tab_index = self
+                                let mut render_host = |ui: &mut Ui,
+                                                       profile: &ServerProfile,
+                                                       depth: usize| {
+                                    let active_index = self
                                         .tabs
-                                        .iter()
-                                        .position(|tab| {
-                                            tab.profile_id.as_deref() == Some(profile.id.as_str())
-                                                && tab.id
-                                                    == self
-                                                        .tabs
-                                                        .iter()
-                                                        .find(|t| {
-                                                            t.profile_id.as_deref()
-                                                                == Some(profile.id.as_str())
-                                                        })
-                                                        .map(|t| t.id)
-                                                        .unwrap_or(u64::MAX)
+                                        .get(self.active)
+                                        .filter(|tab| {
+                                            tab.profile_id.as_deref()
+                                                == Some(profile.id.as_str())
                                         })
-                                        .or_else(|| {
-                                            self.tabs.iter().position(|tab| {
-                                                tab.profile_id.as_deref()
-                                                    == Some(profile.id.as_str())
-                                            })
-                                        });
+                                        .map(|_| self.active);
+                                    let tab_index = active_index.or_else(|| {
+                                        self.tabs.iter().position(|tab| {
+                                            tab.profile_id.as_deref()
+                                                == Some(profile.id.as_str())
+                                        })
+                                    });
                                     let tab = tab_index.and_then(|index| self.tabs.get(index));
-                                    let is_active = active_profile.as_deref()
-                                        == Some(profile.id.as_str())
-                                        && tab_index.is_some();
+                                    let is_active = active_index.is_some();
                                     let (state_color, state_label) = match tab.map(|tab| tab.state) {
                                         Some(ConnState::Ready) => {
                                             (theme::ok(), i18n::tr("已连接"))
@@ -17264,19 +17247,19 @@ impl App {
                                         }
                                         None => (theme::faint(), i18n::tr("未连接")),
                                     };
-                                    let latency = tab
-                                        .and_then(|tab| {
-                                            tab.monitor
-                                                .metrics
-                                                .as_ref()
-                                                .and_then(|metrics| metrics.probe_latency_ms)
-                                        });
+                                    let latency = tab.and_then(|tab| {
+                                        tab.monitor
+                                            .metrics
+                                            .as_ref()
+                                            .and_then(|metrics| metrics.probe_latency_ms)
+                                    });
                                     let os_name = tab.and_then(|tab| {
                                         tab.system_info
                                             .as_ref()
                                             .map(|info| info.os_name.clone())
                                     });
                                     let is_favorite = favorites.contains(&profile.id);
+                                    let indent = depth as f32 * 16.0;
                                     let width = ui.available_width().max(120.0);
                                     let (rect, response) = ui.allocate_exact_size(
                                         Vec2::new(width, theme::control::HOST_ROW),
@@ -17291,7 +17274,10 @@ impl App {
                                         );
                                         ui.painter().rect_filled(
                                             Rect::from_min_size(
-                                                Pos2::new(rect.left(), rect.top() + 7.0),
+                                                Pos2::new(
+                                                    rect.left() + indent,
+                                                    rect.top() + 7.0,
+                                                ),
                                                 Vec2::new(2.0, rect.height() - 14.0),
                                             ),
                                             Rounding::same(1.0),
@@ -17304,24 +17290,28 @@ impl App {
                                             theme::hover_bg(),
                                         );
                                     }
-                                    let dot_center = Pos2::new(rect.left() + 10.0, rect.center().y - 7.0);
+                                    let dot_center = Pos2::new(
+                                        rect.left() + 10.0 + indent,
+                                        rect.center().y - 7.0,
+                                    );
                                     crate::ui::components::paint_status_dot(
                                         ui.painter(),
                                         dot_center,
                                         state_color,
                                         2.3,
                                     );
+                                    let name_left = rect.left() + 21.0 + indent;
                                     let name_color = if is_active {
                                         theme::text()
                                     } else {
                                         theme::text_dim()
                                     };
                                     let name_clip = Rect::from_min_max(
-                                        Pos2::new(rect.left() + 21.0, rect.top()),
+                                        Pos2::new(name_left, rect.top()),
                                         Pos2::new(rect.right() - 26.0, rect.top() + 23.0),
                                     );
                                     ui.painter().with_clip_rect(name_clip).text(
-                                        Pos2::new(rect.left() + 21.0, rect.top() + 13.0),
+                                        Pos2::new(name_left, rect.top() + 13.0),
                                         Align2::LEFT_CENTER,
                                         &profile.name,
                                         if is_active {
@@ -17340,7 +17330,7 @@ impl App {
                                         (None, None) => String::new(),
                                     };
                                     ui.painter().text(
-                                        Pos2::new(rect.left() + 21.0, rect.top() + 30.0),
+                                        Pos2::new(name_left, rect.top() + 30.0),
                                         Align2::LEFT_CENTER,
                                         truncate_chars(&profile.endpoint(), 30),
                                         theme::mono_font(9.8),
@@ -17361,26 +17351,31 @@ impl App {
                                             theme::faint()
                                         },
                                     );
-                                    ui.painter().with_clip_rect(Rect::from_min_max(
-                                        Pos2::new(rect.left() + 21.0, rect.top() + 24.0),
-                                        Pos2::new(rect.right() - 8.0, rect.bottom()),
-                                    )).text(
-                                        Pos2::new(rect.right() - 8.0, rect.top() + 30.0),
-                                        Align2::RIGHT_CENTER,
-                                        trailing,
-                                        theme::body_font(9.5),
-                                        theme::muted(),
-                                    );
+                                    ui.painter()
+                                        .with_clip_rect(Rect::from_min_max(
+                                            Pos2::new(name_left, rect.top() + 24.0),
+                                            Pos2::new(rect.right() - 8.0, rect.bottom()),
+                                        ))
+                                        .text(
+                                            Pos2::new(rect.right() - 8.0, rect.top() + 30.0),
+                                            Align2::RIGHT_CENTER,
+                                            trailing,
+                                            theme::body_font(9.5),
+                                            theme::muted(),
+                                        );
+                                    let last_connected = if profile.last_connected_at > 0 {
+                                        relative_time(profile.last_connected_at, now)
+                                    } else {
+                                        i18n::tr("尚未连接").to_string()
+                                    };
                                     let response = response.on_hover_text(format!(
-                                        "{}\n{} · {}\n{}",
+                                        "{}\n{}\n{} · {}\n{} · {}",
                                         profile.name,
                                         profile.endpoint(),
+                                        i18n::tr("文件夹"),
+                                        profile.group.replace('/', " / "),
                                         state_label,
-                                        if profile.last_connected_at > 0 {
-                                            relative_time(profile.last_connected_at, now)
-                                        } else {
-                                            i18n::tr("尚未连接").to_string()
-                                        }
+                                        last_connected,
                                     ));
                                     if response.clicked() {
                                         let pointer_x = ui
@@ -17401,48 +17396,60 @@ impl App {
                                     }
                                 };
 
-                                if query.is_empty() && !favorites.is_empty() {
-                                    let favorite_rows: Vec<ServerProfile> = rows
+                                let mut collapsed_prefixes: Vec<String> = Vec::new();
+                                for (folder, count) in &tree_folders {
+                                    if collapsed_prefixes
                                         .iter()
-                                        .filter(|profile| favorites.contains(&profile.id))
-                                        .cloned()
-                                        .collect();
-                                    if !favorite_rows.is_empty() {
-                                        ui.label(
-                                            RichText::new(i18n::tr("收藏"))
-                                                .font(theme::heading_font(10.5))
-                                                .color(theme::muted()),
-                                        );
-                                        ui.add_space(2.0);
-                                        for profile in &favorite_rows {
-                                            render_host(ui, profile);
-                                        }
-                                        ui.add_space(6.0);
-                                    }
-                                }
-                                let mut last_group: Option<String> = None;
-                                for profile in &rows {
-                                    if query.is_empty() && favorites.contains(&profile.id) {
+                                        .any(|prefix| folder.starts_with(prefix))
+                                    {
                                         continue;
                                     }
-                                    let group = if profile.group.trim().is_empty() {
-                                        i18n::tr("未分组").to_string()
-                                    } else {
-                                        profile.group.replace('/', " / ")
-                                    };
-                                    if last_group.as_deref() != Some(group.as_str()) {
-                                        if last_group.is_some() {
-                                            ui.add_space(4.0);
-                                        }
-                                        ui.label(
-                                            RichText::new(&group)
-                                                .font(theme::heading_font(10.5))
-                                                .color(theme::muted()),
-                                        );
-                                        ui.add_space(2.0);
-                                        last_group = Some(group);
+                                    let depth = folder.matches('/').count();
+                                    let child_prefix = format!("{folder}/");
+                                    let has_children = tree_folders.iter().any(|(other, _)| {
+                                        other.starts_with(&child_prefix)
+                                    });
+                                    let collapsed = query.is_empty()
+                                        && self.calm_folder_collapsed.contains(folder);
+                                    let (row_response, _) = calm_folder_tree_row(
+                                        ui,
+                                        folder_name(folder),
+                                        *count,
+                                        depth,
+                                        false,
+                                        has_children,
+                                        collapsed,
+                                        host_row_width,
+                                    );
+                                    let row_response = row_response.on_hover_text(format!(
+                                        "{}\n{}",
+                                        folder.replace('/', " / "),
+                                        i18n::tr("点击展开 / 收起文件夹")
+                                    ));
+                                    if row_response.clicked() {
+                                        toggle_folder = Some(folder.clone());
                                     }
-                                    render_host(ui, profile);
+                                    if collapsed {
+                                        collapsed_prefixes.push(child_prefix);
+                                        continue;
+                                    }
+                                    if let Some(list) = profiles_by_group.get(folder.as_str()) {
+                                        for profile in list {
+                                            render_host(ui, profile, depth + 1);
+                                        }
+                                    }
+                                }
+                                if let Some(list) = profiles_by_group.get("") {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(i18n::tr("未分组"))
+                                            .font(theme::heading_font(10.5))
+                                            .color(theme::muted()),
+                                    );
+                                    ui.add_space(2.0);
+                                    for profile in list {
+                                        render_host(ui, profile, 1);
+                                    }
                                 }
                             });
 
@@ -17535,6 +17542,11 @@ impl App {
                 self.cfg.ui.favorite_profile_ids.push(id);
             }
             self.save_config();
+        }
+        if let Some(folder) = toggle_folder {
+            if !self.calm_folder_collapsed.remove(&folder) {
+                self.calm_folder_collapsed.insert(folder);
+            }
         }
         if go_workbench || open_workbench {
             self.activate_calm_nav(0);
