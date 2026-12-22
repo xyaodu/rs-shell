@@ -4473,6 +4473,10 @@ impl App {
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
+                // At the 1120px minimum width the full menu-bar cluster would
+                // collide with the search and model/permission context. Hide
+                // it there; every destination remains in the rail and Ctrl K.
+                let show_menu_bar = ctx.screen_rect().width() >= 1280.0;
                 ui.painter().rect_filled(rect, 0.0, theme::title_bg());
                 ui.painter().rect_filled(
                     Rect::from_min_size(
@@ -4503,6 +4507,7 @@ impl App {
                             )
                             .frame(false)
                         };
+                        if show_menu_bar {
                         egui::menu::menu_custom_button(ui, menu_text("文件"), |ui| {
                             if ui
                                 .add(egui::Button::new(i18n::tr("新建连接…")).shortcut_text("Ctrl+Shift+T"))
@@ -4746,6 +4751,7 @@ impl App {
                                 ui.close_menu();
                             }
                         });
+                        }
                         ui.add_space(12.0);
                         ui.label(RichText::new("/").size(11.0).color(theme::faint()));
                         ui.add_space(2.0);
@@ -4756,8 +4762,11 @@ impl App {
                         );
                         {
                             let available = ui.available_width();
-                            let search_width = 300.0_f32.min((available - 330.0).max(170.0));
-                            let gap = ((available - 270.0 - search_width) / 2.0).max(8.0);
+                            // Reserve room for the right-hand context cluster
+                            // (model, permission, theme, presence, window
+                            // controls) so the search field cannot overlap it.
+                            let search_width = 280.0_f32.min((available - 470.0).max(170.0));
+                            let gap = ((available - 470.0 - search_width) / 2.0).max(6.0);
                             ui.add_space(gap);
                             let response = egui::Frame::none()
                                 .fill(theme::input_bg())
@@ -4894,7 +4903,15 @@ impl App {
                                 let model_label = if model_name.is_empty() {
                                     i18n::tr("未配置模型").to_string()
                                 } else {
-                                    format!("{} · {}", i18n::tr(provider.short_label()), model_name)
+                                    let provider_label = i18n::tr(provider.short_label());
+                                    if model_name
+                                        .to_lowercase()
+                                        .contains(&provider_label.to_lowercase())
+                                    {
+                                        model_name.to_string()
+                                    } else {
+                                        format!("{provider_label} · {model_name}")
+                                    }
                                 };
                                 if widgets::small_button(ui, &model_label, Btn::Subtle)
                                     .on_hover_text(i18n::tr(
@@ -8841,19 +8858,27 @@ impl App {
                 Some(i18n::tr(&reason).to_string()),
             ),
         };
-        let (kind_label, approve_label) = match approval.kind {
-            ApprovalKind::Execute => (i18n::tr("执行命令"), i18n::tr("批准并执行")),
-            ApprovalKind::Type => (i18n::tr("写入输入行（不回车）"), i18n::tr("批准写入")),
+        let (kind_label, approve_label, action_hint) = match approval.kind {
+            ApprovalKind::Execute => (
+                i18n::tr("执行命令"),
+                i18n::tr("批准并执行"),
+                i18n::tr("将执行并回车"),
+            ),
+            ApprovalKind::Type => (
+                i18n::tr("写入输入行（不回车）"),
+                i18n::tr("批准写入"),
+                i18n::tr("写入输入行（不回车）"),
+            ),
         };
-        let (target_valid, target_status) = match self
-            .tabs
-            .iter()
-            .find(|tab| tab.id == approval.tab_id)
-        {
+        let target_tab = self.tabs.iter().find(|tab| tab.id == approval.tab_id);
+        let (target_valid, target_status) = match target_tab {
             Some(tab) if tab.connected() => (true, i18n::tr("目标有效").to_string()),
             Some(_) => (false, i18n::tr("已断开").to_string()),
             None => (false, i18n::tr("已关闭").to_string()),
         };
+        let cwd = target_tab
+            .and_then(|tab| tab.cwd_hint.clone())
+            .unwrap_or_else(|| i18n::tr("未上报").to_string());
         let tool_index = self.ai.items.iter().position(|item| {
             matches!(item, AgentItem::Tool { id, .. } if id == &approval.tool_id)
         });
@@ -8907,15 +8932,17 @@ impl App {
                 }
             });
         Some(ApprovalView {
+            record_id: approval.record_id,
             kind_label: kind_label.to_string(),
             approve_label: approve_label.to_string(),
+            action_hint: action_hint.to_string(),
             risk,
             risk_label: risk_label.to_string(),
             risk_reason,
             host: approval.host.clone(),
             target_status,
             target_valid,
-            cwd: i18n::tr("未上报").to_string(),
+            cwd,
             command: approval.command.clone(),
             purpose: approval.purpose.clone(),
             effect: approval.effect.clone(),
@@ -8963,15 +8990,24 @@ impl App {
         self.ai.approval = self.build_approval_view();
         let mut actions = Vec::new();
         const AI_GUTTER: f32 = 8.0;
+        let compact_layout = ctx.screen_rect().width() < 1440.0;
+        let target_width = if compact_layout {
+            theme::control::AI_MIN
+        } else {
+            self.cfg
+                .ui
+                .ai_panel_width
+                .clamp(theme::control::AI_MIN, theme::control::AI_MAX)
+        };
+        let max_width = if compact_layout {
+            theme::control::AI_MIN
+        } else {
+            theme::control::AI_MAX
+        };
         egui::SidePanel::right("ai_panel")
             .resizable(true)
-            .default_width(
-                self.cfg
-                    .ui
-                    .ai_panel_width
-                    .clamp(theme::control::AI_MIN, theme::control::AI_MAX),
-            )
-            .width_range(theme::control::AI_MIN..=theme::control::AI_MAX)
+            .default_width(target_width)
+            .width_range(theme::control::AI_MIN..=max_width)
             // The drawer floats as a paper card with a real gutter on the
             // canvas (as in the prototype), rather than a flush browser-like
             // side panel. The right gutter is included in the persisted width
@@ -8983,7 +9019,9 @@ impl App {
                 bottom: 8.0,
             }))
             .show(ctx, |ui| {
-                self.cfg.ui.ai_panel_width = ui.available_width() + AI_GUTTER;
+                if !compact_layout {
+                    self.cfg.ui.ai_panel_width = ui.available_width() + AI_GUTTER;
+                }
                 actions = self.ai.draw(ui);
             });
         for action in actions {
@@ -17027,15 +17065,24 @@ impl App {
         let mut toggle_favorite: Option<String> = None;
         let now = now_secs();
 
-        let panel_width = self
-            .cfg
-            .ui
-            .connections_width
-            .clamp(theme::control::LEFT_RAIL_MIN, theme::control::LEFT_RAIL_MAX);
+        let compact_layout = ctx.screen_rect().width() < 1440.0;
+        let panel_width = if compact_layout {
+            theme::control::LEFT_RAIL_MIN
+        } else {
+            self.cfg
+                .ui
+                .connections_width
+                .clamp(theme::control::LEFT_RAIL_MIN, theme::control::LEFT_RAIL_MAX)
+        };
+        let panel_max = if compact_layout {
+            theme::control::LEFT_RAIL_MIN
+        } else {
+            theme::control::LEFT_RAIL_MAX
+        };
         let _response = egui::SidePanel::left("calm_nav")
             .resizable(true)
             .default_width(panel_width)
-            .width_range(theme::control::LEFT_RAIL_MIN..=theme::control::LEFT_RAIL_MAX)
+            .width_range(theme::control::LEFT_RAIL_MIN..=panel_max)
             .frame(egui::Frame::none().fill(theme::panel_alt()))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
@@ -17258,12 +17305,12 @@ impl App {
                                         );
                                     }
                                     let dot_center = Pos2::new(rect.left() + 10.0, rect.center().y - 7.0);
-                                    ui.painter().circle_filled(
+                                    crate::ui::components::paint_status_dot(
+                                        ui.painter(),
                                         dot_center,
-                                        4.4,
-                                        theme::alpha(state_color, 24),
+                                        state_color,
+                                        2.3,
                                     );
-                                    ui.painter().circle_filled(dot_center, 2.3, state_color);
                                     let name_color = if is_active {
                                         theme::text()
                                     } else {
@@ -17469,7 +17516,9 @@ impl App {
             .available_rect()
             .left()
             .clamp(theme::control::LEFT_RAIL_MIN, theme::control::LEFT_RAIL_MAX);
-        if (self.cfg.ui.connections_width - self.shell_left_width).abs() > 0.5 {
+        if !compact_layout
+            && (self.cfg.ui.connections_width - self.shell_left_width).abs() > 0.5
+        {
             self.cfg.ui.connections_width = self.shell_left_width;
             self.save_config();
         }
@@ -19857,9 +19906,7 @@ fn paint_tab(ui: &mut Ui, tab: &Tab, active: bool) -> egui::Response {
         ConnState::Failed => theme::danger(),
     };
     let dot_center = Pos2::new(rect.left() + 11.0, rect.top() + 13.0);
-    ui.painter()
-        .circle_filled(dot_center, 4.4, theme::alpha(state_color, 24));
-    ui.painter().circle_filled(dot_center, 2.3, state_color);
+    crate::ui::components::paint_status_dot(ui.painter(), dot_center, state_color, 2.3);
     let name_left = rect.left() + 20.0;
     let close_left = rect.right() - 23.0;
     let name_clip = Rect::from_min_max(
@@ -19932,14 +19979,14 @@ fn paint_tab(ui: &mut Ui, tab: &Tab, active: bool) -> egui::Response {
         },
     );
     if response.has_focus() {
-        ui.painter().rect_stroke(
-            rect.expand(2.0),
+        crate::ui::components::focus_ring(
+            ui.painter(),
+            rect,
             Rounding::same(theme::radius::MD),
-            Stroke::new(2.0_f32, theme::focus_ring()),
         );
     }
     let tooltip = format!(
-        "{}\n{} · {}\n{}",
+        "{}\n{} · {}\n{}\n{}",
         tab.title,
         tab.host,
         tab.endpoint,
@@ -19947,7 +19994,8 @@ fn paint_tab(ui: &mut Ui, tab: &Tab, active: bool) -> egui::Response {
             tab.cwd_hint.clone().unwrap_or_default()
         } else {
             i18n::tr("目录未上报").to_string()
-        }
+        },
+        tab.status,
     );
     let response = response.on_hover_text(tooltip);
     if hovered {

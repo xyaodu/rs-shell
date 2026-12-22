@@ -254,8 +254,10 @@ pub enum ApprovalRisk {
 
 #[derive(Clone)]
 pub struct ApprovalView {
+    pub record_id: u64,
     pub kind_label: String,
     pub approve_label: String,
+    pub action_hint: String,
     pub risk: ApprovalRisk,
     pub risk_label: String,
     pub risk_reason: Option<String>,
@@ -300,6 +302,9 @@ pub struct AiPanel {
     /// First pending approval rendered as a pinned card inside the drawer.
     /// The host rebuilds it every frame; `None` hides the tray.
     pub approval: Option<ApprovalView>,
+    /// Record id whose card currently owns keyboard focus; used so Esc denies
+    /// only while the inline card is focused, never while the terminal has it.
+    focused_approval: Option<u64>,
     pub deepseek: bool,
     pub deepseek_thinking: ReasoningEffort,
     composer_menu: Option<ComposerMenu>,
@@ -337,6 +342,7 @@ impl Default for AiPanel {
             model_choices: Vec::new(),
             terminal_targets: Vec::new(),
             approval: None,
+            focused_approval: None,
             deepseek: false,
         deepseek_thinking: ReasoningEffort::High,
             composer_menu: None,
@@ -1035,6 +1041,7 @@ impl AiPanel {
         view: &ApprovalView,
         actions: &mut Vec<AiAction>,
         panel_width: f32,
+        focused_approval: &mut Option<u64>,
     ) {
         let risk_color = match view.risk {
             ApprovalRisk::Normal => theme::ok(),
@@ -1050,7 +1057,7 @@ impl AiPanel {
             .inner_margin(Margin::symmetric(12.0, 10.0))
             .show(ui, |ui| {
                 ui.set_width(card_width - 24.0);
-                ui.horizontal_wrapped(|ui| {
+                let header = ui.horizontal_wrapped(|ui| {
                     let _ = widgets::badge(
                         ui,
                         &view.risk_label,
@@ -1078,6 +1085,18 @@ impl AiPanel {
                         }
                     });
                 });
+                let focus_id = ui.make_persistent_id(("approval-card-focus", view.record_id));
+                let focus = ui.interact(header.response.rect, focus_id, egui::Sense::click());
+                if *focused_approval != Some(view.record_id) {
+                    focus.request_focus();
+                    *focused_approval = Some(view.record_id);
+                }
+                if focus.clicked() {
+                    focus.request_focus();
+                }
+                if focus.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    actions.push(AiAction::DenyApproval);
+                }
                 if let Some(reason) = view.risk_reason.as_deref() {
                     ui.label(
                         RichText::new(reason)
@@ -1092,10 +1111,13 @@ impl AiPanel {
                             .size(9.8)
                             .color(theme::muted()),
                     );
-                    ui.label(
-                        RichText::new(&view.host)
-                            .size(11.2)
-                            .color(theme::text()),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&view.host)
+                                .size(11.2)
+                                .color(theme::text()),
+                        )
+                        .wrap(),
                     );
                     let target_color = if view.target_valid {
                         theme::ok()
@@ -1132,7 +1154,7 @@ impl AiPanel {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(i18n::tr("将执行并回车"))
+                                RichText::new(&view.action_hint)
                                     .size(9.8)
                                     .color(theme::muted()),
                             );
@@ -1196,10 +1218,13 @@ impl AiPanel {
                     });
                 }
                 if let Some(reason) = view.reason.as_deref().filter(|value| !value.trim().is_empty()) {
-                    ui.label(
-                        RichText::new(format!("{}：{}", i18n::tr("原因"), reason.trim()))
-                            .size(10.5)
-                            .color(theme::muted()),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{}：{}", i18n::tr("原因"), reason.trim()))
+                                .size(10.5)
+                                .color(theme::muted()),
+                        )
+                        .wrap(),
                     );
                 }
                 ui.add_space(4.0);
@@ -1209,14 +1234,17 @@ impl AiPanel {
                             .size(9.8)
                             .color(theme::muted()),
                     );
-                    ui.label(
-                        RichText::new(
-                            view.source
-                                .as_deref()
-                                .unwrap_or(i18n::tr("来源未知")),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                view.source
+                                    .as_deref()
+                                    .unwrap_or(i18n::tr("来源未知")),
+                            )
+                            .size(11.0)
+                            .color(theme::text_dim()),
                         )
-                        .size(11.0)
-                        .color(theme::text_dim()),
+                        .wrap(),
                     );
                 });
                 if !view.tool_label.is_empty() {
@@ -1344,8 +1372,16 @@ impl AiPanel {
             ui.add_space(6.0);
         }
         if let Some(approval) = self.approval.clone() {
-            Self::draw_approval_card(ui, &approval, actions, panel_width);
+            Self::draw_approval_card(
+                ui,
+                &approval,
+                actions,
+                panel_width,
+                &mut self.focused_approval,
+            );
             ui.add_space(8.0);
+        } else {
+            self.focused_approval = None;
         }
 
         // ScrollArea's content UI can report an unbounded width to its
@@ -2806,34 +2842,14 @@ fn tool_arg_lines(name: &str, args: &Value) -> Vec<String> {
 }
 
 fn tool_badges(item: &AgentItem) -> Vec<(String, Color32)> {
-    let AgentItem::Tool {
-        name,
-        args,
-        output,
-        is_error,
-        running,
-        approval,
-        ..
-    } = item
+    let AgentItem::Tool { name, args, .. } = item
     else {
         return Vec::new();
     };
     let mut badges = Vec::new();
-    if let Some(approval) = approval {
-        let color = match approval {
-            ToolApproval::Pending => theme::warn(),
-            ToolApproval::Approved => theme::ok(),
-            ToolApproval::Denied => theme::danger(),
-            ToolApproval::Cancelled => theme::muted(),
-        };
-        badges.push((i18n::tr(approval.label()).to_string(), color));
-    } else if *running {
-        badges.push((i18n::tr("运行中").into(), theme::warn()));
-    } else if *is_error {
-        badges.push((i18n::tr("失败").into(), theme::danger()));
-    } else if output.is_some() {
-        badges.push((i18n::tr("完成").into(), theme::ok()));
-    }
+    // Lifecycle state (等待审批 / 运行中 / 已回读 / 失败 / 已拒绝 / 已取消)
+    // is rendered once, in the header's right-hand status cluster. Badges here
+    // describe the tool's kind and risk only.
     if name == "terminal_execute" {
         if let Some(command) = args.get("command").and_then(Value::as_str) {
             let risk = rs_shell_core::safety::assess(command);
@@ -2891,7 +2907,10 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
         .ctx()
         .data(|data| data.get_temp::<bool>(expand_state_id))
         .unwrap_or(auto_expanded);
-    let (status, status_color) = if *running {
+    let pending_approval = matches!(approval, Some(ToolApproval::Pending));
+    let (status, status_color) = if pending_approval {
+        (i18n::tr("等待审批"), theme::warn())
+    } else if *running {
         (i18n::tr("运行中"), theme::warn())
     } else if matches!(approval, Some(ToolApproval::Denied)) {
         (i18n::tr("已拒绝"), theme::danger())
@@ -2953,7 +2972,7 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if *running {
+                        if *running && !pending_approval {
                             ui.spinner();
                         }
                         ui.label(
@@ -3033,6 +3052,15 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
                                 })
                             {
                                 ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(if name == "terminal_type" {
+                                            i18n::tr("写入输入行（不回车）")
+                                        } else {
+                                            i18n::tr("命令")
+                                        })
+                                        .size(10.0)
+                                        .color(theme::muted()),
+                                    );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if widgets::small_button(
                                             ui,
@@ -3044,15 +3072,6 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
                                             actions.push(AiAction::Copy(command.to_string()));
                                         }
                                     });
-                                    ui.label(
-                                        RichText::new(if name == "terminal_type" {
-                                            i18n::tr("写入输入行（不回车）")
-                                        } else {
-                                            i18n::tr("命令")
-                                        })
-                                        .size(10.0)
-                                        .color(theme::muted()),
-                                    );
                                 });
                             }
                             for (index, line) in arg_lines.iter().enumerate() {
