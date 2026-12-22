@@ -137,8 +137,6 @@ pub enum AiAction {
     SetDirectoryPermission(DirectoryPermission),
     SetTerminalPermission(TerminalPermission),
     SetTerminalTargets(Vec<String>),
-    ApproveApproval,
-    DenyApproval,
     ContinueReadonlyReview,
     SelectModel(String),
     SetContextWindow(u32),
@@ -242,41 +240,6 @@ pub enum AgentItem {
     Notice(String),
 }
 
-/// Presentation-only snapshot of the first pending approval. Built by the host
-/// from the existing `Approval`, `Tab`, safety assessment and transcript. The
-/// component never reads or mutates approval state itself.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ApprovalRisk {
-    Normal,
-    Caution,
-    Danger,
-}
-
-#[derive(Clone)]
-pub struct ApprovalView {
-    pub record_id: u64,
-    pub kind_label: String,
-    pub approve_label: String,
-    pub action_hint: String,
-    pub risk: ApprovalRisk,
-    pub risk_label: String,
-    pub risk_reason: Option<String>,
-    pub host: String,
-    pub target_status: String,
-    pub target_valid: bool,
-    pub cwd: String,
-    pub command: String,
-    pub purpose: Option<String>,
-    pub effect: Option<String>,
-    pub expected: Option<String>,
-    pub reason: Option<String>,
-    pub source: Option<String>,
-    pub tool_label: String,
-    pub queue_index: usize,
-    pub queue_len: usize,
-    pub waiting: Option<String>,
-}
-
 pub struct AiPanel {
     pub input: String,
     pub references: Vec<AiReference>,
@@ -299,9 +262,6 @@ pub struct AiPanel {
     /// toggle. Filled by the host app immediately before `draw`.
     pub model_choices: Vec<String>,
     pub terminal_targets: Vec<TerminalTargetChoice>,
-    /// First pending approval rendered as a pinned card inside the drawer.
-    /// The host rebuilds it every frame; `None` hides the tray.
-    pub approval: Option<ApprovalView>,
     pub deepseek: bool,
     pub deepseek_thinking: ReasoningEffort,
     composer_menu: Option<ComposerMenu>,
@@ -338,7 +298,6 @@ impl Default for AiPanel {
             terminal_permission: TerminalPermission::Observe,
             model_choices: Vec::new(),
             terminal_targets: Vec::new(),
-            approval: None,
             deepseek: false,
         deepseek_thinking: ReasoningEffort::High,
             composer_menu: None,
@@ -1032,296 +991,6 @@ impl AiPanel {
         actions
     }
 
-    fn draw_approval_card(
-        ui: &mut Ui,
-        view: &ApprovalView,
-        actions: &mut Vec<AiAction>,
-        panel_width: f32,
-    ) {
-        let risk_color = match view.risk {
-            ApprovalRisk::Normal => theme::ok(),
-            ApprovalRisk::Caution => theme::warn(),
-            ApprovalRisk::Danger => theme::danger(),
-        };
-        let risk_soft = theme::alpha(risk_color, 16);
-        let card_width = (panel_width - 24.0).max(220.0);
-        egui::Frame::none()
-            .fill(theme::panel3())
-            .stroke(Stroke::new(1.0_f32, theme::alpha(risk_color, 140)))
-            .rounding(Rounding::same(theme::radius::LG))
-            .inner_margin(Margin::symmetric(12.0, 10.0))
-            .show(ui, |ui| {
-                ui.set_width(card_width - 24.0);
-                let header = ui.horizontal_wrapped(|ui| {
-                    let _ = widgets::badge(
-                        ui,
-                        &view.risk_label,
-                        risk_color,
-                        risk_soft,
-                        theme::alpha(risk_color, 80),
-                    );
-                    ui.label(
-                        RichText::new(&view.kind_label)
-                            .font(theme::heading_font(11.0))
-                            .color(theme::text()),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("{} / {}", view.queue_index, view.queue_len))
-                                .font(theme::mono_font(9.8))
-                                .color(theme::muted()),
-                        );
-                        if let Some(waiting) = &view.waiting {
-                            ui.label(
-                                RichText::new(waiting)
-                                    .font(theme::mono_font(9.5))
-                                    .color(theme::muted()),
-                            );
-                        }
-                    });
-                });
-                // A fixed, panel-independent Id keeps focus alive across
-                // frames while the card's height/timer labels change.
-                let focus_id = egui::Id::new(("rs-shell-approval-card-focus", view.record_id));
-                let focus = ui.interact(header.response.rect, focus_id, egui::Sense::click());
-                if focus.clicked() {
-                    focus.request_focus();
-                }
-                // Esc denies only when the card owns focus, or when no other
-                // widget does (the state right after clicking Send). If the
-                // terminal or composer holds focus, Esc stays with that widget.
-                let focused_elsewhere = ui
-                    .memory(|memory| memory.focused())
-                    .is_some_and(|id| id != focus_id);
-                let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
-                if escape && (focus.has_focus() || !focused_elsewhere) {
-                    actions.push(AiAction::DenyApproval);
-                }
-                if let Some(reason) = view.risk_reason.as_deref() {
-                    ui.label(
-                        RichText::new(reason)
-                            .size(10.5)
-                            .color(risk_color),
-                    );
-                }
-                ui.add_space(3.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(i18n::tr("主机"))
-                            .size(9.8)
-                            .color(theme::muted()),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&view.host)
-                                .size(11.2)
-                                .color(theme::text()),
-                        )
-                        .wrap(),
-                    );
-                    let target_color = if view.target_valid {
-                        theme::ok()
-                    } else {
-                        theme::danger()
-                    };
-                    let _ = widgets::badge(
-                        ui,
-                        &view.target_status,
-                        target_color,
-                        theme::alpha(target_color, 14),
-                        theme::alpha(target_color, 70),
-                    );
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(i18n::tr("目录"))
-                            .size(9.8)
-                            .color(theme::muted()),
-                    );
-                    ui.label(
-                        RichText::new(&view.cwd)
-                            .font(theme::mono_font(10.2))
-                            .color(theme::muted()),
-                    );
-                });
-                ui.add_space(5.0);
-                egui::Frame::none()
-                    .fill(theme::input_bg())
-                    .stroke(Stroke::new(1.0_f32, theme::border()))
-                    .rounding(Rounding::same(theme::radius::SM))
-                    .inner_margin(Margin::symmetric(9.0, 7.0))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(&view.action_hint)
-                                    .size(9.8)
-                                    .color(theme::muted()),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if widgets::small_button(ui, i18n::tr("复制命令"), Btn::Ghost)
-                                    .clicked()
-                                {
-                                    actions.push(AiAction::Copy(view.command.clone()));
-                                }
-                            });
-                        });
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&view.command)
-                                    .font(theme::mono_font(11.5))
-                                    .color(theme::text()),
-                            )
-                            .wrap(),
-                        );
-                    });
-                ui.add_space(5.0);
-                let explanations = [
-                    (i18n::tr("做什么"), view.purpose.as_deref()),
-                    (i18n::tr("影响"), view.effect.as_deref()),
-                    (i18n::tr("预期"), view.expected.as_deref()),
-                ];
-                if explanations
-                    .iter()
-                    .all(|(_, value)| value.map(str::trim).unwrap_or("").is_empty())
-                {
-                    ui.label(
-                        RichText::new(i18n::tr("Agent 未提供说明，请谨慎批准"))
-                            .size(10.5)
-                            .color(theme::warn()),
-                    );
-                }
-                for (label, value) in explanations {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.set_max_width(ui.available_width());
-                        ui.label(
-                            RichText::new(label)
-                                .size(9.8)
-                                .color(theme::muted()),
-                        );
-                        let text = value
-                            .map(str::trim)
-                            .filter(|text| !text.is_empty())
-                            .unwrap_or(i18n::tr("未提供"));
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(text)
-                                    .size(11.5)
-                                    .color(if value.map(str::trim).unwrap_or("").is_empty() {
-                                        theme::muted()
-                                    } else {
-                                        theme::text()
-                                    }),
-                            )
-                            .wrap(),
-                        );
-                    });
-                }
-                if let Some(reason) = view.reason.as_deref().filter(|value| !value.trim().is_empty()) {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{}：{}", i18n::tr("原因"), reason.trim()))
-                                .size(10.5)
-                                .color(theme::muted()),
-                        )
-                        .wrap(),
-                    );
-                }
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(i18n::tr("来源"))
-                            .size(9.8)
-                            .color(theme::muted()),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                view.source
-                                    .as_deref()
-                                    .unwrap_or(i18n::tr("来源未知")),
-                            )
-                            .size(11.0)
-                            .color(theme::text_dim()),
-                        )
-                        .wrap(),
-                    );
-                });
-                if !view.tool_label.is_empty() {
-                    ui.label(
-                        RichText::new(&view.tool_label)
-                            .font(theme::mono_font(9.5))
-                            .color(theme::muted()),
-                    );
-                }
-                if !view.target_valid {
-                    egui::Frame::none()
-                        .fill(theme::alpha(theme::danger(), 14))
-                        .stroke(Stroke::new(1.0_f32, theme::alpha(theme::danger(), 70)))
-                        .rounding(Rounding::same(theme::radius::SM))
-                        .inner_margin(Margin::symmetric(8.0, 5.0))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(i18n::tr(
-                                    "目标终端已不可用：批准不会执行，请在终端重连后重新请求。",
-                                ))
-                                .size(10.5)
-                                .color(theme::danger()),
-                            );
-                        });
-                }
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    if widgets::small_button(
-                        ui,
-                        i18n::tr("只读复核当前回显"),
-                        Btn::Subtle,
-                    )
-                    .on_hover_text(i18n::tr("让 Agent 只读检查当前终端屏幕，不执行新命令"))
-                    .clicked()
-                    {
-                        actions.push(AiAction::ContinueReadonlyReview);
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_enabled_ui(view.target_valid, |ui| {
-                            let kind = if view.risk == ApprovalRisk::Danger {
-                                Btn::Danger
-                            } else {
-                                Btn::Primary
-                            };
-                            if widgets::button_sized(
-                                ui,
-                                &view.approve_label,
-                                kind,
-                                28.0,
-                                11.0,
-                            )
-                            .clicked()
-                            {
-                                actions.push(AiAction::ApproveApproval);
-                            }
-                        });
-                        if widgets::button_sized(
-                            ui,
-                            i18n::tr("拒绝"),
-                            Btn::Ghost,
-                            28.0,
-                            11.0,
-                        )
-                        .clicked()
-                        {
-                            actions.push(AiAction::DenyApproval);
-                        }
-                    });
-                });
-                ui.label(
-                    RichText::new(i18n::tr("逐条审批：只对当前请求生效，处理后会记录到审批记录"))
-                        .size(9.4)
-                        .color(theme::muted()),
-                );
-            });
-    }
-
     fn draw_chat(&mut self, ui: &mut Ui, actions: &mut Vec<AiAction>, panel_width: f32) {
         if let AgentStatus::Failed(message) = &self.status {
             let message = message.clone();
@@ -1371,11 +1040,6 @@ impl AiPanel {
                 });
             ui.add_space(6.0);
         }
-        if let Some(approval) = self.approval.clone() {
-            Self::draw_approval_card(ui, &approval, actions, panel_width);
-            ui.add_space(8.0);
-        }
-
         // ScrollArea's content UI can report an unbounded width to its
         // children. Pin the column to the real panel width so labels (and
         // glyph-level wrapping for long terminal output) stay inside the

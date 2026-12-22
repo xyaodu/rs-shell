@@ -513,6 +513,10 @@ pub struct UiSettings {
     /// three-column workbench defaults. Later user choices are respected.
     #[serde(default)]
     pub ui_v2_migrated: bool,
+    /// One-time repair after the first UI-v2 pass accidentally hid the
+    /// artifact preview panel. Later user toggles are respected.
+    #[serde(default)]
+    pub ui_v2_artifacts_restored: bool,
     /// User-chosen virtual skill directory per skill name (skill center drag
     /// moves). This never changes files on disk; it only overrides the menu
     /// grouping. Keys are skill names, values are category names.
@@ -562,6 +566,7 @@ impl Default for UiSettings {
             sessions_panel_width: 280.0,
             calm_desk_layout_migrated: false,
             ui_v2_migrated: false,
+            ui_v2_artifacts_restored: false,
             skill_category_overrides: BTreeMap::new(),
             hidden_skills: BTreeSet::new(),
             download_dir: String::new(),

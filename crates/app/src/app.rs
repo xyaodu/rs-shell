@@ -1,7 +1,6 @@
 use crate::ai_panel::{
-    AgentItem, AgentStatus, AiAction, AiPanel, AiReference, ApprovalRisk, ApprovalView,
-    SelectionPopup, TerminalPermission, TerminalTargetChoice, ToolApproval,
-    CONTEXT_WINDOW_PRESETS,
+    AgentItem, AgentStatus, AiAction, AiPanel, AiReference, SelectionPopup, TerminalPermission,
+    TerminalTargetChoice, ToolApproval, CONTEXT_WINDOW_PRESETS,
 };
 use crate::approval_log;
 use crate::approval_log::{ApprovalRecordKind, ApprovalStatus};
@@ -1636,7 +1635,6 @@ impl App {
             // host rail, narrower Agent rail. The user can switch theme or drag
             // either width afterwards; this migration runs only once.
             cfg.ui.theme = config::ThemeMode::Dark;
-            cfg.ui.show_artifacts_panel = false;
             cfg.ui.show_sessions_panel = false;
             cfg.ui.show_perf_rail = false;
             if (cfg.ui.connections_width - 236.0).abs() < 1.0 {
@@ -1646,6 +1644,17 @@ impl App {
                 cfg.ui.ai_panel_width = 360.0;
             }
             cfg.ui.ui_v2_migrated = true;
+            let _ = cfg.save(&config_path);
+        }
+        if !cfg.ui.ui_v2_artifacts_restored {
+            // Restore the right-hand artifact preview that the first UI-v2
+            // migration hid by mistake. The panel has its own close button and
+            // the top-bar 产出 toggle; later user choices persist.
+            cfg.ui.show_artifacts_panel = true;
+            if cfg.ui.artifacts_panel_width < 260.0 {
+                cfg.ui.artifacts_panel_width = 280.0;
+            }
+            cfg.ui.ui_v2_artifacts_restored = true;
             let _ = cfg.save(&config_path);
         }
         // Backfill folders implied by older flat `profile.group` values and
@@ -4878,6 +4887,31 @@ impl App {
                                     toggle_theme = true;
                                 }
                                 ui.add_space(4.0);
+                                let artifacts_on = self.show_artifacts;
+                                let artifacts_label = if self.artifacts.is_empty() {
+                                    i18n::tr("产出").to_string()
+                                } else {
+                                    format!("{} {}", i18n::tr("产出"), self.artifacts.len())
+                                };
+                                if widgets::small_button(
+                                    ui,
+                                    &artifacts_label,
+                                    if artifacts_on {
+                                        Btn::Accent
+                                    } else {
+                                        Btn::Subtle
+                                    },
+                                )
+                                .on_hover_text(i18n::tr(
+                                    "显示 / 隐藏右侧产出文件预览（Agent 生成的部署文档与操作手册）",
+                                ))
+                                .clicked()
+                                {
+                                    self.show_artifacts = !artifacts_on;
+                                    self.cfg.ui.show_artifacts_panel = self.show_artifacts;
+                                    self.save_config();
+                                }
+                                ui.add_space(2.0);
                             } else {
                             let light = matches!(self.cfg.ui.theme, config::ThemeMode::Light);
                             if widgets::small_button(
@@ -8795,130 +8829,13 @@ impl App {
         }
     }
 
-    /// Assemble the presentation-only approval card view from existing state:
-    /// the queued `Approval`, the target tab, the safety assessment, the tool
-    /// item and the nearest preceding user message. No approval decision is
-    /// made or changed here.
-    fn build_approval_view(&self) -> Option<ApprovalView> {
-        let approval = self.pending_approvals.first()?;
-        let (risk, risk_label, risk_reason) = match safety::assess(&approval.command) {
-            safety::Risk::Safe => (ApprovalRisk::Normal, i18n::tr("普通"), None),
-            safety::Risk::Caution(reason) => (
-                ApprovalRisk::Caution,
-                i18n::tr("谨慎"),
-                Some(i18n::tr(&reason).to_string()),
-            ),
-            safety::Risk::Dangerous(reason) => (
-                ApprovalRisk::Danger,
-                i18n::tr("高危"),
-                Some(i18n::tr(&reason).to_string()),
-            ),
-        };
-        let (kind_label, approve_label, action_hint) = match approval.kind {
-            ApprovalKind::Execute => (
-                i18n::tr("执行命令"),
-                i18n::tr("批准并执行"),
-                i18n::tr("将执行并回车"),
-            ),
-            ApprovalKind::Type => (
-                i18n::tr("写入输入行（不回车）"),
-                i18n::tr("批准写入"),
-                i18n::tr("写入输入行（不回车）"),
-            ),
-        };
-        let target_tab = self.tabs.iter().find(|tab| tab.id == approval.tab_id);
-        let (target_valid, target_status) = match target_tab {
-            Some(tab) if tab.connected() => (true, i18n::tr("目标有效").to_string()),
-            Some(_) => (false, i18n::tr("已断开").to_string()),
-            None => (false, i18n::tr("已关闭").to_string()),
-        };
-        let cwd = target_tab
-            .and_then(|tab| tab.cwd_hint.clone())
-            .unwrap_or_else(|| i18n::tr("未上报").to_string());
-        let tool_index = self.ai.items.iter().position(|item| {
-            matches!(item, AgentItem::Tool { id, .. } if id == &approval.tool_id)
-        });
-        let mut source_text: Option<String> = None;
-        let mut round: Option<usize> = None;
-        let mut tool_name: Option<String> = None;
-        if let Some(index) = tool_index {
-            if let AgentItem::Tool { name, .. } = &self.ai.items[index] {
-                tool_name = Some(name.clone());
-            }
-            for item in self.ai.items[..index].iter().rev() {
-                if let AgentItem::User { text, .. } = item {
-                    let text = text.trim().replace('\n', " ");
-                    if !text.is_empty() {
-                        source_text = Some(truncate_chars(&text, 180));
-                    }
-                    break;
-                }
-            }
-            round = self.ai.items[..=index].iter().rev().find_map(|item| {
-                if let AgentItem::Assistant { round, .. } = item {
-                    Some(*round)
-                } else {
-                    None
-                }
-            });
-        }
-        let source = source_text.map(|text| match round {
-            Some(round) if ui_en() => format!("Round {round} · User “{text}”"),
-            Some(round) => format!("第 {round} 轮 · 用户 “{text}”"),
-            None if ui_en() => format!("User “{text}”"),
-            None => format!("用户 “{text}”"),
-        });
-        let waiting = self
-            .approval_log
-            .records
-            .iter()
-            .find(|record| record.id == approval.record_id)
-            .map(|record| {
-                let secs = now_secs().saturating_sub(record.requested_at);
-                if ui_en() {
-                    if secs < 60 {
-                        format!("{secs}s waiting")
-                    } else {
-                        format!("{}m waiting", secs / 60)
-                    }
-                } else if secs < 60 {
-                    format!("等待 {secs}s")
-                } else {
-                    format!("等待 {}m", secs / 60)
-                }
-            });
-        Some(ApprovalView {
-            record_id: approval.record_id,
-            kind_label: kind_label.to_string(),
-            approve_label: approve_label.to_string(),
-            action_hint: action_hint.to_string(),
-            risk,
-            risk_label: risk_label.to_string(),
-            risk_reason,
-            host: approval.host.clone(),
-            target_status,
-            target_valid,
-            cwd,
-            command: approval.command.clone(),
-            purpose: approval.purpose.clone(),
-            effect: approval.effect.clone(),
-            expected: approval.expected.clone(),
-            reason: approval.reason.clone(),
-            source,
-            tool_label: format!(
-                "#{:04} · {} · {}",
-                approval.record_id,
-                tool_name.unwrap_or_else(|| i18n::tr("终端工具").to_string()),
-                i18n::tr("逐条审批")
-            ),
-            queue_index: 1,
-            queue_len: self.pending_approvals.len(),
-            waiting,
-        })
-    }
-
     fn right_panel(&mut self, ctx: &egui::Context) {
         if !self.show_ai {
+            return;
+        }
+        // On compact widths the artifact preview takes the right slot so the
+        // terminal keeps its 520px minimum; closing 产出 returns to Agent.
+        if ctx.screen_rect().width() < 1440.0 && self.show_artifacts {
             return;
         }
         let conversation_id = self.active_session.clone();
@@ -8943,7 +8860,6 @@ impl App {
         self.ai.deepseek_thinking = self.cfg.ai.deepseek_thinking;
         self.ai.model_choices = model_choices_for(&self.cfg.ai);
         self.ai.terminal_targets = self.terminal_target_choices();
-        self.ai.approval = self.build_approval_view();
         let mut actions = Vec::new();
         const AI_GUTTER: f32 = 8.0;
         let compact_layout = ctx.screen_rect().width() < 1440.0;
@@ -9895,12 +9811,6 @@ impl App {
 
     fn handle_ai_action(&mut self, ctx: &egui::Context, action: AiAction) {
         match action {
-            AiAction::ApproveApproval => {
-                self.answer_approval(true);
-            }
-            AiAction::DenyApproval => {
-                self.answer_approval(false);
-            }
             AiAction::Send(prompt) => {
                 let references = self.ai.references.clone();
                 let title_source = prompt.clone();
@@ -11124,12 +11034,6 @@ impl App {
     }
 
     fn approval_window(&mut self, ctx: &egui::Context) {
-        // With the Agent drawer visible, the pinned approval card in the
-        // drawer is the primary decision surface. Keep the modal only for
-        // layouts where the drawer is hidden or a page replaced the workbench.
-        if self.show_ai && !self.calm_page_open() {
-            return;
-        }
         let Some(first) = self.pending_approvals.first() else {
             return;
         };
