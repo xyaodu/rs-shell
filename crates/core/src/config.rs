@@ -505,6 +505,10 @@ pub struct UiSettings {
     /// defaults (legacy rails collapsed); later user toggles are respected.
     #[serde(default)]
     pub calm_desk_layout_migrated: bool,
+    /// One-time interface-v2 migration: adopt the dark-first theme and the
+    /// three-column workbench defaults. Later user choices are respected.
+    #[serde(default)]
+    pub ui_v2_migrated: bool,
     /// User-chosen virtual skill directory per skill name (skill center drag
     /// moves). This never changes files on disk; it only overrides the menu
     /// grouping. Keys are skill names, values are category names.
@@ -531,7 +535,7 @@ impl Default for UiSettings {
             ui_font_size: 12.5,
             ui_font: UiFont::System,
             terminal_font: TerminalFont::Consolas,
-            theme: ThemeMode::Light,
+            theme: ThemeMode::Dark,
             language: UiLanguage::default(),
             scrollback: 5000,
             // The AI workspace stays on the right by default; hiding it is
@@ -552,6 +556,7 @@ impl Default for UiSettings {
             show_sessions_panel: false,
             sessions_panel_width: 280.0,
             calm_desk_layout_migrated: false,
+            ui_v2_migrated: false,
             skill_category_overrides: BTreeMap::new(),
             hidden_skills: BTreeSet::new(),
             download_dir: String::new(),

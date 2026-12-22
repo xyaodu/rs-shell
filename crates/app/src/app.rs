@@ -1620,6 +1620,20 @@ impl App {
             cfg.ui.calm_desk_layout_migrated = true;
             let _ = cfg.save(&config_path);
         }
+        if !cfg.ui.ui_v2_migrated {
+            // First run of the Graphite workbench: dark-first default, wider
+            // host rail, narrower Agent rail. The user can switch theme or drag
+            // either width afterwards; this migration runs only once.
+            cfg.ui.theme = config::ThemeMode::Dark;
+            if (cfg.ui.connections_width - 236.0).abs() < 1.0 {
+                cfg.ui.connections_width = 264.0;
+            }
+            if (cfg.ui.ai_panel_width - 394.0).abs() < 1.0 {
+                cfg.ui.ai_panel_width = 360.0;
+            }
+            cfg.ui.ui_v2_migrated = true;
+            let _ = cfg.save(&config_path);
+        }
         // Backfill folders implied by older flat `profile.group` values and
         // normalize the persistent folder list (parents are stored too).
         let folder_set = all_connection_folders(&cfg);
