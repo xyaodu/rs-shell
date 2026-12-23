@@ -57,8 +57,12 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "错误：" => "Error: ",
 
         // ---- Header: Agent identity and target terminals ----
-        "隐藏 AI 面板（顶部「AI」可重新打开）" => {
-            "Hide AI panel (click AI at the top to reopen)"
+        "隐藏 AI 面板（顶部「AI 对话」可重新打开）" => {
+            "Hide AI panel (click AI chat at the top to reopen)"
+        }
+        "AI 对话" => "AI chat",
+        "打开被隐藏的 AI 对话面板（也可在「视图 → AI 面板」或 Ctrl+K 中打开）" => {
+            "Open the hidden AI chat panel (also available in View → AI panel or Ctrl+K)"
         }
         "当前对话的目标终端（可多选）" => "Target terminals for this conversation (multi-select)",
         "也可以右键终端标签，快速设为 / 取消 Agent 目标。" => "You can also right-click a terminal tab to quickly add or remove it as an Agent target.",
@@ -176,6 +180,29 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "模型：" => "Model: ",
         "模型" => "Model",
         "停止当前回合" => "Stop the current turn",
+        "AI 正在运行" => "AI is running",
+        "插话" => "Interject",
+        "中断当前输出或等待，把这条消息交给 AI 并继续当前任务" => {
+            "Interrupt the current output or wait; hand this message to the AI and continue the same task"
+        }
+        "排队" => "Queue",
+        "不打断当前回合；本轮结束后自动发送这条消息" => {
+            "Do not interrupt the current turn; send this message automatically when it ends"
+        }
+        "排队中" => "Queued",
+        "Enter 插话（AI 收到并继续） · 「排队」本轮结束后自动发送" => {
+            "Enter interjects (the AI receives it and continues) · Queue sends after this turn"
+        }
+        "用户插话：当前回合的待审批请求已取消" => {
+            "User interrupted: pending approval requests from the current turn were cancelled"
+        }
+        "用户插话：当前回合的终端执行已取消" => {
+            "User interrupted: terminal executions from the current turn were cancelled"
+        }
+        "用户插话：当前回合的服务器信息请求已取消" => {
+            "User interrupted: server-info requests from the current turn were cancelled"
+        }
+        "已排队，本轮结束后自动发送" => "Queued; it will be sent automatically after this turn",
         "发送 · Enter（Ctrl+Enter 换行）" => "Send · Enter (Ctrl+Enter for a new line)",
         "Enter 发送 · Ctrl+Enter 换行 · 写入与执行是否需审批，取决于当前终端权限" => {
             "Enter to send · Ctrl+Enter for a new line · Write/execute approval depends on the current terminal permission"

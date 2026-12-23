@@ -18,7 +18,7 @@ use eframe::egui::{
     Stroke, Ui, Vec2,
 };
 use rs_shell_core::agent::{
-    self, AgentConfig, AgentEvent, AgentSession, TerminalTool, ToolReply,
+    self, AgentConfig, AgentEvent, AgentSession, LocalActionKind, TerminalTool, ToolReply,
 };
 use rs_shell_core::analysis;
 use rs_shell_core::config::{
@@ -135,6 +135,48 @@ fn filter_artifacts_for_session(
         .collect()
 }
 
+/// Tracks `write_artifact` calls from ToolStart to ToolEnd. The two events can
+/// arrive in different UI frames (a sibling tool call in the same model turn
+/// may block for seconds), so the artifact name must be kept by tool-call id
+/// on the App instead of in a `drain_agent` local.
+#[derive(Default)]
+struct PendingArtifacts {
+    names: HashMap<String, String>,
+}
+
+impl PendingArtifacts {
+    fn start(&mut self, id: &str, tool: &str, args: &Value) {
+        if tool != "write_artifact" {
+            return;
+        }
+        let Some(name) = args
+            .get("name")
+            .and_then(Value::as_str)
+            .and_then(agent::sanitize_artifact_name)
+        else {
+            return;
+        };
+        self.names.insert(id.to_string(), name);
+    }
+
+    /// Returns the written artifact's file name for a successful call.
+    fn end(&mut self, id: &str, tool: &str, is_error: bool) -> Option<String> {
+        if tool != "write_artifact" {
+            return None;
+        }
+        let name = self.names.remove(id);
+        if is_error {
+            None
+        } else {
+            name
+        }
+    }
+
+    fn clear(&mut self) {
+        self.names.clear();
+    }
+}
+
 fn format_artifact_age(modified: u64) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -165,6 +207,14 @@ fn format_artifact_age(modified: u64) -> String {
 /// Whether the runtime UI language is English.
 fn ui_en() -> bool {
     i18n::language() == config::UiLanguage::En
+}
+
+fn local_arg(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
 }
 
 /// Localized, platform-appropriate name of the credential backend for
@@ -1090,16 +1140,18 @@ enum SettingsSection {
     Background,
     Layout,
     Language,
+    Update,
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 6] = [
+    const ALL: [SettingsSection; 7] = [
         SettingsSection::Model,
         SettingsSection::Agent,
         SettingsSection::Appearance,
         SettingsSection::Background,
         SettingsSection::Layout,
         SettingsSection::Language,
+        SettingsSection::Update,
     ];
 
     fn label(self) -> &'static str {
@@ -1110,6 +1162,7 @@ impl SettingsSection {
             SettingsSection::Background => "背景图",
             SettingsSection::Layout => "窗口与布局",
             SettingsSection::Language => "语言",
+            SettingsSection::Update => "版本与更新",
         })
     }
 }
@@ -1297,6 +1350,10 @@ struct CommandManagerDraft {
 enum ApprovalKind {
     Execute,
     Type,
+    /// `local_execute`: run PowerShell on this computer after approval.
+    LocalExecute,
+    /// `write_workspace_file`: write a local file after approval (WorkspaceWrite).
+    LocalWrite,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -1353,6 +1410,8 @@ struct Approval {
     tab_id: u64,
     host: String,
     record_id: u64,
+    /// Optional content shown in the approval modal (local file writes).
+    content: Option<String>,
 }
 
 struct PendingExec {
@@ -1364,6 +1423,32 @@ struct PendingExec {
     initial_screen: String,
     last_screen: String,
     record_id: u64,
+}
+
+/// One PowerShell command running on this computer for the Agent. The worker
+/// thread owns stdout/stderr capture; the UI polls this receiver and answers
+/// the model tool call once it completes.
+struct PendingLocalExec {
+    tool_id: String,
+    reply: ToolSender<ToolReply>,
+    record_id: u64,
+    started: Instant,
+    rx: mpsc::Receiver<ToolReply>,
+}
+
+#[derive(Clone)]
+enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate { current: String, latest: String },
+    Available { version: String },
+    Downloading { version: String },
+    Error(String),
+}
+
+enum UpdateMessage {
+    Checked(Result<rs_shell_core::update::CheckResult, String>),
+    Staged(Result<rs_shell_core::update::StagedUpdate, String>),
 }
 
 /// One in-flight `server_info` tool request waiting for the SSH task to return
@@ -1548,7 +1633,12 @@ pub struct App {
     // In-process native agent + approval plumbing.
     agent: Option<AgentSession>,
     pending_approvals: Vec<Approval>,
+    pending_artifacts: PendingArtifacts,
     pending_exec: HashMap<u64, PendingExec>,
+    pending_local_execs: Vec<PendingLocalExec>,
+    update_state: UpdateUiState,
+    update_confirm: Option<rs_shell_core::update::ReleaseInfo>,
+    update_rx: Option<mpsc::Receiver<UpdateMessage>>,
     next_exec_id: u64,
     pending_system_info: Vec<PendingSystemInfo>,
     next_system_info_id: u64,
@@ -1795,7 +1885,12 @@ impl App {
             secret_store,
             agent: None,
             pending_approvals: Vec::new(),
+            pending_artifacts: PendingArtifacts::default(),
             pending_exec: HashMap::new(),
+            pending_local_execs: Vec::new(),
+            update_state: UpdateUiState::Idle,
+            update_confirm: None,
+            update_rx: None,
             next_exec_id: 1,
             pending_system_info: Vec::new(),
             next_system_info_id: 1,
@@ -2020,9 +2115,19 @@ impl App {
     }
 
     fn sync_active_session(&mut self) {
+        self.sync_active_session_items();
+        if let Some(index) = self.active_session_index() {
+            self.sessions[index].updated_at = now_unix_secs();
+        }
+    }
+
+    /// Copy the in-memory transcript back to the active conversation without
+    /// touching `updated_at`. Merely switching conversations (or creating a
+    /// new task) must not reshuffle the "最近更新" order; only actual new
+    /// activity should move a conversation.
+    fn sync_active_session_items(&mut self) {
         if let Some(index) = self.active_session_index() {
             self.sessions[index].items = session_items_from_ui(&self.ai.items);
-            self.sessions[index].updated_at = now_unix_secs();
         }
     }
 
@@ -2040,7 +2145,7 @@ impl App {
         if id == self.active_session || !self.sessions.iter().any(|session| session.id == id) {
             return;
         }
-        self.sync_active_session();
+        self.sync_active_session_items();
         self.save_sessions();
         self.active_session = id;
         self.ai.reset_chat();
@@ -2075,7 +2180,7 @@ impl App {
         } else {
             clean_title.chars().take(40).collect()
         };
-        self.sync_active_session();
+        self.sync_active_session_items();
         self.save_sessions();
         let record = SessionRecord::new_task(title.clone(), work_dir);
         let id = record.id.clone();
@@ -2404,6 +2509,17 @@ impl App {
                     .mark(item.record_id, ApprovalStatus::Cancelled, Some(detail));
             }
         }
+        // Local PowerShell commands run on a detached thread that cannot be
+        // interrupted here; stop waiting for them, drop their reply channels
+        // and mark the audit record as cancelled.
+        let local = std::mem::take(&mut self.pending_local_execs);
+        for item in local {
+            if item.record_id != 0 {
+                self.approval_log
+                    .mark(item.record_id, ApprovalStatus::Cancelled, Some(detail));
+            }
+            let _ = item.reply.send(ToolReply::err(format!("已取消：{detail}")));
+        }
         self.save_approval_log();
     }
 
@@ -2446,6 +2562,7 @@ impl App {
         );
         self.cancel_pending_exec(i18n::tr("Agent 内核正在重新初始化，待执行命令已取消"));
         self.cancel_pending_system_info(i18n::tr("Agent 正在重新初始化，服务器信息请求已取消"));
+        self.pending_artifacts.clear();
         self.ai.mode = self.cfg.agent.mode;
         self.ai.reset_stream_state();
         self.ai.invalidate_usage();
@@ -2699,8 +2816,7 @@ impl App {
         }
         let had_events = !events.is_empty();
         let mut artifacts_changed = false;
-        let mut pending_artifact: Option<String> = None;
-        let mut written_artifact: Option<String> = None;
+        let mut written_artifacts: Vec<String> = Vec::new();
         for event in events {
             match event {
                 AgentEvent::TerminalTool {
@@ -2709,22 +2825,29 @@ impl App {
                     args,
                     reply,
                 } => self.handle_terminal_tool(&id, &name, &args, reply),
+                AgentEvent::LocalAction {
+                    id,
+                    action,
+                    args,
+                    reply,
+                } => self.handle_local_action(&id, action, args, reply),
                 other => {
-                    if let AgentEvent::ToolStart { name, args, .. } = &other {
-                        if name == "write_artifact" {
-                            pending_artifact = args
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .and_then(agent::sanitize_artifact_name);
-                        }
+                    if let AgentEvent::ToolStart { id, name, args } = &other {
+                        self.pending_artifacts.start(id, name, args);
                     }
-                    if let AgentEvent::ToolEnd { name, is_error, .. } = &other {
+                    if let AgentEvent::ToolEnd {
+                        id,
+                        name,
+                        is_error,
+                        ..
+                    } = &other
+                    {
                         if name == "write_artifact" {
-                            if !*is_error {
-                                artifacts_changed = true;
-                                written_artifact = pending_artifact.take();
-                            } else {
-                                pending_artifact = None;
+                            artifacts_changed = true;
+                            if let Some(artifact) =
+                                self.pending_artifacts.end(id, name, *is_error)
+                            {
+                                written_artifacts.push(artifact);
                             }
                         }
                     }
@@ -2732,8 +2855,8 @@ impl App {
                 }
             }
         }
-        if let Some(name) = written_artifact {
-            if let Some(index) = self.active_session_index() {
+        if let Some(index) = self.active_session_index() {
+            for name in written_artifacts {
                 let names = &mut self.sessions[index].artifact_names;
                 if !names.contains(&name) {
                     names.push(name);
@@ -2763,6 +2886,9 @@ impl App {
             );
             self.cancel_pending_exec(i18n::tr("Agent 内核已退出，终端执行已中断"));
             self.cancel_pending_system_info(i18n::tr("Agent 内核已退出，服务器信息请求已取消"));
+        }
+        if had_events {
+            self.pump_queued_prompt();
         }
     }
 
@@ -3239,6 +3365,7 @@ impl App {
                     tab_id,
                     host,
                     record_id,
+                    content: None,
                 });
                 if self.cfg.agent.terminal_full_access {
                     // 完全权限：仍走同一执行/记录路径，只是不再进入人工审批弹窗。
@@ -3328,6 +3455,7 @@ impl App {
                     tab_id,
                     host,
                     record_id,
+                    content: None,
                 });
                 if self.cfg.agent.terminal_full_access {
                     // 完全权限：仍走同一执行/记录路径，只是不再进入人工审批弹窗。
@@ -3337,6 +3465,293 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Enforce the directory permission for an Agent request that targets this
+    /// computer. The prompt tells the model the rules, but this Rust-side gate
+    /// is authoritative: ReadOnly denies, WorkspaceWrite asks the user for
+    /// every write/command, FullAccess runs directly (still audited).
+    fn handle_local_action(
+        &mut self,
+        id: &str,
+        action: LocalActionKind,
+        args: Value,
+        reply: ToolSender<ToolReply>,
+    ) {
+        let permission = self.cfg.agent.directory_permission;
+        let work_dir = self.active_work_dir();
+        let work_dir_label = work_dir.display().to_string();
+        if !permission.allows_write() {
+            self.reject_tool(
+                id,
+                reply,
+                "目录权限为「仅可查看」：不能修改本地文件或执行本机命令。请先在输入框底栏切换目录权限。",
+                ToolApproval::Denied,
+            );
+            return;
+        }
+        let full_access = permission == DirectoryPermission::FullAccess;
+        match action {
+            LocalActionKind::Execute => {
+                let command = args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                if command.is_empty() {
+                    self.reject_tool(
+                        id,
+                        reply,
+                        "local_execute 需要 command 参数",
+                        ToolApproval::Denied,
+                    );
+                    return;
+                }
+                let reason = local_arg(&args, "reason");
+                let purpose = local_arg(&args, "purpose");
+                let effect = local_arg(&args, "effect");
+                let expected = local_arg(&args, "expected");
+                let host = format!("本机 PowerShell · {work_dir_label}");
+                let record_id = self.record_approval_request(
+                    ApprovalRecordKind::LocalExecute,
+                    &command,
+                    &reason,
+                    &purpose,
+                    &effect,
+                    &expected,
+                    &host,
+                    id,
+                );
+                if full_access {
+                    // FullAccess: no approval; still recorded in the audit log.
+                    self.ai.mark_tool_approval(id, Some(ToolApproval::Approved));
+                    self.spawn_local_command(id, &command, work_dir, reply, record_id);
+                } else {
+                    self.pending_approvals.push(Approval {
+                        tool_id: id.to_string(),
+                        reply,
+                        kind: ApprovalKind::LocalExecute,
+                        command,
+                        reason,
+                        purpose,
+                        effect,
+                        expected,
+                        tab_id: 0,
+                        host,
+                        record_id,
+                        content: None,
+                    });
+                    self.ai.mark_tool_approval(id, Some(ToolApproval::Pending));
+                }
+            }
+            LocalActionKind::WriteFile => {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let content = args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if path.is_empty() {
+                    self.reject_tool(
+                        id,
+                        reply,
+                        "write_workspace_file 需要 path 参数",
+                        ToolApproval::Denied,
+                    );
+                    return;
+                }
+                let scope = if full_access {
+                    i18n::tr("本机任意路径").to_string()
+                } else {
+                    format!("{} {work_dir_label}", i18n::tr("会话工作目录"))
+                };
+                let purpose = Some(if full_access {
+                    i18n::tr("写入/覆盖本机文件（完全权限）").to_string()
+                } else {
+                    i18n::tr("写入/覆盖会话工作目录内的文件（需审批）").to_string()
+                });
+                let effect = Some(format!(
+                    "{}：{}（{} 字符，范围：{scope}）",
+                    i18n::tr("写入或覆盖文件"),
+                    path,
+                    content.chars().count()
+                ));
+                let expected = Some(i18n::tr("文件内容变为审批中预览的内容").to_string());
+                let reason = local_arg(&args, "reason")
+                    .or_else(|| Some(i18n::tr("Agent 请求写入本地文件").to_string()));
+                let host = format!("本机文件 · {work_dir_label}");
+                let record_id = self.record_approval_request(
+                    ApprovalRecordKind::LocalWrite,
+                    &path,
+                    &reason,
+                    &purpose,
+                    &effect,
+                    &expected,
+                    &host,
+                    id,
+                );
+                if full_access {
+                    let result = rs_shell_core::agent::write_local_file(&args, &work_dir, true);
+                    self.finish_local_write(id, reply, record_id, result);
+                } else {
+                    self.pending_approvals.push(Approval {
+                        tool_id: id.to_string(),
+                        reply,
+                        kind: ApprovalKind::LocalWrite,
+                        command: path,
+                        reason,
+                        purpose,
+                        effect,
+                        expected,
+                        tab_id: 0,
+                        host,
+                        record_id,
+                        content: Some(content.clone()),
+                    });
+                    self.ai.mark_tool_approval(id, Some(ToolApproval::Pending));
+                }
+            }
+        }
+    }
+
+    fn finish_local_write(
+        &mut self,
+        id: &str,
+        reply: ToolSender<ToolReply>,
+        record_id: u64,
+        result: ToolReply,
+    ) {
+        let ok = !result.is_error;
+        self.mark_approval_record(
+            record_id,
+            if ok {
+                ApprovalStatus::Succeeded
+            } else {
+                ApprovalStatus::Failed
+            },
+            Some(if ok {
+                i18n::tr("已写入本机文件")
+            } else {
+                i18n::tr("写入本机文件失败")
+            }),
+        );
+        self.ai.mark_tool_approval(
+            id,
+            Some(if ok {
+                ToolApproval::Approved
+            } else {
+                ToolApproval::Denied
+            }),
+        );
+        let _ = reply.send(result);
+    }
+
+    fn spawn_local_command(
+        &mut self,
+        id: &str,
+        command: &str,
+        work_dir: PathBuf,
+        reply: ToolSender<ToolReply>,
+        record_id: u64,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let threaded = command.to_string();
+        std::thread::spawn(move || {
+            let result = rs_shell_core::agent::run_local_command(&threaded, &work_dir);
+            let _ = tx.send(result);
+        });
+        self.pending_local_execs.push(PendingLocalExec {
+            tool_id: id.to_string(),
+            reply,
+            record_id,
+            started: Instant::now(),
+            rx,
+        });
+        self.mark_approval_record(
+            record_id,
+            ApprovalStatus::Running,
+            Some(i18n::tr("正在本机执行 PowerShell 命令")),
+        );
+        self.toast(if ui_en() {
+            format!("Running on this computer: {command}")
+        } else {
+            format!("正在本机执行：{command}")
+        });
+    }
+
+    /// Collect finished local PowerShell commands (run on a worker thread) and
+    /// answer the waiting Agent tool call. A command that runs over 5 minutes
+    /// is abandoned with a clear timeout message.
+    fn poll_local_execs(&mut self) {
+        if self.pending_local_execs.is_empty() {
+            return;
+        }
+        let mut finished: Vec<(PendingLocalExec, ToolReply)> = Vec::new();
+        let mut index = 0;
+        while index < self.pending_local_execs.len() {
+            let timed_out = self.pending_local_execs[index].started.elapsed()
+                >= Duration::from_secs(300);
+            match self.pending_local_execs[index].rx.try_recv() {
+                Ok(result) => {
+                    let item = self.pending_local_execs.remove(index);
+                    finished.push((item, result));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let item = self.pending_local_execs.remove(index);
+                    finished.push((item, ToolReply::err("本机 PowerShell 线程意外退出")));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    if timed_out {
+                        let item = self.pending_local_execs.remove(index);
+                        finished.push((
+                            item,
+                            ToolReply::err(
+                                "本机命令超过 300 秒未结束，已放弃等待（命令可能仍在后台运行）",
+                            ),
+                        ));
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+        }
+        if finished.is_empty() {
+            return;
+        }
+        for (item, result) in finished {
+            let ok = !result.is_error;
+            if item.record_id != 0 {
+                self.approval_log.mark(
+                    item.record_id,
+                    if ok {
+                        ApprovalStatus::Succeeded
+                    } else {
+                        ApprovalStatus::Failed
+                    },
+                    Some(if ok {
+                        i18n::tr("本机命令已完成并回读输出")
+                    } else {
+                        i18n::tr("本机命令未成功完成")
+                    }),
+                );
+            }
+            self.ai.mark_tool_approval(
+                &item.tool_id,
+                Some(if ok {
+                    ToolApproval::Approved
+                } else {
+                    ToolApproval::Denied
+                }),
+            );
+            let _ = item.reply.send(result);
+        }
+        self.save_approval_log();
     }
 
     fn deny_all_approvals(&mut self, reason: &str, badge: ToolApproval) {
@@ -3403,7 +3818,26 @@ impl App {
         let approval = self.pending_approvals.remove(0);
         let tool_id = approval.tool_id.clone();
         let record_id = approval.record_id;
-        if !self.cfg.agent.mode.is_read_write() {
+        let local_kind = matches!(
+            approval.kind,
+            ApprovalKind::LocalExecute | ApprovalKind::LocalWrite
+        );
+        if local_kind
+            && !self.cfg.agent.directory_permission.allows_write()
+        {
+            self.mark_approval_record(
+                record_id,
+                ApprovalStatus::Cancelled,
+                Some(i18n::tr("目录权限已变为仅可查看：已取消本机写入或执行")),
+            );
+            self.ai
+                .mark_tool_approval(&tool_id, Some(ToolApproval::Cancelled));
+            let _ = approval
+                .reply
+                .send(ToolReply::err("目录权限已变为仅可查看：已取消本机写入或执行"));
+            return;
+        }
+        if !local_kind && !self.cfg.agent.mode.is_read_write() {
             self.mark_approval_record(
                 record_id,
                 ApprovalStatus::Cancelled,
@@ -3427,6 +3861,12 @@ impl App {
                     "用户拒绝了执行该命令。不要绕过或重试，询问用户下一步，或给出替代的手动命令。"
                 }
                 ApprovalKind::Type => "用户拒绝了写入终端输入行。",
+                ApprovalKind::LocalExecute => {
+                    "用户拒绝了在本机执行该命令。不要绕过或重试，询问用户下一步，或给出替代的手动命令。"
+                }
+                ApprovalKind::LocalWrite => {
+                    "用户拒绝了写入该本地文件。不要绕过或重试，询问用户下一步。"
+                }
             };
             self.ai
                 .mark_tool_approval(&tool_id, Some(ToolApproval::Denied));
@@ -3434,24 +3874,29 @@ impl App {
             self.toast(i18n::tr("已拒绝 Agent 请求"));
             return;
         }
-        let Some(index) = self.tabs.iter().position(|tab| tab.id == approval.tab_id) else {
-            self.mark_approval_record(
-                record_id,
-                ApprovalStatus::Cancelled,
-                Some(i18n::tr("目标终端标签已关闭")),
-            );
-            self.ai
-                .mark_tool_approval(&tool_id, Some(ToolApproval::Cancelled));
-            let _ = approval.reply.send(ToolReply::err("目标终端标签已关闭"));
-            return;
+        let index = if local_kind {
+            0
+        } else {
+            let Some(index) = self.tabs.iter().position(|tab| tab.id == approval.tab_id) else {
+                self.mark_approval_record(
+                    record_id,
+                    ApprovalStatus::Cancelled,
+                    Some(i18n::tr("目标终端标签已关闭")),
+                );
+                self.ai
+                    .mark_tool_approval(&tool_id, Some(ToolApproval::Cancelled));
+                let _ = approval.reply.send(ToolReply::err("目标终端标签已关闭"));
+                return;
+            };
+            if !self.tabs[index].connected() {
+                self.mark_approval_record(record_id, ApprovalStatus::Cancelled, Some(i18n::tr("目标终端未连接")));
+                self.ai
+                    .mark_tool_approval(&tool_id, Some(ToolApproval::Cancelled));
+                let _ = approval.reply.send(ToolReply::err("目标终端未连接"));
+                return;
+            }
+            index
         };
-        if !self.tabs[index].connected() {
-            self.mark_approval_record(record_id, ApprovalStatus::Cancelled, Some(i18n::tr("目标终端未连接")));
-            self.ai
-                .mark_tool_approval(&tool_id, Some(ToolApproval::Cancelled));
-            let _ = approval.reply.send(ToolReply::err("目标终端未连接"));
-            return;
-        }
         match approval.kind {
             ApprovalKind::Type => {
                 let result: Result<(), String> = match self.tabs[index].session.as_ref() {
@@ -3548,6 +3993,23 @@ impl App {
                 self.ai
                     .mark_tool_approval(&tool_id, Some(ToolApproval::Approved));
                 self.toast(if ui_en() { format!("Filled the command into the left terminal and pressed Enter: {command}") } else { format!("已把命令填入左侧终端并回车：{command}") });
+            }
+            ApprovalKind::LocalExecute => {
+                let command = approval.command.clone();
+                let work_dir = self.active_work_dir();
+                self.ai
+                    .mark_tool_approval(&tool_id, Some(ToolApproval::Approved));
+                self.spawn_local_command(&tool_id, &command, work_dir, approval.reply, record_id);
+            }
+            ApprovalKind::LocalWrite => {
+                let work_dir = self.active_work_dir();
+                let content = approval.content.clone().unwrap_or_default();
+                let args = json!({
+                    "path": approval.command,
+                    "content": content,
+                });
+                let result = rs_shell_core::agent::write_local_file(&args, &work_dir, false);
+                self.finish_local_write(&tool_id, approval.reply, record_id, result);
             }
         }
     }
@@ -4956,6 +5418,23 @@ impl App {
                                     toggle_theme = true;
                                 }
                                 ui.add_space(4.0);
+                                if !self.show_ai {
+                                    // Closing the panel must never leave the
+                                    // conversation unreachable. The old top-bar
+                                    // AI shortcut was retired, so bring back a
+                                    // visible way to reopen it while hidden.
+                                    if widgets::small_button(ui, i18n::tr("AI 对话"), Btn::Accent)
+                                        .on_hover_text(i18n::tr(
+                                            "打开被隐藏的 AI 对话面板（也可在「视图 → AI 面板」或 Ctrl+K 中打开）",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.show_ai = true;
+                                        self.cfg.ui.show_ai_panel = true;
+                                        self.save_config();
+                                    }
+                                    ui.add_space(4.0);
+                                }
                             } else {
                             let light = matches!(self.cfg.ui.theme, config::ThemeMode::Light);
                             if widgets::small_button(
@@ -8921,18 +9400,31 @@ impl App {
         let mut actions = Vec::new();
         const AI_GUTTER: f32 = 8.0;
         let compact_layout = ctx.screen_rect().width() < 1440.0;
+        let artifacts_reserve = if self.show_artifacts {
+            self.cfg.ui.artifacts_panel_width.clamp(220.0, 520.0)
+        } else {
+            0.0
+        };
+        // Let the conversation column grow well past the old 440px cap on a
+        // wide window, but never by squeezing the terminal below its minimum
+        // width (nor the persisted artifact column).
+        let agent_room = (ctx.screen_rect().width()
+            - self.shell_left_width.max(224.0)
+            - theme::control::TERMINAL_MIN_WIDTH
+            - artifacts_reserve)
+            .max(theme::control::AI_MIN);
+        let max_width = if compact_layout {
+            theme::control::AI_MIN
+        } else {
+            theme::control::AI_MAX.min(agent_room)
+        };
         let target_width = if compact_layout {
             theme::control::AI_MIN
         } else {
             self.cfg
                 .ui
                 .ai_panel_width
-                .clamp(theme::control::AI_MIN, theme::control::AI_MAX)
-        };
-        let max_width = if compact_layout {
-            theme::control::AI_MIN
-        } else {
-            theme::control::AI_MAX
+                .clamp(theme::control::AI_MIN, max_width)
         };
         egui::SidePanel::right("ai_panel")
             .resizable(true)
@@ -9606,7 +10098,6 @@ impl App {
                                                     session.work_dir
                                                 ))
                                                 .clicked()
-                                                && !selected
                                             {
                                                 activate = Some(session.id.clone());
                                             }
@@ -9642,6 +10133,16 @@ impl App {
         }
         if let Some(id) = activate {
             self.activate_session(id);
+            // Picking a conversation from the recent-tasks list should reveal
+            // that conversation: close the chooser and make sure the Agent
+            // column (where the transcript lives) is visible.
+            self.show_sessions = false;
+            self.cfg.ui.show_sessions_panel = false;
+            if !self.show_ai {
+                self.show_ai = true;
+                self.cfg.ui.show_ai_panel = true;
+            }
+            self.save_config();
         }
         if hide {
             self.show_sessions = false;
@@ -9895,21 +10396,65 @@ impl App {
         match action {
             AiAction::Send(prompt) => {
                 let references = self.ai.references.clone();
-                let title_source = prompt.clone();
-                if self.send_agent_prompt_with_references(prompt, references) {
+                if self.submit_prompt_now(prompt, references) {
                     self.ai.references.clear();
-                    self.auto_title_active_session(&title_source);
-                    self.sync_active_session();
-                    self.save_sessions();
+                }
+            }
+            AiAction::Steer(prompt, references) => {
+                if !self.ai.busy {
+                    // The turn settled between drawing the composer and
+                    // handling this action; deliver it as the next prompt.
+                    self.submit_prompt_now(prompt, references);
+                } else {
+                    let effective = Self::agent_prompt_with_references(&prompt, &references);
+                    let result = match &self.agent {
+                        Some(agent) => agent.steer(&effective),
+                        None => Err(anyhow::anyhow!("Agent 未就绪")),
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.ai.push_user_with_references(prompt, references);
+                            self.sync_active_session();
+                            self.save_sessions();
+                        }
+                        Err(error) => {
+                            self.toast(if ui_en() {
+                                format!("Failed to steer the running turn: {error}")
+                            } else {
+                                format!("插话失败：{error}")
+                            });
+                        }
+                    }
+                    // Stop the current tool wait/approvals. The worker keeps the
+                    // turn alive and continues it with the steer message, so this
+                    // is not a stop.
+                    self.deny_all_approvals(
+                        i18n::tr("用户插话：当前回合的待审批请求已取消"),
+                        ToolApproval::Cancelled,
+                    );
+                    self.cancel_pending_exec(i18n::tr("用户插话：当前回合的终端执行已取消"));
+                    self.cancel_pending_system_info(i18n::tr(
+                        "用户插话：当前回合的服务器信息请求已取消",
+                    ));
+                }
+            }
+            AiAction::Queue => {
+                self.toast(i18n::tr("已排队，本轮结束后自动发送"));
+            }
+            AiAction::RemoveQueued(index) => {
+                if index < self.ai.queued.len() {
+                    self.ai.queued.remove(index);
                 }
             }
             AiAction::Hide => {
                 self.show_ai = false;
                 self.cfg.ui.show_ai_panel = false;
                 self.save_config();
-                self.toast(i18n::tr("已隐藏 AI 面板；点击顶部「AI」可重新打开"));
+                self.toast(i18n::tr("已隐藏 AI 面板；点顶部「AI 对话」可重新打开"));
             }
             AiAction::Abort => {
+                let queued = self.ai.queued.len();
+                self.ai.queued.clear();
                 if let Some(agent) = &self.agent {
                     agent.abort();
                 }
@@ -9920,6 +10465,13 @@ impl App {
                 );
                 self.cancel_pending_exec(i18n::tr("用户停止了本轮任务，终端执行已取消"));
                 self.cancel_pending_system_info(i18n::tr("用户停止了本轮任务，服务器信息请求已取消"));
+                if queued > 0 {
+                    self.toast(if ui_en() {
+                        format!("Stopped; {queued} queued message(s) cancelled")
+                    } else {
+                        format!("已停止；已取消 {queued} 条排队消息")
+                    });
+                }
             }
             AiAction::SetDirectoryPermission(permission) => {
                 if permission == self.cfg.agent.directory_permission {
@@ -9933,13 +10485,13 @@ impl App {
                     self.restart_agent_keeping_chat();
                     let notice = match permission {
                         DirectoryPermission::ReadOnly => {
-                            i18n::tr("已切换目录权限为「仅可查看」：Agent 只能读取工作区/技能文件并生成产出文档，不能修改工作区文件。")
+                            i18n::tr("已切换目录权限为「仅可查看」：Agent 只能读取工作区/技能文件并生成产出文档，不能写入或执行本机命令。")
                         }
                         DirectoryPermission::WorkspaceWrite => {
-                            i18n::tr("已切换目录权限为「工作区内修改」：Agent 可用 write_workspace_file 在当前工作目录内写入/覆盖文本文件；工作区之外始终不可写。")
+                            i18n::tr("已切换目录权限为「工作区内修改」：Agent 可在当前工作目录写入/覆盖文件、以它为启动目录运行本机命令；每次写入或命令都需你逐条审批。")
                         }
                         DirectoryPermission::FullAccess => {
-                            i18n::tr("已切换目录权限为「完全权限」：Agent 可读写当前系统用户可访问的本地文件，不受工作区限制（支持绝对路径）。请仅在可信任务中使用。")
+                            i18n::tr("已切换目录权限为「完全权限」：Agent 可读写任意本地文件，并可直接执行本机 PowerShell 命令（仍记入审批记录）。请仅在可信任务中使用。")
                         }
                     };
                     self.ai.push_notice(notice);
@@ -10248,6 +10800,10 @@ impl App {
             }
             AiAction::ClearReferences => self.ai.references.clear(),
         }
+        // If a queued message exists while the Agent is idle (for example the
+        // turn settled between drawing the composer and handling this action),
+        // send it now instead of waiting for another Agent event.
+        self.pump_queued_prompt();
     }
 
     fn send_agent_prompt_with_references(
@@ -10311,6 +10867,35 @@ impl App {
                 self.toast(if ui_en() { format!("Failed to send: {error}") } else { format!("发送失败：{error}") });
                 false
             }
+        }
+    }
+
+    /// Send a user prompt now and keep the active conversation / session
+    /// records in sync. Shared by the composer's Send action and queued
+    /// prompts.
+    fn submit_prompt_now(&mut self, prompt: String, references: Vec<AiReference>) -> bool {
+        let title_source = prompt.clone();
+        if self.send_agent_prompt_with_references(prompt, references) {
+            self.auto_title_active_session(&title_source);
+            self.sync_active_session();
+            self.save_sessions();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Send the next queued message once the running turn has settled. Called
+    /// after AgentSettled is drained, so `self.ai.busy` is already false.
+    fn pump_queued_prompt(&mut self) {
+        if self.ai.busy || self.ai.queued.is_empty() || !self.ai.status.is_ready() {
+            return;
+        }
+        let Some(queued) = self.ai.queued.first().cloned() else {
+            return;
+        };
+        if self.submit_prompt_now(queued.text.clone(), queued.references.clone()) {
+            self.ai.queued.remove(0);
         }
     }
 
@@ -11100,6 +11685,7 @@ impl App {
         self.conversation_picker_window(ctx);
         self.approval_log_window(ctx);
         self.about_window(ctx);
+        self.update_window(ctx);
         // The approval dialog is last so it is always on top.
         self.approval_window(ctx);
         self.draw_toast(ctx);
@@ -11126,14 +11712,21 @@ impl App {
         let effect = first.effect.clone();
         let expected = first.expected.clone();
         let host = first.host.clone();
+        let local_content = first.content.clone();
         let queue_len = self.pending_approvals.len();
-        let risk = safety::assess(&command);
+        let risk = if kind == ApprovalKind::LocalWrite {
+            safety::Risk::Safe
+        } else {
+            safety::assess(&command)
+        };
         let mut decision: Option<bool> = None;
         let mut readonly_review = false;
-        let title = match kind {
+        let title = i18n::tr(match kind {
             ApprovalKind::Execute => "Agent 请求在左侧终端执行命令",
             ApprovalKind::Type => "Agent 请求写入终端输入行",
-        };
+            ApprovalKind::LocalExecute => "Agent 请求在本机执行 PowerShell 命令",
+            ApprovalKind::LocalWrite => "Agent 请求写入本机文件",
+        });
         let width = 680.0;
         widgets::modal(ctx, "approval", width, |ui| {
             if modal_header(
@@ -11153,19 +11746,33 @@ impl App {
                 })
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    let target_line = match kind {
+                        ApprovalKind::Execute => if ui_en() {
+                            format!("Target terminal: {host} · Left terminal · fill and press Enter")
+                        } else {
+                            format!("目标终端：{host} · 左侧终端 · 直接填入并回车")
+                        },
+                        ApprovalKind::Type => if ui_en() {
+                            format!("Target terminal: {host} · Terminal input line")
+                        } else {
+                            format!("目标终端：{host} · 终端输入行")
+                        },
+                        ApprovalKind::LocalExecute => if ui_en() {
+                            format!("This computer · {host}")
+                        } else {
+                            format!("本机（此电脑）· {host}")
+                        },
+                        ApprovalKind::LocalWrite => if ui_en() {
+                            format!("This computer · local file · {host}")
+                        } else {
+                            format!("本机（此电脑）· 本地文件 · {host}")
+                        },
+                    };
                     ui.label(
-                        RichText::new(if ui_en() { format!("Target terminal: {host} · {}", match kind { ApprovalKind::Execute => "Left terminal · fill and press Enter", ApprovalKind::Type => "Terminal input line" }) } else { format!(
-                            "目标终端：{host} · {}",
-                            match kind {
-                                ApprovalKind::Execute => "左侧终端 · 直接填入并回车",
-                                ApprovalKind::Type => "终端输入行",
-                            }
-                        ) })
-                        .size(11.5)
-                        .color(theme::muted()),
+                        RichText::new(target_line).size(11.5).color(theme::muted()),
                     );
                     ui.add_space(7.0);
-                    if kind == ApprovalKind::Execute {
+                    if matches!(kind, ApprovalKind::Execute | ApprovalKind::LocalExecute) {
                         for (label, value, color) in [
                             (
                                 "命令解析 · 这条命令做什么",
@@ -11220,6 +11827,8 @@ impl App {
                         RichText::new(match kind {
                             ApprovalKind::Execute => "即将在远端主机执行：",
                             ApprovalKind::Type => "即将写入远端终端输入行（不按回车）：",
+                            ApprovalKind::LocalExecute => "即将在这台电脑上执行（PowerShell）：",
+                            ApprovalKind::LocalWrite => "即将写入/覆盖本机文件（目标路径）：",
                         })
                         .size(11.0)
                         .color(theme::muted()),
@@ -11240,6 +11849,41 @@ impl App {
                                 )
                                 .wrap(),
                             );
+                            if kind == ApprovalKind::LocalWrite {
+                                if let Some(content) = local_content.as_deref() {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(if ui_en() {
+                                            "File content (preview)"
+                                        } else {
+                                            "文件内容（预览）"
+                                        })
+                                        .size(10.0)
+                                        .color(theme::muted()),
+                                    );
+                                    ui.add_space(3.0);
+                                    let preview = truncate_chars(content, 1600);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(preview)
+                                                .font(theme::mono_font(11.2))
+                                                .color(theme::text_dim()),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if content.chars().count() > 1600 {
+                                        ui.label(
+                                            RichText::new(if ui_en() {
+                                                "…preview truncated; the full content will be written"
+                                            } else {
+                                                "…预览已截断，审批后将写入完整内容"
+                                            })
+                                            .size(9.5)
+                                            .color(theme::faint()),
+                                        );
+                                    }
+                                }
+                            }
                         });
                     ui.add_space(8.0);
                     let (risk_color, risk_text) = match &risk {
@@ -11264,6 +11908,12 @@ impl App {
                         ApprovalKind::Type => {
                             "批准后只把单行文本写入终端输入行，不会按回车；需要你按回车才会执行。拒绝后 Agent 不会重试。"
                         }
+                        ApprovalKind::LocalExecute => {
+                            "批准后会在本机（此电脑）用 PowerShell 执行这条命令并采集输出。工作区内修改下命令以当前会话的工作目录为启动目录，只应修改该目录内的文件；完全权限下不弹此窗、直接执行。本次执行会记录到审批记录。拒绝后 Agent 不会重试或绕过。"
+                        }
+                        ApprovalKind::LocalWrite => {
+                            "批准后才会写入/覆盖目标文件：工作区内修改仅允许会话工作目录内的相对路径；完全权限下不弹此窗、直接写入。拒绝后 Agent 不会重试或绕过。"
+                        }
                     };
                     ui.add(
                         egui::Label::new(RichText::new(note).size(10.5).color(theme::faint()))
@@ -11286,7 +11936,8 @@ impl App {
                     let _ = widgets::kbd(ui, "↵");
                     ui.label(RichText::new("批准").size(10.5).color(theme::faint()));
                     ui.add_space(6.0);
-                    if widgets::small_button(ui, i18n::tr("只读复核当前回显"), Btn::Ghost)
+                    if !matches!(kind, ApprovalKind::LocalExecute | ApprovalKind::LocalWrite)
+                        && widgets::small_button(ui, i18n::tr("只读复核当前回显"), Btn::Ghost)
                         .on_hover_text(
                             i18n::tr("让模型基于当前终端回显与已保存记录给出观察和下一步建议；不运行命令，也不会改变待审批状态。"),
                         )
@@ -11298,6 +11949,8 @@ impl App {
                         let approve_label = match kind {
                             ApprovalKind::Execute => i18n::tr("批准并执行"),
                             ApprovalKind::Type => i18n::tr("批准写入"),
+                            ApprovalKind::LocalExecute => i18n::tr("批准并执行"),
+                            ApprovalKind::LocalWrite => i18n::tr("批准写入"),
                         };
                         if widgets::small_button(ui, approve_label, Btn::Primary).clicked() {
                             decision = Some(true);
@@ -12337,8 +12990,215 @@ impl App {
         }
     }
 
+    fn start_update_check(&mut self) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+        ) {
+            return;
+        }
+        self.update_state = UpdateUiState::Checking;
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateMessage::Checked(
+                rs_shell_core::update::check_for_update(),
+            ));
+        });
+    }
+
+    fn start_update_download(&mut self, release: rs_shell_core::update::ReleaseInfo) {
+        self.update_confirm = None;
+        self.update_state = UpdateUiState::Downloading {
+            version: release.version.clone(),
+        };
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateMessage::Staged(
+                rs_shell_core::update::download_and_stage(&release),
+            ));
+        });
+    }
+
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.update_rx else {
+            return;
+        };
+        let message = match rx.try_recv() {
+            Ok(message) => message,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.update_rx = None;
+                self.update_state = UpdateUiState::Error(i18n::tr("更新任务意外中断").into());
+                return;
+            }
+        };
+        self.update_rx = None;
+        match message {
+            UpdateMessage::Checked(Ok(result)) => {
+                if let Some(release) = result.release {
+                    self.update_state = UpdateUiState::Available {
+                        version: release.version.clone(),
+                    };
+                    self.update_confirm = Some(release);
+                } else {
+                    self.update_state = UpdateUiState::UpToDate {
+                        current: result.current.clone(),
+                        latest: result.latest.clone(),
+                    };
+                    let message = if result.current == result.latest {
+                        if ui_en() {
+                            format!("You're on the latest version (v{}).", result.current)
+                        } else {
+                            format!("已经是最新版本了（v{}）", result.current)
+                        }
+                    } else if ui_en() {
+                        format!(
+                            "v{} is already up to date (latest GitHub release: v{}).",
+                            result.current, result.latest
+                        )
+                    } else {
+                        format!(
+                            "当前版本 v{} 已是最新（GitHub 最新发布为 v{}）。",
+                            result.current, result.latest
+                        )
+                    };
+                    self.toast(message);
+                }
+            }
+            UpdateMessage::Checked(Err(error)) => {
+                let message = if ui_en() {
+                    format!("Update check failed: {error}")
+                } else {
+                    format!("检查更新失败：{error}")
+                };
+                self.update_state = UpdateUiState::Error(message.clone());
+                self.toast(message);
+            }
+            UpdateMessage::Staged(Ok(staged)) => {
+                match rs_shell_core::update::apply_update_and_restart(&staged) {
+                    Ok(()) => {
+                        self.update_state = UpdateUiState::Idle;
+                        self.toast(i18n::tr("更新已就绪，正在重启应用…"));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(error) => {
+                        let message = if ui_en() {
+                            format!("Update failed: {error}")
+                        } else {
+                            format!("更新失败：{error}")
+                        };
+                        self.update_state = UpdateUiState::Error(message.clone());
+                        self.toast(message);
+                    }
+                }
+            }
+            UpdateMessage::Staged(Err(error)) => {
+                let message = if ui_en() {
+                    format!("Update failed: {error}")
+                } else {
+                    format!("更新失败：{error}")
+                };
+                self.update_state = UpdateUiState::Error(message.clone());
+                self.toast(message);
+            }
+        }
+    }
+
+    fn update_window(&mut self, ctx: &egui::Context) {
+        let Some(release) = self.update_confirm.clone() else {
+            return;
+        };
+        let mut answer: Option<bool> = None;
+        if escape_pressed(ctx) {
+            answer = Some(false);
+        }
+        let width = 470.0;
+        let current = rs_shell_core::update::current_version();
+        widgets::modal(ctx, "update-confirm", width, |ui| {
+            if modal_header(ui, i18n::tr("发现新版本"), None, width) {
+                answer = Some(false);
+            }
+            egui::Frame::none()
+                .inner_margin(Margin::symmetric(16.0, 14.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(if ui_en() {
+                                format!("Update to the latest version v{}?", release.version)
+                            } else {
+                                format!("是否更新到最新版本 v{}？", release.version)
+                            })
+                            .size(13.5)
+                            .color(theme::text()),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(if ui_en() {
+                            format!("Current v{current} → latest v{}", release.version)
+                        } else {
+                            format!("当前版本 v{current} → 最新版本 v{}", release.version)
+                        })
+                        .size(11.0)
+                        .color(theme::muted()),
+                    );
+                    if !release.name.trim().is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(&release.name)
+                                .size(11.0)
+                                .color(theme::text_dim()),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(i18n::tr(
+                                "将下载便携版更新包，校验 SHA-256 后替换当前 rs-shell.exe，完成后自动重启。当前对话与设置会保留。",
+                            ))
+                            .size(10.5)
+                            .color(theme::faint()),
+                        )
+                        .wrap(),
+                    );
+                });
+            modal_footer(ui, width, |ui| {
+                ui.horizontal(|ui| {
+                    let _ = widgets::kbd(ui, "Esc");
+                    ui.label(RichText::new(i18n::tr("否")).size(10.5).color(theme::faint()));
+                    ui.add_space(10.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::small_button(ui, i18n::tr("是"), Btn::Primary).clicked() {
+                            answer = Some(true);
+                        }
+                        if widgets::small_button(ui, i18n::tr("否"), Btn::Ghost).clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+            });
+        });
+        match answer {
+            Some(true) => self.start_update_download(release),
+            Some(false) => {
+                self.update_confirm = None;
+                self.update_state = UpdateUiState::Idle;
+                self.toast(i18n::tr("已取消更新"));
+            }
+            None => {}
+        }
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context) {
-        if self.settings.is_some() && self.pending_approvals.is_empty() && escape_pressed(ctx) {
+        if self.settings.is_some()
+            && self.pending_approvals.is_empty()
+            && self.update_confirm.is_none()
+            && escape_pressed(ctx)
+        {
             self.settings = None;
             self.reset_settings_transients();
             return;
@@ -13248,6 +14108,141 @@ impl App {
                                 );
                             });
                             ui.add_space(8.0);
+                            }
+                            if self.settings_section == SettingsSection::Update {
+                                widgets::section_header(
+                                    ui,
+                                    i18n::tr("版本与更新"),
+                                    i18n::tr("检查 GitHub 上的最新发布版本；有更新时可一键下载并自动重启"),
+                                );
+                                ui.add_space(9.0);
+                                form_row(ui, i18n::tr("当前版本"), label_width, |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "v{}",
+                                            rs_shell_core::update::current_version()
+                                        ))
+                                        .font(theme::mono_font(12.5))
+                                        .color(theme::text()),
+                                    );
+                                });
+                                ui.add_space(8.0);
+                                form_row(ui, i18n::tr("检查更新"), label_width, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let busy = matches!(
+                                            self.update_state,
+                                            UpdateUiState::Checking
+                                                | UpdateUiState::Downloading { .. }
+                                        );
+                                        let button_label = match self.update_state {
+                                            UpdateUiState::Checking => i18n::tr("检查中…"),
+                                            UpdateUiState::Downloading { .. } => {
+                                                i18n::tr("正在下载更新…")
+                                            }
+                                            _ => i18n::tr("检查更新"),
+                                        };
+                                        let mut start_clicked = false;
+                                        if widgets::small_button(ui, button_label, Btn::Accent)
+                                            .clicked()
+                                            && !busy
+                                        {
+                                            start_clicked = true;
+                                        }
+                                        ui.add_space(8.0);
+                                        let (status, color) = match &self.update_state {
+                                            UpdateUiState::Idle => (
+                                                i18n::tr(
+                                                    "点击「检查更新」获取 GitHub Releases 上的最新版本。",
+                                                )
+                                                .to_string(),
+                                                theme::faint(),
+                                            ),
+                                            UpdateUiState::Checking => (
+                                                i18n::tr("正在检查最新版本…").to_string(),
+                                                theme::muted(),
+                                            ),
+                                            UpdateUiState::UpToDate { current, latest } => {
+                                                if current == latest {
+                                                    (
+                                                        if ui_en() {
+                                                            format!(
+                                                                "You're on the latest version (v{current})."
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "已经是最新版本了（v{current}）。"
+                                                            )
+                                                        },
+                                                        theme::ok(),
+                                                    )
+                                                } else {
+                                                    (
+                                                        if ui_en() {
+                                                            format!(
+                                                                "v{current} is already up to date (latest GitHub release: v{latest})."
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "当前版本 v{current} 已是最新（GitHub 最新发布为 v{latest}）。"
+                                                            )
+                                                        },
+                                                        theme::ok(),
+                                                    )
+                                                }
+                                            }
+                                            UpdateUiState::Available { version } => (
+                                                if ui_en() {
+                                                    format!(
+                                                        "New version v{version} available."
+                                                    )
+                                                } else {
+                                                    format!("发现新版本 v{version}。")
+                                                },
+                                                theme::accent_text(),
+                                            ),
+                                            UpdateUiState::Downloading { version } => (
+                                                if ui_en() {
+                                                    format!(
+                                                        "Downloading and verifying v{version}; the app will restart automatically when done."
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "正在下载并校验 v{version}；完成后会自动替换并重启应用。"
+                                                    )
+                                                },
+                                                theme::accent_text(),
+                                            ),
+                                            UpdateUiState::Error(error) => (
+                                                error.clone(),
+                                                theme::danger(),
+                                            ),
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(status).size(11.0).color(color),
+                                            )
+                                            .wrap(),
+                                        );
+                                        if start_clicked {
+                                            self.start_update_check();
+                                        }
+                                    });
+                                });
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(label_width + 8.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(i18n::tr(
+                                                "更新包从 GitHub Releases 下载，并用发布附带的 SHA256SUMS.txt 校验 SHA-256；替换的是当前 rs-shell.exe，完成后自动重启。",
+                                            ))
+                                            .size(10.0)
+                                            .color(theme::faint()),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                                ui.add_space(8.0);
                             }
                             if let Some(note) = &draft.note {
                                 ui.label(RichText::new(note).size(10.5).color(theme::warn()));
@@ -16449,7 +17444,7 @@ impl App {
                     ("Enter", "发送输入框中的任务"),
                     ("Ctrl+Enter", "输入框中换行"),
                     ("发送 / 停止", "开始一轮任务 / 中断当前轮"),
-                    ("AI 面板右侧 »", "隐藏 AI 面板；顶部「AI」按钮可重新显示"),
+                    ("AI 面板右侧 »", "隐藏 AI 面板；顶部「AI 对话」按钮可重新显示"),
                     ("终端权限", "可选择禁止访问、仅查看、逐条审批或完全权限；完全权限会跳过逐条确认，但仍记入审批记录"),
                     (
                         "server_info 工具",
@@ -16901,6 +17896,7 @@ impl App {
             || self.palette_open
             || self.confirm_delete.is_some()
             || self.confirm_delete_folder.is_some()
+            || self.update_confirm.is_some()
             || !self.pending_approvals.is_empty()
             || self.tabs.iter().any(|tab| tab.files.editor_open())
     }
@@ -17316,17 +18312,63 @@ impl App {
                                         (None, Some(os)) => truncate_chars(os, 18),
                                         (None, None) => String::new(),
                                     };
-                                    ui.painter().text(
-                                        Pos2::new(name_left, rect.top() + 30.0),
-                                        Align2::LEFT_CENTER,
-                                        truncate_chars(&profile.endpoint(), 30),
-                                        theme::mono_font(9.8),
-                                        if is_active {
-                                            theme::muted()
-                                        } else {
-                                            theme::faint()
-                                        },
-                                    );
+                                    let endpoint_text =
+                                        truncate_chars(&profile.endpoint(), 30);
+                                    let endpoint_font = theme::mono_font(9.8);
+                                    let trailing_font = theme::body_font(9.5);
+                                    let endpoint_width = ui.fonts(|fonts| {
+                                        fonts
+                                            .layout_no_wrap(
+                                                endpoint_text.clone(),
+                                                endpoint_font.clone(),
+                                                theme::text(),
+                                            )
+                                            .size()
+                                            .x
+                                    });
+                                    let trailing_width = if trailing.is_empty() {
+                                        0.0
+                                    } else {
+                                        ui.fonts(|fonts| {
+                                            fonts
+                                                .layout_no_wrap(
+                                                    trailing.clone(),
+                                                    trailing_font.clone(),
+                                                    theme::muted(),
+                                                )
+                                                .size()
+                                                .x
+                                        })
+                                    };
+                                    let right_edge = rect.right() - 8.0;
+                                    // The endpoint and the latency / OS suffix share
+                                    // the second line. In the narrow host rail they
+                                    // collide unless the row has room for both plus
+                                    // a gap; drop the suffix rather than overlap.
+                                    let trailing_fits = trailing_width > 0.0
+                                        && name_left + endpoint_width + 10.0 + trailing_width
+                                            <= right_edge;
+                                    let endpoint_clip_right = if trailing_fits {
+                                        right_edge - trailing_width - 8.0
+                                    } else {
+                                        right_edge
+                                    };
+                                    ui.painter()
+                                        .with_clip_rect(Rect::from_min_max(
+                                            Pos2::new(name_left, rect.top() + 24.0),
+                                            Pos2::new(endpoint_clip_right, rect.bottom()),
+                                        ))
+                                        .text(
+                                            Pos2::new(name_left, rect.top() + 30.0),
+                                            Align2::LEFT_CENTER,
+                                            endpoint_text,
+                                            endpoint_font,
+                                            if is_active {
+                                                theme::muted()
+                                            } else {
+                                                theme::faint()
+                                            },
+                                        );
                                     ui.painter().text(
                                         Pos2::new(rect.right() - 8.0, rect.top() + 13.0),
                                         Align2::RIGHT_CENTER,
@@ -17338,24 +18380,26 @@ impl App {
                                             theme::faint()
                                         },
                                     );
-                                    ui.painter()
-                                        .with_clip_rect(Rect::from_min_max(
-                                            Pos2::new(name_left, rect.top() + 24.0),
-                                            Pos2::new(rect.right() - 8.0, rect.bottom()),
-                                        ))
-                                        .text(
-                                            Pos2::new(rect.right() - 8.0, rect.top() + 30.0),
-                                            Align2::RIGHT_CENTER,
-                                            trailing,
-                                            theme::body_font(9.5),
-                                            theme::muted(),
-                                        );
+                                    if trailing_fits {
+                                        ui.painter()
+                                            .with_clip_rect(Rect::from_min_max(
+                                                Pos2::new(name_left, rect.top() + 24.0),
+                                                Pos2::new(right_edge, rect.bottom()),
+                                            ))
+                                            .text(
+                                                Pos2::new(right_edge, rect.top() + 30.0),
+                                                Align2::RIGHT_CENTER,
+                                                trailing.clone(),
+                                                trailing_font,
+                                                theme::muted(),
+                                            );
+                                    }
                                     let last_connected = if profile.last_connected_at > 0 {
                                         relative_time(profile.last_connected_at, now)
                                     } else {
                                         i18n::tr("尚未连接").to_string()
                                     };
-                                    let response = response.on_hover_text(format!(
+                                    let mut tooltip = format!(
                                         "{}\n{}\n{} · {}\n{} · {}",
                                         profile.name,
                                         profile.endpoint(),
@@ -17363,7 +18407,12 @@ impl App {
                                         profile.group.replace('/', " / "),
                                         state_label,
                                         last_connected,
-                                    ));
+                                    );
+                                    if !trailing.is_empty() {
+                                        tooltip.push('\n');
+                                        tooltip.push_str(&trailing);
+                                    }
+                                    let response = response.on_hover_text(tooltip);
                                     if response.clicked() {
                                         let pointer_x = ui
                                             .ctx()
@@ -17587,6 +18636,8 @@ impl eframe::App for App {
         self.drain_events();
         self.drain_agent();
         self.poll_pending_exec();
+        self.poll_local_execs();
+        self.poll_update(ctx);
         self.poll_readonly_review();
         self.schedule_probe();
         if ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::K))
@@ -17664,6 +18715,8 @@ impl eframe::App for App {
             || self.readonly_reviewing
             || !self.pending_approvals.is_empty()
             || !self.pending_exec.is_empty()
+            || !self.pending_local_execs.is_empty()
+            || self.update_rx.is_some()
             || any_connected
             || self.settings_testing
             || self
@@ -21082,5 +22135,39 @@ mod server_info_tests {
             auto_title_candidate("New task", long).as_deref(),
             Some("abcdefghijklmnopqrstuvwxyz01…")
         );
+    }
+
+    #[test]
+    fn artifact_tracker_keeps_name_across_frames_and_parallel_calls() {
+        let mut pending = PendingArtifacts::default();
+        pending.start(
+            "call-1",
+            "write_artifact",
+            &json!({"name": "deploy-k8s-3master.md"}),
+        );
+        // ToolEnd arrives in a later frame; other tools may end in between.
+        pending.start("call-2", "terminal_execute", &json!({"command": "ls"}));
+        assert_eq!(pending.end("call-2", "terminal_execute", false), None);
+        assert_eq!(
+            pending.end("call-1", "write_artifact", false).as_deref(),
+            Some("deploy-k8s-3master.md")
+        );
+
+        // Two write_artifact calls in one model turn keep their own names.
+        pending.start("a", "write_artifact", &json!({"name": "one.md"}));
+        pending.start("b", "write_artifact", &json!({"name": "two.md"}));
+        assert_eq!(
+            pending.end("b", "write_artifact", false).as_deref(),
+            Some("two.md")
+        );
+        assert_eq!(
+            pending.end("a", "write_artifact", false).as_deref(),
+            Some("one.md")
+        );
+
+        // Failed writes do not produce an artifact; unknown ids are ignored.
+        pending.start("c", "write_artifact", &json!({"name": "three.md"}));
+        assert_eq!(pending.end("c", "write_artifact", true), None);
+        assert_eq!(pending.end("missing", "write_artifact", false), None);
     }
 }

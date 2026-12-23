@@ -8,7 +8,7 @@
 <p align="center"><b>纯 Rust 原生 SSH / SFTP 终端 · 原生可审计 AI Agent</b></p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.3.0-blue.svg" alt="version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.3.1-blue.svg" alt="version"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2021-orange.svg?logo=rust" alt="Rust"></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="license"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2F%20macOS%20Universal-lightgrey.svg" alt="platform">
@@ -81,5 +81,5 @@ cargo build --release -p rs-shell -j 1
 
 ## 文档与许可证
 
-- [更新日志](CHANGELOG.md) · [v1.3.0 发版说明](docs/release-notes-v1.3.0.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
+- [更新日志](CHANGELOG.md) · [v1.3.1 发版说明](docs/release-notes-v1.3.1.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
 - 许可证：[MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可，任选其一。

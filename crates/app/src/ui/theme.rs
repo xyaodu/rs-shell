@@ -365,7 +365,10 @@ pub mod control {
     pub const LEFT_RAIL_COLLAPSED: f32 = 48.0;
     pub const AI_DEFAULT: f32 = 360.0;
     pub const AI_MIN: f32 = 320.0;
-    pub const AI_MAX: f32 = 440.0;
+    /// Upper bound while dragging the conversation/composer column. Kept
+    /// generous (on a 1920px desktop it can reach 760px) while the panel
+    /// keeps the terminal at least `TERMINAL_MIN_WIDTH` wide.
+    pub const AI_MAX: f32 = 760.0;
     pub const AI_COLLAPSED: f32 = 36.0;
     pub const TERMINAL_MIN_WIDTH: f32 = 520.0;
     pub const TERMINAL_MIN_HEIGHT: f32 = 260.0;

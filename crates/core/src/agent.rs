@@ -23,6 +23,8 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -37,17 +39,18 @@ pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_TOOL_OUTPUT_CHARS: usize = 64 * 1024;
 
 /// Tools advertised to the model. Local file tools are read-only helpers plus
-/// `write_workspace_file` only when the user grants directory write permission;
-/// `write_artifact` writes Markdown reports into the app-owned artifact folder.
-/// Local shell execution tools (bash, powershell, edit, write) are deliberately
-/// absent; terminal_execute always goes through Rust-enforced per-command UI
-/// approval.
+/// `write_workspace_file` / `local_execute` only when the user grants directory
+/// write permission; `write_artifact` writes Markdown reports into the
+/// app-owned artifact folder. `local_execute` runs a PowerShell command on this
+/// computer; behavior is set by the directory permission: FullAccess runs it
+/// directly, WorkspaceWrite asks the UI for per-command approval.
 pub const AGENT_TOOLS: &str =
-    "read,ls,grep,find,write_artifact,write_workspace_file,server_info,terminal_read,terminal_list,terminal_execute,terminal_type,session_info";
+    "read,ls,grep,find,write_artifact,write_workspace_file,local_execute,server_info,terminal_read,terminal_list,terminal_execute,terminal_type,session_info";
 
 const LOCAL_TOOLS: [&str; 4] = ["read", "ls", "grep", "find"];
 const ARTIFACT_TOOL: &str = "write_artifact";
 const WORKSPACE_WRITE_TOOL: &str = "write_workspace_file";
+const LOCAL_EXECUTE_TOOL: &str = "local_execute";
 const REMOTE_TOOLS: [&str; 6] = [
     "server_info",
     "terminal_read",
@@ -174,6 +177,15 @@ pub enum AgentEvent {
         args: Value,
         reply: Sender<ToolReply>,
     },
+    /// A local-computer action requested by the model. The UI applies the
+    /// directory permission (FullAccess runs it directly; WorkspaceWrite asks
+    /// the user for approval per action) and answers with a normal ToolReply.
+    LocalAction {
+        id: String,
+        action: LocalActionKind,
+        args: Value,
+        reply: Sender<ToolReply>,
+    },
     ToolEnd {
         id: String,
         name: String,
@@ -184,6 +196,14 @@ pub enum AgentEvent {
         aborted: bool,
     },
     Error(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalActionKind {
+    /// `local_execute`: run a PowerShell command on this computer.
+    Execute,
+    /// `write_workspace_file`: write/overwrite a local text file.
+    WriteFile,
 }
 
 enum AgentCommand {
@@ -198,6 +218,10 @@ pub struct AgentSession {
     pub events: Receiver<AgentEvent>,
     commands: Sender<AgentCommand>,
     abort_tx: watch::Sender<bool>,
+    steer_tx: Sender<String>,
+    /// Set only by an explicit stop / shutdown. A steer sets `abort_tx` too,
+    /// to wake the model stream, but it must continue the same turn.
+    hard_abort: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -208,15 +232,29 @@ impl AgentSession {
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
         let (abort_tx, _) = watch::channel(false);
+        let (steer_tx, steer_rx) = crossbeam_channel::unbounded();
+        let hard_abort = Arc::new(AtomicBool::new(false));
         let worker_abort = abort_tx.clone();
+        let worker_hard_abort = Arc::clone(&hard_abort);
         let worker = std::thread::Builder::new()
             .name("rs-shell-agent".into())
-            .spawn(move || worker_main(config, cmd_rx, event_tx, worker_abort))
+            .spawn(move || {
+                worker_main(
+                    config,
+                    cmd_rx,
+                    event_tx,
+                    worker_abort,
+                    steer_rx,
+                    worker_hard_abort,
+                )
+            })
             .expect("spawn native agent thread");
         Self {
             events: event_rx,
             commands: cmd_tx,
             abort_tx,
+            steer_tx,
+            hard_abort,
             worker: Some(worker),
         }
     }
@@ -233,7 +271,25 @@ impl AgentSession {
     /// Ask the worker to stop at the next safe point (HTTP chunk, turn
     /// boundary, or while waiting for a tool reply).
     pub fn abort(&self) {
+        self.hard_abort.store(true, Ordering::SeqCst);
         let _ = self.abort_tx.send(true);
+    }
+
+    /// Deliver a user message into the running turn without ending it. The
+    /// worker drops the current model stream (or unfinished tool wait) and
+    /// then continues the same task with the message appended to the
+    /// conversation, so the model can course-correct and carry on.
+    pub fn steer(&self, message: &str) -> Result<()> {
+        if message.trim().is_empty() {
+            anyhow::bail!("插话内容不能为空");
+        }
+        self.steer_tx
+            .send(message.to_string())
+            .map_err(|_| anyhow::anyhow!("Agent 内核未运行"))?;
+        // Reuse the abort watch to wake any in-flight HTTP read; the worker
+        // checks `hard_abort` to tell a steer from a real stop.
+        let _ = self.abort_tx.send(true);
+        Ok(())
     }
 
     pub fn new_session(&self) {
@@ -248,6 +304,7 @@ impl AgentSession {
     }
 
     pub fn shutdown(&mut self) {
+        self.hard_abort.store(true, Ordering::SeqCst);
         let _ = self.abort_tx.send(true);
         let _ = self.commands.send(AgentCommand::Shutdown);
         if let Some(worker) = self.worker.take() {
@@ -267,6 +324,8 @@ fn worker_main(
     commands: Receiver<AgentCommand>,
     events: Sender<AgentEvent>,
     abort_tx: watch::Sender<bool>,
+    steer_rx: Receiver<String>,
+    hard_abort: Arc<AtomicBool>,
 ) {
     let _ = std::fs::create_dir_all(&config.work_dir);
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -296,6 +355,8 @@ fn worker_main(
                     prompt,
                     &events,
                     &abort_tx,
+                    &steer_rx,
+                    &hard_abort,
                 ));
             }
             AgentCommand::NewSession => {
@@ -313,9 +374,17 @@ async fn run_prompt(
     prompt: String,
     events: &Sender<AgentEvent>,
     abort_tx: &watch::Sender<bool>,
+    steer_rx: &Receiver<String>,
+    hard_abort: &AtomicBool,
 ) {
+    hard_abort.store(false, Ordering::SeqCst);
     let _ = abort_tx.send_replace(false);
     let mut abort = abort_tx.subscribe();
+    // A steer that raced the end of the previous turn is delivered before the
+    // new prompt, matching the order the user saw in the transcript.
+    for message in pending_steers(steer_rx) {
+        messages.push(steer_user_message(&message));
+    }
     let expanded = expand_skill_prompt(&prompt, config);
     messages.push(json!({ "role": "user", "content": expanded }));
     let _ = events.send(AgentEvent::AgentStart);
@@ -324,9 +393,16 @@ async fn run_prompt(
     let mut reached_limit = false;
     for round in 0..MAX_TOOL_ROUNDS {
         if *abort.borrow() {
-            aborted = true;
-            break;
+            if !hard_abort.load(Ordering::SeqCst) && apply_steers(steer_rx, messages) {
+                let _ = abort_tx.send_replace(false);
+            } else {
+                aborted = true;
+                break;
+            }
         }
+        // Steer messages whose wake flag was already cleared still belong to
+        // the running task; pick them up at the round boundary too.
+        apply_steers(steer_rx, messages);
         if messages.len() > 2 && should_compact_context(messages, config) {
             let before_tokens = estimate_context_tokens(messages, config);
             let _ = events.send(AgentEvent::ContextCompactionStarted {
@@ -342,6 +418,16 @@ async fn run_prompt(
                     });
                 }
                 Err(TurnError::Aborted) => {
+                    if !hard_abort.load(Ordering::SeqCst)
+                        && apply_steers(steer_rx, messages)
+                    {
+                        let _ = events.send(AgentEvent::ContextCompactionFailed {
+                            before_tokens,
+                            message: "用户插话".into(),
+                        });
+                        let _ = abort_tx.send_replace(false);
+                        continue;
+                    }
                     let _ = events.send(AgentEvent::ContextCompactionFailed {
                         before_tokens,
                         message: "用户已停止".into(),
@@ -364,6 +450,15 @@ async fn run_prompt(
         let turn = match stream_turn(config, http, messages, events, &mut abort).await {
             Ok(turn) => turn,
             Err(TurnError::Aborted) => {
+                if !hard_abort.load(Ordering::SeqCst)
+                    && apply_steers(steer_rx, messages)
+                {
+                    // Close the partially streamed bubble; the next round
+                    // answers the steer message in the same task.
+                    let _ = events.send(AgentEvent::AssistantEnd { text: String::new() });
+                    let _ = abort_tx.send_replace(false);
+                    continue;
+                }
                 aborted = true;
                 break;
             }
@@ -396,13 +491,17 @@ async fn run_prompt(
             break;
         }
 
-        let mut tool_aborted = false;
+        let mut abort_tool = false;
+        let mut steer_interrupted = false;
         let mut replies: Vec<Option<ToolReply>> = turn.tool_calls.iter().map(|_| None).collect();
         let mut waiting: Vec<(usize, crossbeam_channel::Receiver<ToolReply>)> = Vec::new();
         for (index, call) in turn.tool_calls.iter().enumerate() {
             if *abort.borrow() {
-                aborted = true;
-                tool_aborted = true;
+                if hard_abort.load(Ordering::SeqCst) {
+                    abort_tool = true;
+                } else {
+                    steer_interrupted = true;
+                }
                 break;
             }
             let args = parse_tool_arguments(&call.arguments);
@@ -415,8 +514,29 @@ async fn run_prompt(
                 replies[index] = Some(execute_local_tool(&call.name, &args, config));
             } else if call.name == ARTIFACT_TOOL {
                 replies[index] = Some(write_artifact_tool(&args, config));
-            } else if call.name == WORKSPACE_WRITE_TOOL {
-                replies[index] = Some(write_workspace_file_tool(&args, config));
+            } else if call.name == WORKSPACE_WRITE_TOOL || call.name == LOCAL_EXECUTE_TOOL {
+                // Local writes and local commands are gated by the host's
+                // directory permission: the UI either runs them (FullAccess)
+                // or asks the user first (WorkspaceWrite).
+                let action = if call.name == WORKSPACE_WRITE_TOOL {
+                    LocalActionKind::WriteFile
+                } else {
+                    LocalActionKind::Execute
+                };
+                let (reply_tx, reply_rx) = crossbeam_channel::unbounded();
+                if events
+                    .send(AgentEvent::LocalAction {
+                        id: call.id.clone(),
+                        action,
+                        args,
+                        reply: reply_tx,
+                    })
+                    .is_err()
+                {
+                    replies[index] = Some(ToolReply::err("界面已关闭，无法执行本机操作"));
+                } else {
+                    waiting.push((index, reply_rx));
+                }
             } else if REMOTE_TOOLS.contains(&call.name.as_str()) {
                 let (reply_tx, reply_rx) = crossbeam_channel::unbounded();
                 if events
@@ -443,7 +563,11 @@ async fn run_prompt(
         let mut remaining = waiting.len();
         while remaining > 0 {
             if *abort.borrow() {
-                aborted = true;
+                if hard_abort.load(Ordering::SeqCst) {
+                    abort_tool = true;
+                } else {
+                    steer_interrupted = true;
+                }
                 break;
             }
             let mut progressed = false;
@@ -473,7 +597,11 @@ async fn run_prompt(
         for (index, call) in turn.tool_calls.iter().enumerate() {
             let reply = replies[index].take().unwrap_or_else(|| {
                 some_unresolved = true;
-                ToolReply::err("已停止：该工具请求未完成")
+                ToolReply::err(if steer_interrupted {
+                    "用户插话：该工具请求未完成"
+                } else {
+                    "已停止：该工具请求未完成"
+                })
             });
             let _ = events.send(AgentEvent::ToolEnd {
                 id: call.id.clone(),
@@ -483,17 +611,33 @@ async fn run_prompt(
             });
             messages.push(tool_message(&call.id, &reply.output));
         }
+        if abort_tool {
+            aborted = true;
+            break;
+        }
+        if steer_interrupted {
+            // The unfinished tool calls were answered with an error above.
+            // Hand the steering message to the model and keep going in the
+            // same turn instead of settling as stopped.
+            if !hard_abort.load(Ordering::SeqCst) && apply_steers(steer_rx, messages) {
+                let _ = abort_tx.send_replace(false);
+                continue;
+            }
+            aborted = true;
+            break;
+        }
         if some_unresolved {
             aborted = true;
-            tool_aborted = true;
-        }
-        if tool_aborted {
             break;
         }
         if round + 1 == MAX_TOOL_ROUNDS {
             reached_limit = true;
         }
         if *abort.borrow() {
+            if !hard_abort.load(Ordering::SeqCst) && apply_steers(steer_rx, messages) {
+                let _ = abort_tx.send_replace(false);
+                continue;
+            }
             aborted = true;
             break;
         }
@@ -505,6 +649,31 @@ async fn run_prompt(
         )));
     }
     let _ = events.send(AgentEvent::AgentSettled { aborted });
+}
+
+/// A mid-task message from the user. The prefix tells the model this is a
+/// steering instruction for the running task, not a fresh request.
+fn steer_user_message(message: &str) -> Value {
+    json!({
+        "role": "user",
+        "content": format!(
+            "【用户在任务进行中插话，请据此调整并继续当前任务，不要重新开始】\n{message}"
+        ),
+    })
+}
+
+fn pending_steers(steer_rx: &Receiver<String>) -> Vec<String> {
+    std::iter::from_fn(|| steer_rx.try_recv().ok()).collect()
+}
+
+/// Append any steering messages that arrived while the turn was running.
+/// Returns true when at least one was delivered.
+fn apply_steers(steer_rx: &Receiver<String>, messages: &mut Vec<Value>) -> bool {
+    let pending = pending_steers(steer_rx);
+    for message in &pending {
+        messages.push(steer_user_message(message));
+    }
+    !pending.is_empty()
 }
 
 fn assistant_message(turn: &ModelTurn, include_reasoning: bool) -> Value {
@@ -1421,6 +1590,25 @@ fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "local_execute",
+                "description": "在当前这台电脑上运行一条 PowerShell 命令并返回输出（不是远端 SSH 终端）。仅在目录权限为「工作区内修改」或「完全权限」时可用：工作区内修改下每次执行都会弹审批，命令以当前会话工作目录为启动目录，只能对该目录内的文件做修改，不要 cd 到目录外；完全权限下可直接执行任何本机命令。不要启动需要交互输入、分页器或常驻不退出的程序；输出被采集后返回。审批会展示 reason/purpose/effect/expected，必须用中文具体填写。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "要执行的 PowerShell 命令（单条，非交互）" },
+                        "reason": { "type": "string", "description": "为什么需要在当前电脑上执行，结合任务目标说明" },
+                        "purpose": { "type": "string", "description": "用中文解析这条命令具体要做什么" },
+                        "effect": { "type": "string", "description": "执行后会改变什么；只读检查要明确写「只读检查，不修改」" },
+                        "expected": { "type": "string", "description": "预期的关键输出、退出码或成功判据" }
+                    },
+                    "required": ["command", "reason", "purpose", "effect", "expected"],
+                    "additionalProperties": false
+                }
+            }
+        }),
     ]
 }
 
@@ -1428,7 +1616,8 @@ fn tool_definitions_for(config: &AgentConfig) -> Vec<Value> {
     let mut tools = tool_definitions();
     if !(config.directory_write || config.directory_full_access) {
         tools.retain(|tool| {
-            tool.pointer("/function/name").and_then(Value::as_str) != Some(WORKSPACE_WRITE_TOOL)
+            let name = tool.pointer("/function/name").and_then(Value::as_str);
+            name != Some(WORKSPACE_WRITE_TOOL) && name != Some(LOCAL_EXECUTE_TOOL)
         });
     }
     tools
@@ -1562,15 +1751,21 @@ fn write_artifact_tool(args: &Value, config: &AgentConfig) -> ToolReply {
 /// Write/overwrite a UTF-8 text file. The allowed path range follows the
 /// host-selected directory permission: WorkspaceWrite is confined to work_dir;
 /// FullAccess allows absolute paths / any path the OS user can write.
+#[cfg(test)]
 fn write_workspace_file_tool(args: &Value, config: &AgentConfig) -> ToolReply {
-    if let Some(reply) = args_invalid(args) {
-        return reply;
-    }
-    let full_access = config.directory_full_access;
-    if !config.directory_write && !full_access {
+    if !config.directory_write && !config.directory_full_access {
         return ToolReply::err(
             "目录权限为「仅可查看」：没有 write_workspace_file 权限。用户可在对话框底栏的目录权限菜单中切换为「工作区内修改」或「完全权限」。",
         );
+    }
+    write_local_file(args, &config.work_dir, config.directory_full_access)
+}
+
+/// Shared implementation for `write_workspace_file`. The worker uses it for
+/// FullAccess; the UI calls it after the user approves a WorkspaceWrite.
+pub fn write_local_file(args: &Value, work_dir: &Path, full_access: bool) -> ToolReply {
+    if let Some(reply) = args_invalid(args) {
+        return reply;
     }
     let Some(raw_path) = arg_str(args, "path") else {
         return ToolReply::err("write_workspace_file 需要 path 参数");
@@ -1590,7 +1785,7 @@ fn write_workspace_file_tool(args: &Value, config: &AgentConfig) -> ToolReply {
         let candidate = if input.is_absolute() {
             input.to_path_buf()
         } else {
-            config.work_dir.join(input)
+            work_dir.join(input)
         };
         if let Ok(metadata) = std::fs::metadata(&candidate) {
             if metadata.is_dir() {
@@ -1630,7 +1825,7 @@ fn write_workspace_file_tool(args: &Value, config: &AgentConfig) -> ToolReply {
     if relative.file_name().is_none() {
         return ToolReply::err("path 必须指向一个文件");
     }
-    let Ok(root) = config.work_dir.canonicalize() else {
+    let Ok(root) = work_dir.canonicalize() else {
         return ToolReply::err("当前工作目录不存在或不可访问，无法写入");
     };
     let candidate = root.join(relative);
@@ -1679,6 +1874,77 @@ fn write_workspace_file_tool(args: &Value, config: &AgentConfig) -> ToolReply {
         content.lines().count(),
         content.len()
     ))
+}
+
+/// Run one non-interactive PowerShell command on this computer and capture its
+/// output. The caller owns the permission policy (FullAccess runs directly,
+/// WorkspaceWrite only after the user approves); this function only executes.
+pub fn run_local_command(command: &str, work_dir: &Path) -> ToolReply {
+    const MAX_CHARS: usize = 24_000;
+    let mut cmd;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        // Windows PowerShell 5.1 writes to the console code page by default;
+        // force UTF-8 so Chinese output survives the capture. CREATE_NO_WINDOW
+        // keeps a GUI-launched rs-shell from flashing a console window.
+        let wrapped = format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; {command}"
+        );
+        cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &wrapped,
+        ]);
+        cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    {
+        use std::process::Command;
+        cmd = Command::new("sh");
+        cmd.arg("-c").arg(command);
+    }
+    cmd.current_dir(work_dir);
+    match cmd.output() {
+        Ok(output) => {
+            let mut text = String::new();
+            text.push_str(String::from_utf8_lossy(&output.stdout).trim_end());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !stderr.trim().is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str("[stderr]\n");
+                text.push_str(stderr.trim_end());
+            }
+            if text.chars().count() > MAX_CHARS {
+                text = text.chars().take(MAX_CHARS).collect::<String>();
+                text.push_str("\n…（输出过长，已截断）");
+            }
+            let code = output.status.code();
+            let header = match code {
+                Some(code) => format!("本机 PowerShell 命令执行完成（exit code {code}）。"),
+                None => "本机 PowerShell 命令已结束（无退出码）。".to_string(),
+            };
+            let body = if text.trim().is_empty() {
+                format!("{header}\n（无输出）")
+            } else {
+                format!("{header}\n{text}")
+            };
+            if output.status.success() {
+                ToolReply::ok(body)
+            } else {
+                ToolReply::err(body)
+            }
+        }
+        Err(error) => ToolReply::err(format!("无法启动本机 PowerShell：{error}")),
+    }
 }
 
 fn args_invalid(args: &Value) -> Option<ToolReply> {
@@ -1983,11 +2249,11 @@ pub fn system_prompt(config: &AgentConfig) -> String {
         "#,
     );
     prompt.push_str(if config.directory_full_access {
-        "\n- 目录权限：完全权限（用户显式开启）。read/ls/grep/find 可读取当前 OS 用户可访问的本机路径；`write_workspace_file` 可写入/覆盖绝对路径或当前工作目录相对路径下当前 OS 用户有权限写的 UTF-8 文件（≤512KB，目录不存在会创建）。不要越出当前 OS 账号有权限的范围，不得声称拥有管理员/root 权限；写入系统文件前先说明影响。此权限不改变终端权限，终端仍需按当前终端权限规则执行。\n"
+        "\n- 目录权限：完全权限（用户显式开启）。read/ls/grep/find 可读取当前 OS 用户可访问的本机路径；`write_workspace_file` 可写入/覆盖绝对路径或当前工作目录相对路径下当前 OS 用户有权限写的 UTF-8 文件（≤512KB，目录不存在会创建）；`local_execute` 可在当前这台电脑上直接用 PowerShell 执行本机命令（无需逐条审批，当前目录为会话工作目录）。这是对整台电脑的操作权限：先确认再动手，不要越出当前 OS 账号有权限的范围，不得声称拥有管理员/root 权限；写入系统文件或执行高风险命令前先说明影响。此权限不改变远端终端权限，SSH 终端仍需按当前终端权限规则执行。\n"
     } else if config.directory_write {
-        "\n- 目录权限：工作区内修改。可调用 `write_workspace_file` 仅在当前工作目录内写入或覆盖文本文件（相对路径；禁止绝对路径、../ 或符号链接逃逸）。此权限不等于可以写工作目录之外，也不授予终端执行权。\n"
+        "\n- 目录权限：工作区内修改。`write_workspace_file` 仅可在当前工作目录内写入或覆盖文本文件（相对路径；禁止绝对路径、../ 或符号链接逃逸）；`local_execute` 可以当前工作目录为启动目录运行本机 PowerShell 命令，但只能修改该目录内的文件，不要 cd 到目录外或访问其他路径。这两种操作每一次都会弹窗请用户逐条审批，获批后才执行。此权限不等于可以操作工作目录之外，也不授予远端终端执行权。\n"
     } else {
-        "\n- 目录权限：仅可查看。本地文件只能 read/ls/grep/find，并用 write_artifact 写产出文档；`write_workspace_file` 不可用，不要声称已修改本地文件。\n"
+        "\n- 目录权限：仅可查看。本地文件只能 read/ls/grep/find，并用 write_artifact 写产出文档；`write_workspace_file` 与 `local_execute` 不可用，不要声称已修改本地文件或执行了本机命令。\n"
     });
     if !config.skills.is_empty() {
         prompt.push_str("\n## 可用技能\n");
@@ -2431,7 +2697,7 @@ mod tests {
     }
 
     #[test]
-    fn advertised_tools_exclude_local_execution() {
+    fn advertised_local_tools_follow_directory_permission() {
         for forbidden in ["bash", "powershell", "edit", "write"] {
             assert!(
                 !AGENT_TOOLS.split(',').any(|tool| tool == forbidden),
@@ -2441,6 +2707,25 @@ mod tests {
         for required in LOCAL_TOOLS.iter().chain(REMOTE_TOOLS.iter()) {
             assert!(AGENT_TOOLS.split(',').any(|tool| tool == *required));
         }
+        assert!(AGENT_TOOLS.split(',').any(|tool| tool == LOCAL_EXECUTE_TOOL));
+        let root = temp_dir("advertised");
+        let mut config = test_config(&root, "http://127.0.0.1:1/v1".into());
+        let has = |cfg: &AgentConfig, wanted: &str| {
+            tool_definitions_for(cfg).iter().any(|tool| {
+                tool.pointer("/function/name").and_then(Value::as_str) == Some(wanted)
+            })
+        };
+        // Read-only hides both local-write tools.
+        assert!(!has(&config, LOCAL_EXECUTE_TOOL));
+        assert!(!has(&config, WORKSPACE_WRITE_TOOL));
+        // The next tier (WorkspaceWrite) and FullAccess advertise both.
+        config.directory_write = true;
+        assert!(has(&config, LOCAL_EXECUTE_TOOL));
+        assert!(has(&config, WORKSPACE_WRITE_TOOL));
+        config.directory_write = false;
+        config.directory_full_access = true;
+        assert!(has(&config, LOCAL_EXECUTE_TOOL));
+        assert!(has(&config, WORKSPACE_WRITE_TOOL));
     }
 
     #[test]
@@ -2853,6 +3138,8 @@ mod tests {
         let before = estimate_context_tokens(&messages, &config);
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
         let (abort_tx, _) = watch::channel(false);
+        let (_steer_tx, steer_rx) = crossbeam_channel::unbounded::<String>();
+        let hard_abort = AtomicBool::new(false);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2865,6 +3152,8 @@ mod tests {
             "继续执行".into(),
             &event_tx,
             &abort_tx,
+            &steer_rx,
+            &hard_abort,
         ));
         let events: Vec<_> = event_rx.try_iter().collect();
         assert!(events.iter().any(|event| {
@@ -3045,6 +3334,146 @@ mod tests {
     }
 
     #[test]
+    fn steering_reaches_the_model_and_continues_the_same_turn() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (request_tx, request_rx) = mpsc::channel::<String>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                for index in 0..2 {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut buffer = vec![0u8; 64 * 1024];
+                    let mut request = Vec::new();
+                    loop {
+                        let read = tokio::io::AsyncReadExt::read(&mut socket, &mut buffer)
+                            .await
+                            .unwrap_or(0);
+                        if read == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                        if let Some(position) =
+                            request.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let head =
+                                String::from_utf8_lossy(&request[..position]).to_lowercase();
+                            let content_length = head
+                                .lines()
+                                .find_map(|line| line.strip_prefix("content-length:"))
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if request.len() >= position + 4 + content_length {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = request_tx.send(String::from_utf8_lossy(&request).to_string());
+                    if index == 0 {
+                        // Stream one delta, then hold the response open until
+                        // the test has sent its steer. The worker must wake on
+                        // the steer and drop this request instead of settling.
+                        let first = "data: {\"choices\":[{\"delta\":{\"content\":\"第一步完成，\"}}]}\n\n";
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n{first}"
+                        );
+                        tokio::io::AsyncWriteExt::write_all(&mut socket, head.as_bytes())
+                            .await
+                            .unwrap();
+                        tokio::io::AsyncWriteExt::flush(&mut socket).await.unwrap();
+                        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                        drop(socket);
+                    } else {
+                        let final_sse = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"已按插话继续完成。\"}}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            final_sse.len(),
+                            final_sse
+                        );
+                        tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes())
+                            .await
+                            .unwrap();
+                        tokio::io::AsyncWriteExt::shutdown(&mut socket).await.unwrap();
+                    }
+                }
+            });
+        });
+
+        let root = temp_dir("steer");
+        let config = test_config(&root, format!("http://{addr}/v1"));
+        let session = AgentSession::spawn(config);
+        session.prompt("开始处理任务").unwrap();
+
+        let mut saw_partial = false;
+        let mut all_text = String::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !saw_partial {
+            match session.events.recv_timeout(Duration::from_millis(200)) {
+                Ok(AgentEvent::TextDelta(delta)) => {
+                    if delta.contains("第一步") {
+                        saw_partial = true;
+                    }
+                    all_text.push_str(&delta);
+                }
+                Ok(AgentEvent::Error(message)) => panic!("agent error: {message}"),
+                Ok(_) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(saw_partial, "fixture must deliver the first partial delta");
+        session.steer("先停止第一步，改为先执行第二步").unwrap();
+        let _ = release_tx.send(());
+
+        let mut settled = None;
+        while Instant::now() < deadline {
+            match session.events.recv_timeout(Duration::from_millis(300)) {
+                Ok(AgentEvent::TextDelta(delta)) => all_text.push_str(&delta),
+                Ok(AgentEvent::AgentSettled { aborted }) => {
+                    settled = Some(aborted);
+                    break;
+                }
+                Ok(AgentEvent::Error(message)) => panic!("agent error: {message}"),
+                Ok(_) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert_eq!(
+            settled,
+            Some(false),
+            "steering must continue the same turn instead of settling as stopped"
+        );
+        assert!(all_text.contains("第一步完成"), "{all_text}");
+        assert!(all_text.contains("已按插话继续完成"), "{all_text}");
+        drop(session);
+
+        let first = request_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = request_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(first.contains("开始处理任务"));
+        assert!(second.contains("开始处理任务"));
+        assert!(
+            second.contains("先停止第一步，改为先执行第二步"),
+            "the steer message must reach the model: {second}"
+        );
+        assert!(
+            second.contains("插话"),
+            "the injected message must say it is a mid-task instruction"
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn native_agent_loop_calls_ui_tool_and_returns_final_text() {
         let tool_call = concat!(
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"terminal_execute\",\"arguments\":\"{\\\"command\\\":\\\"echo hi\\\",\\\"reason\\\":\\\"check\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
@@ -3112,6 +3541,82 @@ mod tests {
         assert!(second.contains("\"role\":\"tool\""));
         assert!(second.contains("hi\\n[exit code 0]"));
         server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_execute_is_routed_to_the_ui_with_its_args() {
+        let tool_call = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_local\",\"type\":\"function\",\"function\":{\"name\":\"local_execute\",\"arguments\":\"{\\\"command\\\":\\\"Write-Output hi\\\",\\\"reason\\\":\\\"r\\\",\\\"purpose\\\":\\\"p\\\",\\\"effect\\\":\\\"e\\\",\\\"expected\\\":\\\"x\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let final_text = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"本机命令完成\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let root = temp_dir("local-routing");
+        let (base_url, _requests, server) =
+            start_mock_server(vec![tool_call.into(), final_text.into()]);
+        let config = test_config(&root, base_url);
+        let session = AgentSession::spawn(config);
+        session.prompt("检查本机").unwrap();
+
+        let mut saw_local = false;
+        let mut saw_tool_end = false;
+        let mut settled = None;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            match session.events.recv_timeout(Duration::from_millis(500)) {
+                Ok(AgentEvent::LocalAction {
+                    id,
+                    action,
+                    args,
+                    reply,
+                }) => {
+                    assert_eq!(id, "call_local");
+                    assert_eq!(action, LocalActionKind::Execute);
+                    assert_eq!(args["command"], "Write-Output hi");
+                    saw_local = true;
+                    reply.send(ToolReply::ok("本机输出 hi")).unwrap();
+                }
+                Ok(AgentEvent::ToolEnd {
+                    name,
+                    output,
+                    is_error,
+                    ..
+                }) => {
+                    assert_eq!(name, LOCAL_EXECUTE_TOOL);
+                    assert_eq!(output, "本机输出 hi");
+                    assert!(!is_error);
+                    saw_tool_end = true;
+                }
+                Ok(AgentEvent::AgentSettled { aborted }) => {
+                    settled = Some(aborted);
+                    break;
+                }
+                Ok(AgentEvent::Error(message)) => panic!("agent error: {message}"),
+                Ok(_) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(saw_local, "local_execute must be routed to the UI");
+        assert!(saw_tool_end);
+        assert_eq!(settled, Some(false));
+        drop(session);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_local_command_captures_utf8_powershell_output() {
+        let root = temp_dir("local-exec");
+        std::fs::create_dir_all(&root).unwrap();
+        let reply = run_local_command("Write-Output 'hello-local'; Write-Output '第二行'", &root);
+        assert!(!reply.is_error, "{}", reply.output);
+        assert!(reply.output.contains("hello-local"), "{}", reply.output);
+        assert!(reply.output.contains("第二行"), "{}", reply.output);
         let _ = std::fs::remove_dir_all(&root);
     }
 
