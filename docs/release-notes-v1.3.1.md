@@ -61,14 +61,11 @@
 ## 验证说明
 
 - 自动化：`cargo test --workspace -j 1` 为 **193 passed / 0 failed / 2 ignored**（忽略项为需要网络或英文界面渲染的审计测试，均已单独运行通过）；`cargo check --workspace --all-targets` 通过。
-- 更新链路：在 v1.3.0 的实际运行程序里检查 GitHub 最新发布 v1.3.1 → 发现新版本 → 确认更新 → 下载便携包并校验 SHA-256 → 替换 `rs-shell.exe` → 自动重启为 v1.3.1；重启后再次检查显示已是最新版本。（详见下方验证记录。）
-- 本版本由 `main` 上的 `v1.3.1` 标签触发 GitHub Actions：Windows x64（标准包与 `-cloud` 包）在 `windows-latest` 上构建；macOS Universal 在 `macos-15-intel` 上编译 arm64 与 x86_64、运行测试并通过 `lipo` 合成。**macOS 安装包尚未在实体 Mac 上做人工界面走查**。
-- 安装包完整性见 Release 资产 `SHA256SUMS.txt`。
-
-### 验证记录（v1.3.1）
-
-- 检查更新（无更新）：当前 v1.3.1 对照 GitHub 最新发布 v1.3.1，显示「已经是最新版本了」。
-- 检查更新（有更新）：从 v1.3.0 运行程序对照最新发布 v1.3.1，正确弹出更新确认；选择「是」后完成下载、SHA-256 校验、替换与自动重启，重启后程序版本为 v1.3.1。
+- 版本检查：以 v1.3.0 对照 GitHub 最新发布 v1.3.1 得到“有更新”，选中 `rs-shell-v1.3.1-windows-x64-portable.zip` 与 `SHA256SUMS.txt`；以 v1.3.1 对照同一发布得到“已是最新”。在本地插桩构建（v1.3.0 代码路径）的「设置 → 版本与更新」中实际点击「检查更新」，核对了请求、状态与按钮布局，并验证了无更新分支的显示逻辑。
+- 更新链路：用与发布版相同的 `update` 模块（当前版本按 v1.3.0 比较）走通真实流程：检查到 v1.3.1 → 下载 Windows 便携包 → 用 `SHA256SUMS.txt` 校验 SHA-256 → 解压并写入 `rs-shell.exe.new` → 旧进程退出后由 PowerShell 助手替换桌面的 `rs-shell.exe` 并自动启动。更新后的 exe SHA-256 `d4fabc874e16a625cee785728686411d17e4523bff277216a2ee4cab58779c98` 与 Release 便携包内的 `rs-shell.exe` 完全一致，`.new` 已清理，新进程从 `rs-shell.exe` 启动；随后版本检查返回 `CURRENT=1.3.1 LATEST=1.3.1 HAS_UPDATE=false`。
+- 限制：桌面截图通道受限，**“发现新版本”确认弹窗的鼠标点击路径未做人工界面走查**（对应状态机分支与按钮由代码审查及版本检查覆盖）；**macOS 安装包尚未在实体 Mac 上做人工界面走查**。
+- 发布资产：Windows 便携包、`-cloud` 包与 macOS zip 已下载并复算 SHA-256，与 `SHA256SUMS.txt` 一致；macOS DMG 因下载源 TLS 超时未能在本机复算（哈希由 Release 工作流生成）。
+- 本版本由 `main` 上的 `v1.3.1` 标签触发 GitHub Actions：Windows x64（标准包与 `-cloud` 包）在 `windows-latest` 上构建；macOS Universal 在 `macos-15-intel` 上编译 arm64 与 x86_64、运行测试并通过 `lipo` 合成。
 
 ## 文档
 
