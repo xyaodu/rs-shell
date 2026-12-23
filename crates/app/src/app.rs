@@ -5004,6 +5004,23 @@ impl App {
                                     toggle_theme = true;
                                 }
                                 ui.add_space(4.0);
+                                if !self.show_ai {
+                                    // Closing the panel must never leave the
+                                    // conversation unreachable. The old top-bar
+                                    // AI shortcut was retired, so bring back a
+                                    // visible way to reopen it while hidden.
+                                    if widgets::small_button(ui, i18n::tr("AI 对话"), Btn::Accent)
+                                        .on_hover_text(i18n::tr(
+                                            "打开被隐藏的 AI 对话面板（也可在「视图 → AI 面板」或 Ctrl+K 中打开）",
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.show_ai = true;
+                                        self.cfg.ui.show_ai_panel = true;
+                                        self.save_config();
+                                    }
+                                    ui.add_space(4.0);
+                                }
                             } else {
                             let light = matches!(self.cfg.ui.theme, config::ThemeMode::Light);
                             if widgets::small_button(
@@ -8969,18 +8986,31 @@ impl App {
         let mut actions = Vec::new();
         const AI_GUTTER: f32 = 8.0;
         let compact_layout = ctx.screen_rect().width() < 1440.0;
+        let artifacts_reserve = if self.show_artifacts {
+            self.cfg.ui.artifacts_panel_width.clamp(220.0, 520.0)
+        } else {
+            0.0
+        };
+        // Let the conversation column grow well past the old 440px cap on a
+        // wide window, but never by squeezing the terminal below its minimum
+        // width (nor the persisted artifact column).
+        let agent_room = (ctx.screen_rect().width()
+            - self.shell_left_width.max(224.0)
+            - theme::control::TERMINAL_MIN_WIDTH
+            - artifacts_reserve)
+            .max(theme::control::AI_MIN);
+        let max_width = if compact_layout {
+            theme::control::AI_MIN
+        } else {
+            theme::control::AI_MAX.min(agent_room)
+        };
         let target_width = if compact_layout {
             theme::control::AI_MIN
         } else {
             self.cfg
                 .ui
                 .ai_panel_width
-                .clamp(theme::control::AI_MIN, theme::control::AI_MAX)
-        };
-        let max_width = if compact_layout {
-            theme::control::AI_MIN
-        } else {
-            theme::control::AI_MAX
+                .clamp(theme::control::AI_MIN, max_width)
         };
         egui::SidePanel::right("ai_panel")
             .resizable(true)
@@ -9947,22 +9977,43 @@ impl App {
                     self.ai.references.clear();
                 }
             }
-            AiAction::Interrupt => {
-                // The interrupting message is already at the front of the
-                // queue. Stop the running turn; the queued prompt is sent as
-                // soon as the worker reports AgentSettled.
-                if let Some(agent) = &self.agent {
-                    agent.abort();
+            AiAction::Steer(prompt, references) => {
+                if !self.ai.busy {
+                    // The turn settled between drawing the composer and
+                    // handling this action; deliver it as the next prompt.
+                    self.submit_prompt_now(prompt, references);
+                } else {
+                    let effective = Self::agent_prompt_with_references(&prompt, &references);
+                    let result = match &self.agent {
+                        Some(agent) => agent.steer(&effective),
+                        None => Err(anyhow::anyhow!("Agent 未就绪")),
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.ai.push_user_with_references(prompt, references);
+                            self.sync_active_session();
+                            self.save_sessions();
+                        }
+                        Err(error) => {
+                            self.toast(if ui_en() {
+                                format!("Failed to steer the running turn: {error}")
+                            } else {
+                                format!("插话失败：{error}")
+                            });
+                        }
+                    }
+                    // Stop the current tool wait/approvals. The worker keeps the
+                    // turn alive and continues it with the steer message, so this
+                    // is not a stop.
+                    self.deny_all_approvals(
+                        i18n::tr("用户插话：当前回合的待审批请求已取消"),
+                        ToolApproval::Cancelled,
+                    );
+                    self.cancel_pending_exec(i18n::tr("用户插话：当前回合的终端执行已取消"));
+                    self.cancel_pending_system_info(i18n::tr(
+                        "用户插话：当前回合的服务器信息请求已取消",
+                    ));
                 }
-                self.ai.status_line = Some(i18n::tr("正在停止当前回合…").into());
-                self.deny_all_approvals(
-                    i18n::tr("用户插话：当前回合的待审批请求已取消"),
-                    ToolApproval::Cancelled,
-                );
-                self.cancel_pending_exec(i18n::tr("用户插话：当前回合的终端执行已取消"));
-                self.cancel_pending_system_info(i18n::tr(
-                    "用户插话：当前回合的服务器信息请求已取消",
-                ));
             }
             AiAction::Queue => {
                 self.toast(i18n::tr("已排队，本轮结束后自动发送"));
@@ -9976,7 +10027,7 @@ impl App {
                 self.show_ai = false;
                 self.cfg.ui.show_ai_panel = false;
                 self.save_config();
-                self.toast(i18n::tr("已隐藏 AI 面板；点击顶部「AI」可重新打开"));
+                self.toast(i18n::tr("已隐藏 AI 面板；点顶部「AI 对话」可重新打开"));
             }
             AiAction::Abort => {
                 let queued = self.ai.queued.len();
@@ -16560,7 +16611,7 @@ impl App {
                     ("Enter", "发送输入框中的任务"),
                     ("Ctrl+Enter", "输入框中换行"),
                     ("发送 / 停止", "开始一轮任务 / 中断当前轮"),
-                    ("AI 面板右侧 »", "隐藏 AI 面板；顶部「AI」按钮可重新显示"),
+                    ("AI 面板右侧 »", "隐藏 AI 面板；顶部「AI 对话」按钮可重新显示"),
                     ("终端权限", "可选择禁止访问、仅查看、逐条审批或完全权限；完全权限会跳过逐条确认，但仍记入审批记录"),
                     (
                         "server_info 工具",

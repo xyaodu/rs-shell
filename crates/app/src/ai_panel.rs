@@ -141,9 +141,10 @@ impl AgentStatus {
 
 pub enum AiAction {
     Send(String),
-    /// Stop the running turn; the message already queued at the front of
-    /// `AiPanel::queued` is sent as soon as the worker settles.
-    Interrupt,
+    /// Deliver a message into the running turn: the Agent stops the current
+    /// output / pending tool wait, receives the message, and continues the
+    /// same task.
+    Steer(String, Vec<AiReference>),
     /// A message was queued behind the running turn (feedback only).
     Queue,
     RemoveQueued(usize),
@@ -169,8 +170,7 @@ pub enum AiAction {
     SetConversationArchived(bool),
 }
 
-/// A user message waiting to be sent: either after the running turn ends or,
-/// at the front of the queue, right after an interrupt settles.
+/// A user message waiting to be sent after the running turn ends.
 #[derive(Clone)]
 pub struct QueuedPrompt {
     pub text: String,
@@ -367,6 +367,18 @@ impl AiPanel {
         self.busy = false;
         self.status_line = None;
         self.assistant_index = None;
+    }
+
+    /// Move a queued prompt back into the composer so the user can edit it
+    /// and send or queue it again.
+    fn edit_queued(&mut self, index: usize) {
+        if index >= self.queued.len() {
+            return;
+        }
+        let item = self.queued.remove(index);
+        self.input = item.text;
+        self.references = item.references;
+        self.input_focus_pending = true;
     }
 
     pub fn invalidate_usage(&mut self) {
@@ -794,7 +806,7 @@ impl AiPanel {
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if widgets::icon_button(ui, "»")
-                            .on_hover_text(i18n::tr("隐藏 AI 面板（顶部「AI」可重新打开）"))
+                            .on_hover_text(i18n::tr("隐藏 AI 面板（顶部「AI 对话」可重新打开）"))
                             .clicked()
                         {
                             actions.push(AiAction::Hide);
@@ -1179,6 +1191,7 @@ impl AiPanel {
             })
             .show(ui, |ui| {
                 let input_width = (panel_width - 28.0).max(100.0);
+                let mut edit_queued: Option<usize> = None;
                 if !self.queued.is_empty() {
                     ui.horizontal(|ui| {
                         let _ = widgets::dot(ui, theme::accent(), 2.0);
@@ -1221,10 +1234,16 @@ impl AiPanel {
                                 {
                                     actions.push(AiAction::RemoveQueued(index));
                                 }
+                                if widgets::small_button(ui, i18n::tr("编辑"), Btn::Subtle).clicked() {
+                                    edit_queued = Some(index);
+                                }
                             });
                         });
                     }
                     ui.add_space(4.0);
+                }
+                if let Some(index) = edit_queued {
+                    self.edit_queued(index);
                 }
                                 if !self.references.is_empty() {
                     ui.horizontal(|ui| {
@@ -1345,7 +1364,9 @@ impl AiPanel {
                                         .color(theme::muted()),
                                 );
                                 if widgets::small_button(ui, i18n::tr("插话"), Btn::Accent)
-                                    .on_hover_text(i18n::tr("停止当前回合，立即发送这条消息"))
+                                    .on_hover_text(i18n::tr(
+                                        "中断当前输出或等待，把这条消息交给 AI 并继续当前任务",
+                                    ))
                                     .clicked()
                                 {
                                     busy_send = Some(BusySend::Interrupt);
@@ -1573,7 +1594,7 @@ impl AiPanel {
                 ui.vertical_centered(|ui| {
                     ui.label(
                         RichText::new(if self.busy {
-                            "Enter 插话并发送 · 「排队」在本轮结束后自动发送"
+                            "Enter 插话（AI 收到并继续） · 「排队」本轮结束后自动发送"
                         } else {
                             "Enter 发送 · Ctrl+Enter 换行 · 写入与执行是否需审批，取决于当前终端权限"
                         })
@@ -1595,8 +1616,7 @@ impl AiPanel {
                         };
                         match kind {
                             BusySend::Interrupt => {
-                                self.queued.insert(0, item);
-                                actions.push(AiAction::Interrupt);
+                                actions.push(AiAction::Steer(item.text, item.references));
                             }
                             BusySend::Queue => {
                                 self.queued.push(item);
@@ -2913,6 +2933,26 @@ pub fn render_artifact_markdown(ui: &mut Ui, text: &str, width: f32) {
     }
 }
 
+/// epaint only offers a word-boundary break at whitespace, CJK ideographs and
+/// before CJK characters. A `、`-separated run of Latin code tokens (common in
+/// table cells such as "`bin`、`sbin`、...") therefore has no break point and
+/// gets split mid-token when it overflows. A hair space after the enumeration
+/// comma gives epaint that break point without a visible gap.
+fn breakable_plain(text: &str) -> String {
+    if !text.contains('、') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        out.push(ch);
+        if ch == '、' && chars.peek().is_some_and(|next| !next.is_whitespace()) {
+            out.push('\u{200A}');
+        }
+    }
+    out
+}
+
 fn inline_label(
     ui: &mut Ui,
     text: &str,
@@ -2946,8 +2986,9 @@ fn inline_label(
             (None, None) => None,
         };
         let Some((pos, is_code)) = next else {
+            let chunk = breakable_plain(rest);
             job.append(
-                rest,
+                &chunk,
                 0.0,
                 egui::TextFormat {
                     font_id: base_font.clone(),
@@ -2958,8 +2999,9 @@ fn inline_label(
             break;
         };
         if pos > 0 {
+            let chunk = breakable_plain(&rest[..pos]);
             job.append(
-                &rest[..pos],
+                &chunk,
                 0.0,
                 egui::TextFormat {
                     font_id: base_font.clone(),
@@ -4064,7 +4106,7 @@ mod english_render_audit {
         assert!(joined.contains("AI 正在运行"), "{joined}");
         assert!(joined.contains("插话"), "{joined}");
         assert!(joined.contains("排队"), "{joined}");
-        assert!(joined.contains("Enter 插话并发送"), "{joined}");
+        assert!(joined.contains("Enter 插话（AI 收到并继续）"), "{joined}");
         assert!(joined.contains("排队中"), "{joined}");
         assert!(joined.contains("做完这个再做 B"), "{joined}");
     }
@@ -4078,5 +4120,75 @@ mod english_render_audit {
         });
         panel.reset_chat();
         assert!(panel.queued.is_empty());
+    }
+
+    #[test]
+    fn editing_a_queued_prompt_moves_it_back_into_the_composer() {
+        let mut panel = AiPanel::new(AgentMode::ReadOnly);
+        panel.busy = true;
+        panel.input = "still typing".into();
+        panel
+            .references
+            .push(AiReference::terminal_selection("old reference".into()));
+        panel.queued.push(QueuedPrompt {
+            text: "first".into(),
+            references: Vec::new(),
+        });
+        panel.queued.push(QueuedPrompt {
+            text: "second".into(),
+            references: Vec::new(),
+        });
+
+        panel.edit_queued(1);
+
+        assert_eq!(panel.queued.len(), 1);
+        assert_eq!(panel.queued[0].text, "first");
+        assert_eq!(panel.input, "second");
+        assert!(panel.input_focus_pending);
+        assert!(
+            panel.references.is_empty(),
+            "editing replaces the composer attachments with the queued message's own"
+        );
+    }
+
+    #[test]
+    fn enumeration_commas_give_epaint_line_break_points() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, UiFont::System, TerminalFont::Consolas);
+        let mut input = RawInput::default();
+        input.screen_rect = Some(Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(1200.0, 900.0),
+        ));
+        let _ = ctx.run(input, |_| {});
+        let raw = "bin、sbin、etc、usr、lib、var、home、opt、srv、mnt、media、run、tmp（drwxrwxrwt）";
+        let mut job = egui::text::LayoutJob::single_section(
+            breakable_plain(raw),
+            egui::TextFormat {
+                font_id: FontId::proportional(11.9),
+                color: theme::text(),
+                ..Default::default()
+            },
+        );
+        job.wrap.max_width = 280.0;
+        job.wrap.break_anywhere = false;
+        let galley = ctx.fonts(|fonts| fonts.layout_job(job));
+        let rows: Vec<String> = galley.rows.iter().map(|row| row.text()).collect();
+        assert!(rows.len() > 1, "fixture must wrap: {rows:?}");
+        for row in &rows[..rows.len() - 1] {
+            let trimmed = row.trim_end_matches('\u{200A}');
+            assert!(
+                trimmed.ends_with('、') || trimmed.ends_with('）'),
+                "row broke inside a token: {row:?}"
+            );
+        }
+        assert!(
+            rows.iter().any(|row| row.contains("mnt、")),
+            "a short token must stay whole: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.ends_with('m') || row.starts_with("nt")),
+            "tokens must not be split mid-word: {rows:?}"
+        );
     }
 }

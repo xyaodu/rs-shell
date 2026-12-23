@@ -23,6 +23,8 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -198,6 +200,10 @@ pub struct AgentSession {
     pub events: Receiver<AgentEvent>,
     commands: Sender<AgentCommand>,
     abort_tx: watch::Sender<bool>,
+    steer_tx: Sender<String>,
+    /// Set only by an explicit stop / shutdown. A steer sets `abort_tx` too,
+    /// to wake the model stream, but it must continue the same turn.
+    hard_abort: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -208,15 +214,29 @@ impl AgentSession {
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
         let (abort_tx, _) = watch::channel(false);
+        let (steer_tx, steer_rx) = crossbeam_channel::unbounded();
+        let hard_abort = Arc::new(AtomicBool::new(false));
         let worker_abort = abort_tx.clone();
+        let worker_hard_abort = Arc::clone(&hard_abort);
         let worker = std::thread::Builder::new()
             .name("rs-shell-agent".into())
-            .spawn(move || worker_main(config, cmd_rx, event_tx, worker_abort))
+            .spawn(move || {
+                worker_main(
+                    config,
+                    cmd_rx,
+                    event_tx,
+                    worker_abort,
+                    steer_rx,
+                    worker_hard_abort,
+                )
+            })
             .expect("spawn native agent thread");
         Self {
             events: event_rx,
             commands: cmd_tx,
             abort_tx,
+            steer_tx,
+            hard_abort,
             worker: Some(worker),
         }
     }
@@ -233,7 +253,25 @@ impl AgentSession {
     /// Ask the worker to stop at the next safe point (HTTP chunk, turn
     /// boundary, or while waiting for a tool reply).
     pub fn abort(&self) {
+        self.hard_abort.store(true, Ordering::SeqCst);
         let _ = self.abort_tx.send(true);
+    }
+
+    /// Deliver a user message into the running turn without ending it. The
+    /// worker drops the current model stream (or unfinished tool wait) and
+    /// then continues the same task with the message appended to the
+    /// conversation, so the model can course-correct and carry on.
+    pub fn steer(&self, message: &str) -> Result<()> {
+        if message.trim().is_empty() {
+            anyhow::bail!("插话内容不能为空");
+        }
+        self.steer_tx
+            .send(message.to_string())
+            .map_err(|_| anyhow::anyhow!("Agent 内核未运行"))?;
+        // Reuse the abort watch to wake any in-flight HTTP read; the worker
+        // checks `hard_abort` to tell a steer from a real stop.
+        let _ = self.abort_tx.send(true);
+        Ok(())
     }
 
     pub fn new_session(&self) {
@@ -248,6 +286,7 @@ impl AgentSession {
     }
 
     pub fn shutdown(&mut self) {
+        self.hard_abort.store(true, Ordering::SeqCst);
         let _ = self.abort_tx.send(true);
         let _ = self.commands.send(AgentCommand::Shutdown);
         if let Some(worker) = self.worker.take() {
@@ -267,6 +306,8 @@ fn worker_main(
     commands: Receiver<AgentCommand>,
     events: Sender<AgentEvent>,
     abort_tx: watch::Sender<bool>,
+    steer_rx: Receiver<String>,
+    hard_abort: Arc<AtomicBool>,
 ) {
     let _ = std::fs::create_dir_all(&config.work_dir);
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -296,6 +337,8 @@ fn worker_main(
                     prompt,
                     &events,
                     &abort_tx,
+                    &steer_rx,
+                    &hard_abort,
                 ));
             }
             AgentCommand::NewSession => {
@@ -313,9 +356,17 @@ async fn run_prompt(
     prompt: String,
     events: &Sender<AgentEvent>,
     abort_tx: &watch::Sender<bool>,
+    steer_rx: &Receiver<String>,
+    hard_abort: &AtomicBool,
 ) {
+    hard_abort.store(false, Ordering::SeqCst);
     let _ = abort_tx.send_replace(false);
     let mut abort = abort_tx.subscribe();
+    // A steer that raced the end of the previous turn is delivered before the
+    // new prompt, matching the order the user saw in the transcript.
+    for message in pending_steers(steer_rx) {
+        messages.push(steer_user_message(&message));
+    }
     let expanded = expand_skill_prompt(&prompt, config);
     messages.push(json!({ "role": "user", "content": expanded }));
     let _ = events.send(AgentEvent::AgentStart);
@@ -324,9 +375,16 @@ async fn run_prompt(
     let mut reached_limit = false;
     for round in 0..MAX_TOOL_ROUNDS {
         if *abort.borrow() {
-            aborted = true;
-            break;
+            if !hard_abort.load(Ordering::SeqCst) && apply_steers(steer_rx, messages) {
+                let _ = abort_tx.send_replace(false);
+            } else {
+                aborted = true;
+                break;
+            }
         }
+        // Steer messages whose wake flag was already cleared still belong to
+        // the running task; pick them up at the round boundary too.
+        apply_steers(steer_rx, messages);
         if messages.len() > 2 && should_compact_context(messages, config) {
             let before_tokens = estimate_context_tokens(messages, config);
             let _ = events.send(AgentEvent::ContextCompactionStarted {
@@ -342,6 +400,16 @@ async fn run_prompt(
                     });
                 }
                 Err(TurnError::Aborted) => {
+                    if !hard_abort.load(Ordering::SeqCst)
+                        && apply_steers(steer_rx, messages)
+                    {
+                        let _ = events.send(AgentEvent::ContextCompactionFailed {
+                            before_tokens,
+                            message: "用户插话".into(),
+                        });
+                        let _ = abort_tx.send_replace(false);
+                        continue;
+                    }
                     let _ = events.send(AgentEvent::ContextCompactionFailed {
                         before_tokens,
                         message: "用户已停止".into(),
@@ -364,6 +432,15 @@ async fn run_prompt(
         let turn = match stream_turn(config, http, messages, events, &mut abort).await {
             Ok(turn) => turn,
             Err(TurnError::Aborted) => {
+                if !hard_abort.load(Ordering::SeqCst)
+                    && apply_steers(steer_rx, messages)
+                {
+                    // Close the partially streamed bubble; the next round
+                    // answers the steer message in the same task.
+                    let _ = events.send(AgentEvent::AssistantEnd { text: String::new() });
+                    let _ = abort_tx.send_replace(false);
+                    continue;
+                }
                 aborted = true;
                 break;
             }
@@ -396,13 +473,17 @@ async fn run_prompt(
             break;
         }
 
-        let mut tool_aborted = false;
+        let mut abort_tool = false;
+        let mut steer_interrupted = false;
         let mut replies: Vec<Option<ToolReply>> = turn.tool_calls.iter().map(|_| None).collect();
         let mut waiting: Vec<(usize, crossbeam_channel::Receiver<ToolReply>)> = Vec::new();
         for (index, call) in turn.tool_calls.iter().enumerate() {
             if *abort.borrow() {
-                aborted = true;
-                tool_aborted = true;
+                if hard_abort.load(Ordering::SeqCst) {
+                    abort_tool = true;
+                } else {
+                    steer_interrupted = true;
+                }
                 break;
             }
             let args = parse_tool_arguments(&call.arguments);
@@ -443,7 +524,11 @@ async fn run_prompt(
         let mut remaining = waiting.len();
         while remaining > 0 {
             if *abort.borrow() {
-                aborted = true;
+                if hard_abort.load(Ordering::SeqCst) {
+                    abort_tool = true;
+                } else {
+                    steer_interrupted = true;
+                }
                 break;
             }
             let mut progressed = false;
@@ -473,7 +558,11 @@ async fn run_prompt(
         for (index, call) in turn.tool_calls.iter().enumerate() {
             let reply = replies[index].take().unwrap_or_else(|| {
                 some_unresolved = true;
-                ToolReply::err("已停止：该工具请求未完成")
+                ToolReply::err(if steer_interrupted {
+                    "用户插话：该工具请求未完成"
+                } else {
+                    "已停止：该工具请求未完成"
+                })
             });
             let _ = events.send(AgentEvent::ToolEnd {
                 id: call.id.clone(),
@@ -483,17 +572,33 @@ async fn run_prompt(
             });
             messages.push(tool_message(&call.id, &reply.output));
         }
+        if abort_tool {
+            aborted = true;
+            break;
+        }
+        if steer_interrupted {
+            // The unfinished tool calls were answered with an error above.
+            // Hand the steering message to the model and keep going in the
+            // same turn instead of settling as stopped.
+            if !hard_abort.load(Ordering::SeqCst) && apply_steers(steer_rx, messages) {
+                let _ = abort_tx.send_replace(false);
+                continue;
+            }
+            aborted = true;
+            break;
+        }
         if some_unresolved {
             aborted = true;
-            tool_aborted = true;
-        }
-        if tool_aborted {
             break;
         }
         if round + 1 == MAX_TOOL_ROUNDS {
             reached_limit = true;
         }
         if *abort.borrow() {
+            if !hard_abort.load(Ordering::SeqCst) && apply_steers(steer_rx, messages) {
+                let _ = abort_tx.send_replace(false);
+                continue;
+            }
             aborted = true;
             break;
         }
@@ -505,6 +610,31 @@ async fn run_prompt(
         )));
     }
     let _ = events.send(AgentEvent::AgentSettled { aborted });
+}
+
+/// A mid-task message from the user. The prefix tells the model this is a
+/// steering instruction for the running task, not a fresh request.
+fn steer_user_message(message: &str) -> Value {
+    json!({
+        "role": "user",
+        "content": format!(
+            "【用户在任务进行中插话，请据此调整并继续当前任务，不要重新开始】\n{message}"
+        ),
+    })
+}
+
+fn pending_steers(steer_rx: &Receiver<String>) -> Vec<String> {
+    std::iter::from_fn(|| steer_rx.try_recv().ok()).collect()
+}
+
+/// Append any steering messages that arrived while the turn was running.
+/// Returns true when at least one was delivered.
+fn apply_steers(steer_rx: &Receiver<String>, messages: &mut Vec<Value>) -> bool {
+    let pending = pending_steers(steer_rx);
+    for message in &pending {
+        messages.push(steer_user_message(message));
+    }
+    !pending.is_empty()
 }
 
 fn assistant_message(turn: &ModelTurn, include_reasoning: bool) -> Value {
@@ -2853,6 +2983,8 @@ mod tests {
         let before = estimate_context_tokens(&messages, &config);
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
         let (abort_tx, _) = watch::channel(false);
+        let (_steer_tx, steer_rx) = crossbeam_channel::unbounded::<String>();
+        let hard_abort = AtomicBool::new(false);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2865,6 +2997,8 @@ mod tests {
             "继续执行".into(),
             &event_tx,
             &abort_tx,
+            &steer_rx,
+            &hard_abort,
         ));
         let events: Vec<_> = event_rx.try_iter().collect();
         assert!(events.iter().any(|event| {
@@ -3040,6 +3174,146 @@ mod tests {
             1
         );
         drop(session);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn steering_reaches_the_model_and_continues_the_same_turn() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (request_tx, request_rx) = mpsc::channel::<String>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                for index in 0..2 {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut buffer = vec![0u8; 64 * 1024];
+                    let mut request = Vec::new();
+                    loop {
+                        let read = tokio::io::AsyncReadExt::read(&mut socket, &mut buffer)
+                            .await
+                            .unwrap_or(0);
+                        if read == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                        if let Some(position) =
+                            request.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let head =
+                                String::from_utf8_lossy(&request[..position]).to_lowercase();
+                            let content_length = head
+                                .lines()
+                                .find_map(|line| line.strip_prefix("content-length:"))
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if request.len() >= position + 4 + content_length {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = request_tx.send(String::from_utf8_lossy(&request).to_string());
+                    if index == 0 {
+                        // Stream one delta, then hold the response open until
+                        // the test has sent its steer. The worker must wake on
+                        // the steer and drop this request instead of settling.
+                        let first = "data: {\"choices\":[{\"delta\":{\"content\":\"第一步完成，\"}}]}\n\n";
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n{first}"
+                        );
+                        tokio::io::AsyncWriteExt::write_all(&mut socket, head.as_bytes())
+                            .await
+                            .unwrap();
+                        tokio::io::AsyncWriteExt::flush(&mut socket).await.unwrap();
+                        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                        drop(socket);
+                    } else {
+                        let final_sse = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"已按插话继续完成。\"}}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            final_sse.len(),
+                            final_sse
+                        );
+                        tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes())
+                            .await
+                            .unwrap();
+                        tokio::io::AsyncWriteExt::shutdown(&mut socket).await.unwrap();
+                    }
+                }
+            });
+        });
+
+        let root = temp_dir("steer");
+        let config = test_config(&root, format!("http://{addr}/v1"));
+        let session = AgentSession::spawn(config);
+        session.prompt("开始处理任务").unwrap();
+
+        let mut saw_partial = false;
+        let mut all_text = String::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !saw_partial {
+            match session.events.recv_timeout(Duration::from_millis(200)) {
+                Ok(AgentEvent::TextDelta(delta)) => {
+                    if delta.contains("第一步") {
+                        saw_partial = true;
+                    }
+                    all_text.push_str(&delta);
+                }
+                Ok(AgentEvent::Error(message)) => panic!("agent error: {message}"),
+                Ok(_) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(saw_partial, "fixture must deliver the first partial delta");
+        session.steer("先停止第一步，改为先执行第二步").unwrap();
+        let _ = release_tx.send(());
+
+        let mut settled = None;
+        while Instant::now() < deadline {
+            match session.events.recv_timeout(Duration::from_millis(300)) {
+                Ok(AgentEvent::TextDelta(delta)) => all_text.push_str(&delta),
+                Ok(AgentEvent::AgentSettled { aborted }) => {
+                    settled = Some(aborted);
+                    break;
+                }
+                Ok(AgentEvent::Error(message)) => panic!("agent error: {message}"),
+                Ok(_) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert_eq!(
+            settled,
+            Some(false),
+            "steering must continue the same turn instead of settling as stopped"
+        );
+        assert!(all_text.contains("第一步完成"), "{all_text}");
+        assert!(all_text.contains("已按插话继续完成"), "{all_text}");
+        drop(session);
+
+        let first = request_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = request_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(first.contains("开始处理任务"));
+        assert!(second.contains("开始处理任务"));
+        assert!(
+            second.contains("先停止第一步，改为先执行第二步"),
+            "the steer message must reach the model: {second}"
+        );
+        assert!(
+            second.contains("插话"),
+            "the injected message must say it is a mid-task instruction"
+        );
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
