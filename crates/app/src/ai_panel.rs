@@ -98,6 +98,15 @@ pub enum ComposerMenu {
     Model,
 }
 
+/// How a message typed while the Agent is busy is delivered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BusySend {
+    /// Stop the running turn, then send the message immediately.
+    Interrupt,
+    /// Leave the running turn alone; send after it settles.
+    Queue,
+}
+
 /// One item in the AI header's multi-select target-terminal picker.
 #[derive(Clone)]
 pub struct TerminalTargetChoice {
@@ -132,6 +141,12 @@ impl AgentStatus {
 
 pub enum AiAction {
     Send(String),
+    /// Stop the running turn; the message already queued at the front of
+    /// `AiPanel::queued` is sent as soon as the worker settles.
+    Interrupt,
+    /// A message was queued behind the running turn (feedback only).
+    Queue,
+    RemoveQueued(usize),
     Abort,
     Hide,
     SetDirectoryPermission(DirectoryPermission),
@@ -152,6 +167,14 @@ pub enum AiAction {
     OpenConversationReference,
     CopyConversationId,
     SetConversationArchived(bool),
+}
+
+/// A user message waiting to be sent: either after the running turn ends or,
+/// at the front of the queue, right after an interrupt settles.
+#[derive(Clone)]
+pub struct QueuedPrompt {
+    pub text: String,
+    pub references: Vec<AiReference>,
 }
 
 /// A piece of terminal output the user attached to the next chat prompt.
@@ -243,6 +266,9 @@ pub enum AgentItem {
 pub struct AiPanel {
     pub input: String,
     pub references: Vec<AiReference>,
+    /// Messages the user submitted while a turn was running. The composer
+    /// queues them; the App sends the front item once the turn settles.
+    pub queued: Vec<QueuedPrompt>,
     pub input_focus_pending: bool,
     pub items: Vec<AgentItem>,
     pub busy: bool,
@@ -283,6 +309,7 @@ impl Default for AiPanel {
         Self {
             input: String::new(),
             references: Vec::new(),
+            queued: Vec::new(),
             input_focus_pending: false,
             items: Vec::new(),
             busy: false,
@@ -331,6 +358,7 @@ impl AiPanel {
         self.round = 0;
         self.tools_used = 0;
         self.references.clear();
+        self.queued.clear();
         self.input_focus_pending = false;
         self.last_usage = None;
     }
@@ -1051,6 +1079,16 @@ impl AiPanel {
         } else {
             32.0 + self.references.len() as f32 * 50.0
         };
+        let queued_height = if self.queued.is_empty() {
+            0.0
+        } else {
+            22.0 + self.queued.len() as f32 * 25.0
+        };
+        let busy_send_height = if self.busy && !self.input.trim().is_empty() {
+            30.0
+        } else {
+            0.0
+        };
         // Prototype composer: a 15px-radius input card with a single footer
         // row (permission chips left, context pill + send right) and one
         // centered hint. The row never wraps — overflow actions move to the
@@ -1058,7 +1096,7 @@ impl AiPanel {
         // English hint/footer copy is longer than the Chinese original and may
         // wrap to an extra line at narrow widths; reserve that line so the
         // composer is never clipped at the bottom of the drawer.
-        let composer_height = 164.0 + reference_height
+        let composer_height = 164.0 + reference_height + queued_height + busy_send_height
             + if i18n::language() == UiLanguage::En {
                 14.0
             } else {
@@ -1141,6 +1179,53 @@ impl AiPanel {
             })
             .show(ui, |ui| {
                 let input_width = (panel_width - 28.0).max(100.0);
+                if !self.queued.is_empty() {
+                    ui.horizontal(|ui| {
+                        let _ = widgets::dot(ui, theme::accent(), 2.0);
+                        ui.label(
+                            RichText::new(format!("{} {}", i18n::tr("排队中"), self.queued.len()))
+                                .size(10.0)
+                                .color(theme::muted()),
+                        );
+                    });
+                    ui.add_space(2.0);
+                    for (index, item) in self.queued.iter().enumerate() {
+                        let preview = item
+                            .text
+                            .lines()
+                            .map(str::trim)
+                            .find(|line| !line.is_empty())
+                            .unwrap_or("");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{}. {}",
+                                        index + 1,
+                                        truncate_chars(preview, 42)
+                                    ))
+                                    .size(10.2)
+                                    .color(theme::text_dim()),
+                                )
+                                .truncate(),
+                            );
+                            if !item.references.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("+{}", item.references.len()))
+                                        .size(9.2)
+                                        .color(theme::faint()),
+                                );
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if widgets::small_button(ui, i18n::tr("取消"), Btn::Ghost).clicked()
+                                {
+                                    actions.push(AiAction::RemoveQueued(index));
+                                }
+                            });
+                        });
+                    }
+                    ui.add_space(4.0);
+                }
                                 if !self.references.is_empty() {
                     ui.horizontal(|ui| {
                         let _ = widgets::dot(ui, theme::accent(), 2.0);
@@ -1204,6 +1289,7 @@ impl AiPanel {
                 let mut input_focused = false;
                 let mut enter_send = false;
                 let mut send_clicked = false;
+                let mut busy_send: Option<BusySend> = None;
                 let input_focus_pending = self.input_focus_pending;
                 self.input_focus_pending = false;
 
@@ -1247,6 +1333,37 @@ impl AiPanel {
                                     && !i.modifiers.command
                             });
                         ui.add_space(3.0);
+
+                        if self.busy && !self.input.trim().is_empty() {
+                            ui.add_space(1.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let _ = widgets::dot(ui, theme::accent(), 1.9);
+                                ui.label(
+                                    RichText::new(i18n::tr("AI 正在运行"))
+                                        .size(9.6)
+                                        .color(theme::muted()),
+                                );
+                                if widgets::small_button(ui, i18n::tr("插话"), Btn::Accent)
+                                    .on_hover_text(i18n::tr("停止当前回合，立即发送这条消息"))
+                                    .clicked()
+                                {
+                                    busy_send = Some(BusySend::Interrupt);
+                                }
+                                if widgets::small_button(
+                                    ui,
+                                    i18n::tr("排队"),
+                                    Btn::Subtle,
+                                )
+                                .on_hover_text(i18n::tr(
+                                    "不打断当前回合；本轮结束后自动发送这条消息",
+                                ))
+                                .clicked()
+                                {
+                                    busy_send = Some(BusySend::Queue);
+                                }
+                            });
+                        }
 
                         let dir = self.directory_permission;
                         let terminal = self.terminal_permission;
@@ -1455,14 +1572,39 @@ impl AiPanel {
                 ui.add_space(3.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new(
-                            "Enter 发送 · Ctrl+Enter 换行 · 写入与执行是否需审批，取决于当前终端权限",
-                        )
+                        RichText::new(if self.busy {
+                            "Enter 插话并发送 · 「排队」在本轮结束后自动发送"
+                        } else {
+                            "Enter 发送 · Ctrl+Enter 换行 · 写入与执行是否需审批，取决于当前终端权限"
+                        })
                         .size(9.5)
                         .color(theme::muted()),
                     );
                 });
-                if (send_clicked || enter_send)
+                if self.busy && enter_send {
+                    busy_send = Some(BusySend::Interrupt);
+                }
+                if let Some(kind) = busy_send {
+                    if self.status.is_ready() && self.busy && !self.input.trim().is_empty() {
+                        let prompt = self.input.trim().to_string();
+                        self.input.clear();
+                        let references = std::mem::take(&mut self.references);
+                        let item = QueuedPrompt {
+                            text: prompt,
+                            references,
+                        };
+                        match kind {
+                            BusySend::Interrupt => {
+                                self.queued.insert(0, item);
+                                actions.push(AiAction::Interrupt);
+                            }
+                            BusySend::Queue => {
+                                self.queued.push(item);
+                                actions.push(AiAction::Queue);
+                            }
+                        }
+                    }
+                } else if (send_clicked || enter_send)
                     && self.status.is_ready()
                     && !self.busy
                     && !self.input.trim().is_empty()
@@ -3901,5 +4043,40 @@ mod english_render_audit {
             Some(vec!["类型".to_string(), "条目".to_string()])
         );
         assert!(!is_markdown_table_separator("| 不是分隔行 |"));
+    }
+
+    #[test]
+    fn busy_composer_renders_interrupt_queue_and_pending_rows() {
+        let mut panel = AiPanel::new(AgentMode::ReadOnly);
+        panel.status = AgentStatus::Ready;
+        panel.model = "deepseek-flash".into();
+        panel.push_user_with_references("开始部署".into(), vec![]);
+        panel.handle_event(AgentEvent::AssistantStart);
+        panel.handle_event(AgentEvent::TextDelta("working".into()));
+        panel.input = "先别装 k3s，先检查磁盘".into();
+        panel.queued.push(QueuedPrompt {
+            text: "做完这个再做 B".into(),
+            references: Vec::new(),
+        });
+
+        let texts = render(&mut panel, 394.0);
+        let joined = texts.join("\n");
+        assert!(joined.contains("AI 正在运行"), "{joined}");
+        assert!(joined.contains("插话"), "{joined}");
+        assert!(joined.contains("排队"), "{joined}");
+        assert!(joined.contains("Enter 插话并发送"), "{joined}");
+        assert!(joined.contains("排队中"), "{joined}");
+        assert!(joined.contains("做完这个再做 B"), "{joined}");
+    }
+
+    #[test]
+    fn reset_chat_drops_queued_messages() {
+        let mut panel = AiPanel::new(AgentMode::ReadOnly);
+        panel.queued.push(QueuedPrompt {
+            text: "after this".into(),
+            references: Vec::new(),
+        });
+        panel.reset_chat();
+        assert!(panel.queued.is_empty());
     }
 }

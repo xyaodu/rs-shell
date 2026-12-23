@@ -135,6 +135,48 @@ fn filter_artifacts_for_session(
         .collect()
 }
 
+/// Tracks `write_artifact` calls from ToolStart to ToolEnd. The two events can
+/// arrive in different UI frames (a sibling tool call in the same model turn
+/// may block for seconds), so the artifact name must be kept by tool-call id
+/// on the App instead of in a `drain_agent` local.
+#[derive(Default)]
+struct PendingArtifacts {
+    names: HashMap<String, String>,
+}
+
+impl PendingArtifacts {
+    fn start(&mut self, id: &str, tool: &str, args: &Value) {
+        if tool != "write_artifact" {
+            return;
+        }
+        let Some(name) = args
+            .get("name")
+            .and_then(Value::as_str)
+            .and_then(agent::sanitize_artifact_name)
+        else {
+            return;
+        };
+        self.names.insert(id.to_string(), name);
+    }
+
+    /// Returns the written artifact's file name for a successful call.
+    fn end(&mut self, id: &str, tool: &str, is_error: bool) -> Option<String> {
+        if tool != "write_artifact" {
+            return None;
+        }
+        let name = self.names.remove(id);
+        if is_error {
+            None
+        } else {
+            name
+        }
+    }
+
+    fn clear(&mut self) {
+        self.names.clear();
+    }
+}
+
 fn format_artifact_age(modified: u64) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1548,6 +1590,7 @@ pub struct App {
     // In-process native agent + approval plumbing.
     agent: Option<AgentSession>,
     pending_approvals: Vec<Approval>,
+    pending_artifacts: PendingArtifacts,
     pending_exec: HashMap<u64, PendingExec>,
     next_exec_id: u64,
     pending_system_info: Vec<PendingSystemInfo>,
@@ -1795,6 +1838,7 @@ impl App {
             secret_store,
             agent: None,
             pending_approvals: Vec::new(),
+            pending_artifacts: PendingArtifacts::default(),
             pending_exec: HashMap::new(),
             next_exec_id: 1,
             pending_system_info: Vec::new(),
@@ -2446,6 +2490,7 @@ impl App {
         );
         self.cancel_pending_exec(i18n::tr("Agent 内核正在重新初始化，待执行命令已取消"));
         self.cancel_pending_system_info(i18n::tr("Agent 正在重新初始化，服务器信息请求已取消"));
+        self.pending_artifacts.clear();
         self.ai.mode = self.cfg.agent.mode;
         self.ai.reset_stream_state();
         self.ai.invalidate_usage();
@@ -2699,8 +2744,7 @@ impl App {
         }
         let had_events = !events.is_empty();
         let mut artifacts_changed = false;
-        let mut pending_artifact: Option<String> = None;
-        let mut written_artifact: Option<String> = None;
+        let mut written_artifacts: Vec<String> = Vec::new();
         for event in events {
             match event {
                 AgentEvent::TerminalTool {
@@ -2710,21 +2754,22 @@ impl App {
                     reply,
                 } => self.handle_terminal_tool(&id, &name, &args, reply),
                 other => {
-                    if let AgentEvent::ToolStart { name, args, .. } = &other {
-                        if name == "write_artifact" {
-                            pending_artifact = args
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .and_then(agent::sanitize_artifact_name);
-                        }
+                    if let AgentEvent::ToolStart { id, name, args } = &other {
+                        self.pending_artifacts.start(id, name, args);
                     }
-                    if let AgentEvent::ToolEnd { name, is_error, .. } = &other {
+                    if let AgentEvent::ToolEnd {
+                        id,
+                        name,
+                        is_error,
+                        ..
+                    } = &other
+                    {
                         if name == "write_artifact" {
-                            if !*is_error {
-                                artifacts_changed = true;
-                                written_artifact = pending_artifact.take();
-                            } else {
-                                pending_artifact = None;
+                            artifacts_changed = true;
+                            if let Some(artifact) =
+                                self.pending_artifacts.end(id, name, *is_error)
+                            {
+                                written_artifacts.push(artifact);
                             }
                         }
                     }
@@ -2732,8 +2777,8 @@ impl App {
                 }
             }
         }
-        if let Some(name) = written_artifact {
-            if let Some(index) = self.active_session_index() {
+        if let Some(index) = self.active_session_index() {
+            for name in written_artifacts {
                 let names = &mut self.sessions[index].artifact_names;
                 if !names.contains(&name) {
                     names.push(name);
@@ -2763,6 +2808,9 @@ impl App {
             );
             self.cancel_pending_exec(i18n::tr("Agent 内核已退出，终端执行已中断"));
             self.cancel_pending_system_info(i18n::tr("Agent 内核已退出，服务器信息请求已取消"));
+        }
+        if had_events {
+            self.pump_queued_prompt();
         }
     }
 
@@ -9895,12 +9943,33 @@ impl App {
         match action {
             AiAction::Send(prompt) => {
                 let references = self.ai.references.clone();
-                let title_source = prompt.clone();
-                if self.send_agent_prompt_with_references(prompt, references) {
+                if self.submit_prompt_now(prompt, references) {
                     self.ai.references.clear();
-                    self.auto_title_active_session(&title_source);
-                    self.sync_active_session();
-                    self.save_sessions();
+                }
+            }
+            AiAction::Interrupt => {
+                // The interrupting message is already at the front of the
+                // queue. Stop the running turn; the queued prompt is sent as
+                // soon as the worker reports AgentSettled.
+                if let Some(agent) = &self.agent {
+                    agent.abort();
+                }
+                self.ai.status_line = Some(i18n::tr("正在停止当前回合…").into());
+                self.deny_all_approvals(
+                    i18n::tr("用户插话：当前回合的待审批请求已取消"),
+                    ToolApproval::Cancelled,
+                );
+                self.cancel_pending_exec(i18n::tr("用户插话：当前回合的终端执行已取消"));
+                self.cancel_pending_system_info(i18n::tr(
+                    "用户插话：当前回合的服务器信息请求已取消",
+                ));
+            }
+            AiAction::Queue => {
+                self.toast(i18n::tr("已排队，本轮结束后自动发送"));
+            }
+            AiAction::RemoveQueued(index) => {
+                if index < self.ai.queued.len() {
+                    self.ai.queued.remove(index);
                 }
             }
             AiAction::Hide => {
@@ -9910,6 +9979,8 @@ impl App {
                 self.toast(i18n::tr("已隐藏 AI 面板；点击顶部「AI」可重新打开"));
             }
             AiAction::Abort => {
+                let queued = self.ai.queued.len();
+                self.ai.queued.clear();
                 if let Some(agent) = &self.agent {
                     agent.abort();
                 }
@@ -9920,6 +9991,13 @@ impl App {
                 );
                 self.cancel_pending_exec(i18n::tr("用户停止了本轮任务，终端执行已取消"));
                 self.cancel_pending_system_info(i18n::tr("用户停止了本轮任务，服务器信息请求已取消"));
+                if queued > 0 {
+                    self.toast(if ui_en() {
+                        format!("Stopped; {queued} queued message(s) cancelled")
+                    } else {
+                        format!("已停止；已取消 {queued} 条排队消息")
+                    });
+                }
             }
             AiAction::SetDirectoryPermission(permission) => {
                 if permission == self.cfg.agent.directory_permission {
@@ -10248,6 +10326,10 @@ impl App {
             }
             AiAction::ClearReferences => self.ai.references.clear(),
         }
+        // If a queued message exists while the Agent is idle (for example the
+        // turn settled between drawing the composer and handling this action),
+        // send it now instead of waiting for another Agent event.
+        self.pump_queued_prompt();
     }
 
     fn send_agent_prompt_with_references(
@@ -10311,6 +10393,35 @@ impl App {
                 self.toast(if ui_en() { format!("Failed to send: {error}") } else { format!("发送失败：{error}") });
                 false
             }
+        }
+    }
+
+    /// Send a user prompt now and keep the active conversation / session
+    /// records in sync. Shared by the composer's Send action and queued
+    /// prompts.
+    fn submit_prompt_now(&mut self, prompt: String, references: Vec<AiReference>) -> bool {
+        let title_source = prompt.clone();
+        if self.send_agent_prompt_with_references(prompt, references) {
+            self.auto_title_active_session(&title_source);
+            self.sync_active_session();
+            self.save_sessions();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Send the next queued message once the running turn has settled. Called
+    /// after AgentSettled is drained, so `self.ai.busy` is already false.
+    fn pump_queued_prompt(&mut self) {
+        if self.ai.busy || self.ai.queued.is_empty() || !self.ai.status.is_ready() {
+            return;
+        }
+        let Some(queued) = self.ai.queued.first().cloned() else {
+            return;
+        };
+        if self.submit_prompt_now(queued.text.clone(), queued.references.clone()) {
+            self.ai.queued.remove(0);
         }
     }
 
@@ -21135,5 +21246,39 @@ mod server_info_tests {
             auto_title_candidate("New task", long).as_deref(),
             Some("abcdefghijklmnopqrstuvwxyz01…")
         );
+    }
+
+    #[test]
+    fn artifact_tracker_keeps_name_across_frames_and_parallel_calls() {
+        let mut pending = PendingArtifacts::default();
+        pending.start(
+            "call-1",
+            "write_artifact",
+            &json!({"name": "deploy-k8s-3master.md"}),
+        );
+        // ToolEnd arrives in a later frame; other tools may end in between.
+        pending.start("call-2", "terminal_execute", &json!({"command": "ls"}));
+        assert_eq!(pending.end("call-2", "terminal_execute", false), None);
+        assert_eq!(
+            pending.end("call-1", "write_artifact", false).as_deref(),
+            Some("deploy-k8s-3master.md")
+        );
+
+        // Two write_artifact calls in one model turn keep their own names.
+        pending.start("a", "write_artifact", &json!({"name": "one.md"}));
+        pending.start("b", "write_artifact", &json!({"name": "two.md"}));
+        assert_eq!(
+            pending.end("b", "write_artifact", false).as_deref(),
+            Some("two.md")
+        );
+        assert_eq!(
+            pending.end("a", "write_artifact", false).as_deref(),
+            Some("one.md")
+        );
+
+        // Failed writes do not produce an artifact; unknown ids are ignored.
+        pending.start("c", "write_artifact", &json!({"name": "three.md"}));
+        assert_eq!(pending.end("c", "write_artifact", true), None);
+        assert_eq!(pending.end("missing", "write_artifact", false), None);
     }
 }

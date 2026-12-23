@@ -176,6 +176,30 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "模型：" => "Model: ",
         "模型" => "Model",
         "停止当前回合" => "Stop the current turn",
+        "AI 正在运行" => "AI is running",
+        "插话" => "Interrupt",
+        "停止当前回合，立即发送这条消息" => {
+            "Stop the current turn and send this message now"
+        }
+        "排队" => "Queue",
+        "不打断当前回合；本轮结束后自动发送这条消息" => {
+            "Do not interrupt the current turn; send this message automatically when it ends"
+        }
+        "排队中" => "Queued",
+        "Enter 插话并发送 · 「排队」在本轮结束后自动发送" => {
+            "Enter interrupts and sends · Queue sends after this turn"
+        }
+        "正在停止当前回合…" => "Stopping the current turn…",
+        "用户插话：当前回合的待审批请求已取消" => {
+            "User interrupted: pending approval requests from the current turn were cancelled"
+        }
+        "用户插话：当前回合的终端执行已取消" => {
+            "User interrupted: terminal executions from the current turn were cancelled"
+        }
+        "用户插话：当前回合的服务器信息请求已取消" => {
+            "User interrupted: server-info requests from the current turn were cancelled"
+        }
+        "已排队，本轮结束后自动发送" => "Queued; it will be sent automatically after this turn",
         "发送 · Enter（Ctrl+Enter 换行）" => "Send · Enter (Ctrl+Enter for a new line)",
         "Enter 发送 · Ctrl+Enter 换行 · 写入与执行是否需审批，取决于当前终端权限" => {
             "Enter to send · Ctrl+Enter for a new line · Write/execute approval depends on the current terminal permission"
