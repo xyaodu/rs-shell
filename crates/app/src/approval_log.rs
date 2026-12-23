@@ -18,6 +18,8 @@ use crate::i18n;
 pub enum ApprovalRecordKind {
     Execute,
     Type,
+    LocalExecute,
+    LocalWrite,
 }
 
 impl ApprovalRecordKind {
@@ -25,6 +27,8 @@ impl ApprovalRecordKind {
         i18n::tr(match self {
             ApprovalRecordKind::Execute => "执行命令",
             ApprovalRecordKind::Type => "写入输入行",
+            ApprovalRecordKind::LocalExecute => "本机命令",
+            ApprovalRecordKind::LocalWrite => "写入本机文件",
         })
     }
 }

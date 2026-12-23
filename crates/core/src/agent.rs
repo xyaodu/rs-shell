@@ -39,17 +39,18 @@ pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_TOOL_OUTPUT_CHARS: usize = 64 * 1024;
 
 /// Tools advertised to the model. Local file tools are read-only helpers plus
-/// `write_workspace_file` only when the user grants directory write permission;
-/// `write_artifact` writes Markdown reports into the app-owned artifact folder.
-/// Local shell execution tools (bash, powershell, edit, write) are deliberately
-/// absent; terminal_execute always goes through Rust-enforced per-command UI
-/// approval.
+/// `write_workspace_file` / `local_execute` only when the user grants directory
+/// write permission; `write_artifact` writes Markdown reports into the
+/// app-owned artifact folder. `local_execute` runs a PowerShell command on this
+/// computer; behavior is set by the directory permission: FullAccess runs it
+/// directly, WorkspaceWrite asks the UI for per-command approval.
 pub const AGENT_TOOLS: &str =
-    "read,ls,grep,find,write_artifact,write_workspace_file,server_info,terminal_read,terminal_list,terminal_execute,terminal_type,session_info";
+    "read,ls,grep,find,write_artifact,write_workspace_file,local_execute,server_info,terminal_read,terminal_list,terminal_execute,terminal_type,session_info";
 
 const LOCAL_TOOLS: [&str; 4] = ["read", "ls", "grep", "find"];
 const ARTIFACT_TOOL: &str = "write_artifact";
 const WORKSPACE_WRITE_TOOL: &str = "write_workspace_file";
+const LOCAL_EXECUTE_TOOL: &str = "local_execute";
 const REMOTE_TOOLS: [&str; 6] = [
     "server_info",
     "terminal_read",
@@ -176,6 +177,15 @@ pub enum AgentEvent {
         args: Value,
         reply: Sender<ToolReply>,
     },
+    /// A local-computer action requested by the model. The UI applies the
+    /// directory permission (FullAccess runs it directly; WorkspaceWrite asks
+    /// the user for approval per action) and answers with a normal ToolReply.
+    LocalAction {
+        id: String,
+        action: LocalActionKind,
+        args: Value,
+        reply: Sender<ToolReply>,
+    },
     ToolEnd {
         id: String,
         name: String,
@@ -186,6 +196,14 @@ pub enum AgentEvent {
         aborted: bool,
     },
     Error(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalActionKind {
+    /// `local_execute`: run a PowerShell command on this computer.
+    Execute,
+    /// `write_workspace_file`: write/overwrite a local text file.
+    WriteFile,
 }
 
 enum AgentCommand {
@@ -496,8 +514,29 @@ async fn run_prompt(
                 replies[index] = Some(execute_local_tool(&call.name, &args, config));
             } else if call.name == ARTIFACT_TOOL {
                 replies[index] = Some(write_artifact_tool(&args, config));
-            } else if call.name == WORKSPACE_WRITE_TOOL {
-                replies[index] = Some(write_workspace_file_tool(&args, config));
+            } else if call.name == WORKSPACE_WRITE_TOOL || call.name == LOCAL_EXECUTE_TOOL {
+                // Local writes and local commands are gated by the host's
+                // directory permission: the UI either runs them (FullAccess)
+                // or asks the user first (WorkspaceWrite).
+                let action = if call.name == WORKSPACE_WRITE_TOOL {
+                    LocalActionKind::WriteFile
+                } else {
+                    LocalActionKind::Execute
+                };
+                let (reply_tx, reply_rx) = crossbeam_channel::unbounded();
+                if events
+                    .send(AgentEvent::LocalAction {
+                        id: call.id.clone(),
+                        action,
+                        args,
+                        reply: reply_tx,
+                    })
+                    .is_err()
+                {
+                    replies[index] = Some(ToolReply::err("界面已关闭，无法执行本机操作"));
+                } else {
+                    waiting.push((index, reply_rx));
+                }
             } else if REMOTE_TOOLS.contains(&call.name.as_str()) {
                 let (reply_tx, reply_rx) = crossbeam_channel::unbounded();
                 if events
@@ -1551,6 +1590,25 @@ fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "local_execute",
+                "description": "在当前这台电脑上运行一条 PowerShell 命令并返回输出（不是远端 SSH 终端）。仅在目录权限为「工作区内修改」或「完全权限」时可用：工作区内修改下每次执行都会弹审批，命令以当前会话工作目录为启动目录，只能对该目录内的文件做修改，不要 cd 到目录外；完全权限下可直接执行任何本机命令。不要启动需要交互输入、分页器或常驻不退出的程序；输出被采集后返回。审批会展示 reason/purpose/effect/expected，必须用中文具体填写。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "要执行的 PowerShell 命令（单条，非交互）" },
+                        "reason": { "type": "string", "description": "为什么需要在当前电脑上执行，结合任务目标说明" },
+                        "purpose": { "type": "string", "description": "用中文解析这条命令具体要做什么" },
+                        "effect": { "type": "string", "description": "执行后会改变什么；只读检查要明确写「只读检查，不修改」" },
+                        "expected": { "type": "string", "description": "预期的关键输出、退出码或成功判据" }
+                    },
+                    "required": ["command", "reason", "purpose", "effect", "expected"],
+                    "additionalProperties": false
+                }
+            }
+        }),
     ]
 }
 
@@ -1558,7 +1616,8 @@ fn tool_definitions_for(config: &AgentConfig) -> Vec<Value> {
     let mut tools = tool_definitions();
     if !(config.directory_write || config.directory_full_access) {
         tools.retain(|tool| {
-            tool.pointer("/function/name").and_then(Value::as_str) != Some(WORKSPACE_WRITE_TOOL)
+            let name = tool.pointer("/function/name").and_then(Value::as_str);
+            name != Some(WORKSPACE_WRITE_TOOL) && name != Some(LOCAL_EXECUTE_TOOL)
         });
     }
     tools
@@ -1692,15 +1751,21 @@ fn write_artifact_tool(args: &Value, config: &AgentConfig) -> ToolReply {
 /// Write/overwrite a UTF-8 text file. The allowed path range follows the
 /// host-selected directory permission: WorkspaceWrite is confined to work_dir;
 /// FullAccess allows absolute paths / any path the OS user can write.
+#[cfg(test)]
 fn write_workspace_file_tool(args: &Value, config: &AgentConfig) -> ToolReply {
-    if let Some(reply) = args_invalid(args) {
-        return reply;
-    }
-    let full_access = config.directory_full_access;
-    if !config.directory_write && !full_access {
+    if !config.directory_write && !config.directory_full_access {
         return ToolReply::err(
             "目录权限为「仅可查看」：没有 write_workspace_file 权限。用户可在对话框底栏的目录权限菜单中切换为「工作区内修改」或「完全权限」。",
         );
+    }
+    write_local_file(args, &config.work_dir, config.directory_full_access)
+}
+
+/// Shared implementation for `write_workspace_file`. The worker uses it for
+/// FullAccess; the UI calls it after the user approves a WorkspaceWrite.
+pub fn write_local_file(args: &Value, work_dir: &Path, full_access: bool) -> ToolReply {
+    if let Some(reply) = args_invalid(args) {
+        return reply;
     }
     let Some(raw_path) = arg_str(args, "path") else {
         return ToolReply::err("write_workspace_file 需要 path 参数");
@@ -1720,7 +1785,7 @@ fn write_workspace_file_tool(args: &Value, config: &AgentConfig) -> ToolReply {
         let candidate = if input.is_absolute() {
             input.to_path_buf()
         } else {
-            config.work_dir.join(input)
+            work_dir.join(input)
         };
         if let Ok(metadata) = std::fs::metadata(&candidate) {
             if metadata.is_dir() {
@@ -1760,7 +1825,7 @@ fn write_workspace_file_tool(args: &Value, config: &AgentConfig) -> ToolReply {
     if relative.file_name().is_none() {
         return ToolReply::err("path 必须指向一个文件");
     }
-    let Ok(root) = config.work_dir.canonicalize() else {
+    let Ok(root) = work_dir.canonicalize() else {
         return ToolReply::err("当前工作目录不存在或不可访问，无法写入");
     };
     let candidate = root.join(relative);
@@ -1809,6 +1874,77 @@ fn write_workspace_file_tool(args: &Value, config: &AgentConfig) -> ToolReply {
         content.lines().count(),
         content.len()
     ))
+}
+
+/// Run one non-interactive PowerShell command on this computer and capture its
+/// output. The caller owns the permission policy (FullAccess runs directly,
+/// WorkspaceWrite only after the user approves); this function only executes.
+pub fn run_local_command(command: &str, work_dir: &Path) -> ToolReply {
+    const MAX_CHARS: usize = 24_000;
+    let mut cmd;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        // Windows PowerShell 5.1 writes to the console code page by default;
+        // force UTF-8 so Chinese output survives the capture. CREATE_NO_WINDOW
+        // keeps a GUI-launched rs-shell from flashing a console window.
+        let wrapped = format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; {command}"
+        );
+        cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &wrapped,
+        ]);
+        cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    {
+        use std::process::Command;
+        cmd = Command::new("sh");
+        cmd.arg("-c").arg(command);
+    }
+    cmd.current_dir(work_dir);
+    match cmd.output() {
+        Ok(output) => {
+            let mut text = String::new();
+            text.push_str(String::from_utf8_lossy(&output.stdout).trim_end());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !stderr.trim().is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str("[stderr]\n");
+                text.push_str(stderr.trim_end());
+            }
+            if text.chars().count() > MAX_CHARS {
+                text = text.chars().take(MAX_CHARS).collect::<String>();
+                text.push_str("\n…（输出过长，已截断）");
+            }
+            let code = output.status.code();
+            let header = match code {
+                Some(code) => format!("本机 PowerShell 命令执行完成（exit code {code}）。"),
+                None => "本机 PowerShell 命令已结束（无退出码）。".to_string(),
+            };
+            let body = if text.trim().is_empty() {
+                format!("{header}\n（无输出）")
+            } else {
+                format!("{header}\n{text}")
+            };
+            if output.status.success() {
+                ToolReply::ok(body)
+            } else {
+                ToolReply::err(body)
+            }
+        }
+        Err(error) => ToolReply::err(format!("无法启动本机 PowerShell：{error}")),
+    }
 }
 
 fn args_invalid(args: &Value) -> Option<ToolReply> {
@@ -2113,11 +2249,11 @@ pub fn system_prompt(config: &AgentConfig) -> String {
         "#,
     );
     prompt.push_str(if config.directory_full_access {
-        "\n- 目录权限：完全权限（用户显式开启）。read/ls/grep/find 可读取当前 OS 用户可访问的本机路径；`write_workspace_file` 可写入/覆盖绝对路径或当前工作目录相对路径下当前 OS 用户有权限写的 UTF-8 文件（≤512KB，目录不存在会创建）。不要越出当前 OS 账号有权限的范围，不得声称拥有管理员/root 权限；写入系统文件前先说明影响。此权限不改变终端权限，终端仍需按当前终端权限规则执行。\n"
+        "\n- 目录权限：完全权限（用户显式开启）。read/ls/grep/find 可读取当前 OS 用户可访问的本机路径；`write_workspace_file` 可写入/覆盖绝对路径或当前工作目录相对路径下当前 OS 用户有权限写的 UTF-8 文件（≤512KB，目录不存在会创建）；`local_execute` 可在当前这台电脑上直接用 PowerShell 执行本机命令（无需逐条审批，当前目录为会话工作目录）。这是对整台电脑的操作权限：先确认再动手，不要越出当前 OS 账号有权限的范围，不得声称拥有管理员/root 权限；写入系统文件或执行高风险命令前先说明影响。此权限不改变远端终端权限，SSH 终端仍需按当前终端权限规则执行。\n"
     } else if config.directory_write {
-        "\n- 目录权限：工作区内修改。可调用 `write_workspace_file` 仅在当前工作目录内写入或覆盖文本文件（相对路径；禁止绝对路径、../ 或符号链接逃逸）。此权限不等于可以写工作目录之外，也不授予终端执行权。\n"
+        "\n- 目录权限：工作区内修改。`write_workspace_file` 仅可在当前工作目录内写入或覆盖文本文件（相对路径；禁止绝对路径、../ 或符号链接逃逸）；`local_execute` 可以当前工作目录为启动目录运行本机 PowerShell 命令，但只能修改该目录内的文件，不要 cd 到目录外或访问其他路径。这两种操作每一次都会弹窗请用户逐条审批，获批后才执行。此权限不等于可以操作工作目录之外，也不授予远端终端执行权。\n"
     } else {
-        "\n- 目录权限：仅可查看。本地文件只能 read/ls/grep/find，并用 write_artifact 写产出文档；`write_workspace_file` 不可用，不要声称已修改本地文件。\n"
+        "\n- 目录权限：仅可查看。本地文件只能 read/ls/grep/find，并用 write_artifact 写产出文档；`write_workspace_file` 与 `local_execute` 不可用，不要声称已修改本地文件或执行了本机命令。\n"
     });
     if !config.skills.is_empty() {
         prompt.push_str("\n## 可用技能\n");
@@ -2561,7 +2697,7 @@ mod tests {
     }
 
     #[test]
-    fn advertised_tools_exclude_local_execution() {
+    fn advertised_local_tools_follow_directory_permission() {
         for forbidden in ["bash", "powershell", "edit", "write"] {
             assert!(
                 !AGENT_TOOLS.split(',').any(|tool| tool == forbidden),
@@ -2571,6 +2707,25 @@ mod tests {
         for required in LOCAL_TOOLS.iter().chain(REMOTE_TOOLS.iter()) {
             assert!(AGENT_TOOLS.split(',').any(|tool| tool == *required));
         }
+        assert!(AGENT_TOOLS.split(',').any(|tool| tool == LOCAL_EXECUTE_TOOL));
+        let root = temp_dir("advertised");
+        let mut config = test_config(&root, "http://127.0.0.1:1/v1".into());
+        let has = |cfg: &AgentConfig, wanted: &str| {
+            tool_definitions_for(cfg).iter().any(|tool| {
+                tool.pointer("/function/name").and_then(Value::as_str) == Some(wanted)
+            })
+        };
+        // Read-only hides both local-write tools.
+        assert!(!has(&config, LOCAL_EXECUTE_TOOL));
+        assert!(!has(&config, WORKSPACE_WRITE_TOOL));
+        // The next tier (WorkspaceWrite) and FullAccess advertise both.
+        config.directory_write = true;
+        assert!(has(&config, LOCAL_EXECUTE_TOOL));
+        assert!(has(&config, WORKSPACE_WRITE_TOOL));
+        config.directory_write = false;
+        config.directory_full_access = true;
+        assert!(has(&config, LOCAL_EXECUTE_TOOL));
+        assert!(has(&config, WORKSPACE_WRITE_TOOL));
     }
 
     #[test]
@@ -3386,6 +3541,82 @@ mod tests {
         assert!(second.contains("\"role\":\"tool\""));
         assert!(second.contains("hi\\n[exit code 0]"));
         server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_execute_is_routed_to_the_ui_with_its_args() {
+        let tool_call = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_local\",\"type\":\"function\",\"function\":{\"name\":\"local_execute\",\"arguments\":\"{\\\"command\\\":\\\"Write-Output hi\\\",\\\"reason\\\":\\\"r\\\",\\\"purpose\\\":\\\"p\\\",\\\"effect\\\":\\\"e\\\",\\\"expected\\\":\\\"x\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let final_text = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"本机命令完成\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let root = temp_dir("local-routing");
+        let (base_url, _requests, server) =
+            start_mock_server(vec![tool_call.into(), final_text.into()]);
+        let config = test_config(&root, base_url);
+        let session = AgentSession::spawn(config);
+        session.prompt("检查本机").unwrap();
+
+        let mut saw_local = false;
+        let mut saw_tool_end = false;
+        let mut settled = None;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            match session.events.recv_timeout(Duration::from_millis(500)) {
+                Ok(AgentEvent::LocalAction {
+                    id,
+                    action,
+                    args,
+                    reply,
+                }) => {
+                    assert_eq!(id, "call_local");
+                    assert_eq!(action, LocalActionKind::Execute);
+                    assert_eq!(args["command"], "Write-Output hi");
+                    saw_local = true;
+                    reply.send(ToolReply::ok("本机输出 hi")).unwrap();
+                }
+                Ok(AgentEvent::ToolEnd {
+                    name,
+                    output,
+                    is_error,
+                    ..
+                }) => {
+                    assert_eq!(name, LOCAL_EXECUTE_TOOL);
+                    assert_eq!(output, "本机输出 hi");
+                    assert!(!is_error);
+                    saw_tool_end = true;
+                }
+                Ok(AgentEvent::AgentSettled { aborted }) => {
+                    settled = Some(aborted);
+                    break;
+                }
+                Ok(AgentEvent::Error(message)) => panic!("agent error: {message}"),
+                Ok(_) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(saw_local, "local_execute must be routed to the UI");
+        assert!(saw_tool_end);
+        assert_eq!(settled, Some(false));
+        drop(session);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_local_command_captures_utf8_powershell_output() {
+        let root = temp_dir("local-exec");
+        std::fs::create_dir_all(&root).unwrap();
+        let reply = run_local_command("Write-Output 'hello-local'; Write-Output '第二行'", &root);
+        assert!(!reply.is_error, "{}", reply.output);
+        assert!(reply.output.contains("hello-local"), "{}", reply.output);
+        assert!(reply.output.contains("第二行"), "{}", reply.output);
         let _ = std::fs::remove_dir_all(&root);
     }
 

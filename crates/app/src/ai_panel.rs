@@ -625,6 +625,10 @@ impl AiPanel {
             AgentEvent::TerminalTool { .. } => {
                 // Handled by App; the card was already created by ToolStart.
             }
+            AgentEvent::LocalAction { .. } => {
+                // Handled by App (directory permission / approval); the tool
+                // card was already created by ToolStart.
+            }
             AgentEvent::ToolEnd {
                 id,
                 name,
@@ -1424,13 +1428,13 @@ impl AiPanel {
                             let dir_response = widgets::small_button(ui, dir_label, Btn::Subtle)
                                 .on_hover_text(match dir {
                                     DirectoryPermission::ReadOnly => {
-                                        i18n::tr("目录权限：仅可查看。Agent 只能读取工作区/技能文件及生成产出文档。")
+                                        i18n::tr("目录权限：仅可查看。Agent 只能读取工作区/技能文件及生成产出文档，不能写入或执行本机命令。")
                                     }
                                     DirectoryPermission::WorkspaceWrite => {
-                                        i18n::tr("目录权限：工作区内修改。Agent 可在当前工作目录写入/覆盖文本文件，不能越界。")
+                                        i18n::tr("目录权限：工作区内修改。Agent 可在当前工作目录写入/覆盖文件、以它为启动目录运行本机命令；每次写入或命令都要你逐条审批。")
                                     }
                                     DirectoryPermission::FullAccess => {
-                                        i18n::tr("目录权限：完全权限。Agent 可读写当前系统用户可访问的本地文件，不受工作区限制。")
+                                        i18n::tr("目录权限：完全权限。Agent 可读写任意本地文件，并可直接执行本机 PowerShell 命令（仍记入审批记录）。")
                                     }
                                 });
                             dir_anchor = dir_response.rect;
@@ -1689,13 +1693,13 @@ fn draw_composer_menu(
                             ] {
                                 let description = match option {
                                     DirectoryPermission::ReadOnly => {
-                                        "仅可查看 · 读取工作区与技能文件、生成产出文档；不能修改工作区"
+                                        "仅可查看 · 读取工作区与技能文件、生成产出文档；不能写入或执行本机命令"
                                     }
                                     DirectoryPermission::WorkspaceWrite => {
-                                        "工作区内修改 · 可写入或覆盖当前工作目录内的文本文件，不能越界"
+                                        "工作区内修改 · 工作目录内写入/运行本机命令，每次写入或命令都需逐条审批"
                                     }
                                     DirectoryPermission::FullAccess => {
-                                        "完全权限 · 可读写当前系统用户可访问的本地文件，不受工作区限制"
+                                        "完全权限 · 任意路径读写 + 可直接执行本机 PowerShell 命令"
                                     }
                                 };
                                 let description = i18n::tr(description);
@@ -1706,7 +1710,7 @@ fn draw_composer_menu(
                             }
                             ui.separator();
                             ui.label(
-                                RichText::new("完全权限会解除工作区限制，可访问当前系统用户可读写的任意本地路径；只建议在可信任务中开启。")
+                                RichText::new("完全权限：任意路径读写，并可直接执行本机 PowerShell 命令（仍记入审批记录）；工作区内修改下每次写入/命令都会弹审批。只建议在可信任务中开启。")
                                     .size(9.5)
                                     .color(theme::faint()),
                             );
@@ -3151,7 +3155,7 @@ fn draw_code_block(ui: &mut Ui, lang: &str, content: &str, actions: &mut Vec<AiA
 
 fn tool_arg_lines(name: &str, args: &Value) -> Vec<String> {
     match name {
-        "terminal_execute" => {
+        "terminal_execute" | "local_execute" => {
             let mut lines = Vec::new();
             if let Some(cmd) = args.get("command").and_then(Value::as_str) {
                 lines.push(format!("$ {cmd}"));
@@ -3191,7 +3195,7 @@ fn tool_badges(item: &AgentItem) -> Vec<(String, Color32)> {
     // Lifecycle state (等待审批 / 运行中 / 已回读 / 失败 / 已拒绝 / 已取消)
     // is rendered once, in the header's right-hand status cluster. Badges here
     // describe the tool's kind and risk only.
-    if name == "terminal_execute" {
+    if name == "terminal_execute" || name == "local_execute" {
         if let Some(command) = args.get("command").and_then(Value::as_str) {
             let risk = rs_shell_core::safety::assess(command);
             let (label, color) = match risk {

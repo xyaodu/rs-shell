@@ -164,6 +164,8 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         // ------------------------------------------------------------------
         "执行命令" => "Execute command",
         "写入输入行" => "Type input line",
+        "本机命令" => "Local command",
+        "写入本机文件" => "Write local file",
         "等待你的决定" => "Waiting for your decision",
         "已批准" => "Approved",
         "已拒绝" => "Denied",

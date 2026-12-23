@@ -18,7 +18,7 @@ use eframe::egui::{
     Stroke, Ui, Vec2,
 };
 use rs_shell_core::agent::{
-    self, AgentConfig, AgentEvent, AgentSession, TerminalTool, ToolReply,
+    self, AgentConfig, AgentEvent, AgentSession, LocalActionKind, TerminalTool, ToolReply,
 };
 use rs_shell_core::analysis;
 use rs_shell_core::config::{
@@ -207,6 +207,14 @@ fn format_artifact_age(modified: u64) -> String {
 /// Whether the runtime UI language is English.
 fn ui_en() -> bool {
     i18n::language() == config::UiLanguage::En
+}
+
+fn local_arg(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
 }
 
 /// Localized, platform-appropriate name of the credential backend for
@@ -1339,6 +1347,10 @@ struct CommandManagerDraft {
 enum ApprovalKind {
     Execute,
     Type,
+    /// `local_execute`: run PowerShell on this computer after approval.
+    LocalExecute,
+    /// `write_workspace_file`: write a local file after approval (WorkspaceWrite).
+    LocalWrite,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -1395,6 +1407,8 @@ struct Approval {
     tab_id: u64,
     host: String,
     record_id: u64,
+    /// Optional content shown in the approval modal (local file writes).
+    content: Option<String>,
 }
 
 struct PendingExec {
@@ -1406,6 +1420,17 @@ struct PendingExec {
     initial_screen: String,
     last_screen: String,
     record_id: u64,
+}
+
+/// One PowerShell command running on this computer for the Agent. The worker
+/// thread owns stdout/stderr capture; the UI polls this receiver and answers
+/// the model tool call once it completes.
+struct PendingLocalExec {
+    tool_id: String,
+    reply: ToolSender<ToolReply>,
+    record_id: u64,
+    started: Instant,
+    rx: mpsc::Receiver<ToolReply>,
 }
 
 /// One in-flight `server_info` tool request waiting for the SSH task to return
@@ -1592,6 +1617,7 @@ pub struct App {
     pending_approvals: Vec<Approval>,
     pending_artifacts: PendingArtifacts,
     pending_exec: HashMap<u64, PendingExec>,
+    pending_local_execs: Vec<PendingLocalExec>,
     next_exec_id: u64,
     pending_system_info: Vec<PendingSystemInfo>,
     next_system_info_id: u64,
@@ -1840,6 +1866,7 @@ impl App {
             pending_approvals: Vec::new(),
             pending_artifacts: PendingArtifacts::default(),
             pending_exec: HashMap::new(),
+            pending_local_execs: Vec::new(),
             next_exec_id: 1,
             pending_system_info: Vec::new(),
             next_system_info_id: 1,
@@ -2064,9 +2091,19 @@ impl App {
     }
 
     fn sync_active_session(&mut self) {
+        self.sync_active_session_items();
+        if let Some(index) = self.active_session_index() {
+            self.sessions[index].updated_at = now_unix_secs();
+        }
+    }
+
+    /// Copy the in-memory transcript back to the active conversation without
+    /// touching `updated_at`. Merely switching conversations (or creating a
+    /// new task) must not reshuffle the "最近更新" order; only actual new
+    /// activity should move a conversation.
+    fn sync_active_session_items(&mut self) {
         if let Some(index) = self.active_session_index() {
             self.sessions[index].items = session_items_from_ui(&self.ai.items);
-            self.sessions[index].updated_at = now_unix_secs();
         }
     }
 
@@ -2084,7 +2121,7 @@ impl App {
         if id == self.active_session || !self.sessions.iter().any(|session| session.id == id) {
             return;
         }
-        self.sync_active_session();
+        self.sync_active_session_items();
         self.save_sessions();
         self.active_session = id;
         self.ai.reset_chat();
@@ -2119,7 +2156,7 @@ impl App {
         } else {
             clean_title.chars().take(40).collect()
         };
-        self.sync_active_session();
+        self.sync_active_session_items();
         self.save_sessions();
         let record = SessionRecord::new_task(title.clone(), work_dir);
         let id = record.id.clone();
@@ -2448,6 +2485,17 @@ impl App {
                     .mark(item.record_id, ApprovalStatus::Cancelled, Some(detail));
             }
         }
+        // Local PowerShell commands run on a detached thread that cannot be
+        // interrupted here; stop waiting for them, drop their reply channels
+        // and mark the audit record as cancelled.
+        let local = std::mem::take(&mut self.pending_local_execs);
+        for item in local {
+            if item.record_id != 0 {
+                self.approval_log
+                    .mark(item.record_id, ApprovalStatus::Cancelled, Some(detail));
+            }
+            let _ = item.reply.send(ToolReply::err(format!("已取消：{detail}")));
+        }
         self.save_approval_log();
     }
 
@@ -2753,6 +2801,12 @@ impl App {
                     args,
                     reply,
                 } => self.handle_terminal_tool(&id, &name, &args, reply),
+                AgentEvent::LocalAction {
+                    id,
+                    action,
+                    args,
+                    reply,
+                } => self.handle_local_action(&id, action, args, reply),
                 other => {
                     if let AgentEvent::ToolStart { id, name, args } = &other {
                         self.pending_artifacts.start(id, name, args);
@@ -3287,6 +3341,7 @@ impl App {
                     tab_id,
                     host,
                     record_id,
+                    content: None,
                 });
                 if self.cfg.agent.terminal_full_access {
                     // 完全权限：仍走同一执行/记录路径，只是不再进入人工审批弹窗。
@@ -3376,6 +3431,7 @@ impl App {
                     tab_id,
                     host,
                     record_id,
+                    content: None,
                 });
                 if self.cfg.agent.terminal_full_access {
                     // 完全权限：仍走同一执行/记录路径，只是不再进入人工审批弹窗。
@@ -3385,6 +3441,293 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Enforce the directory permission for an Agent request that targets this
+    /// computer. The prompt tells the model the rules, but this Rust-side gate
+    /// is authoritative: ReadOnly denies, WorkspaceWrite asks the user for
+    /// every write/command, FullAccess runs directly (still audited).
+    fn handle_local_action(
+        &mut self,
+        id: &str,
+        action: LocalActionKind,
+        args: Value,
+        reply: ToolSender<ToolReply>,
+    ) {
+        let permission = self.cfg.agent.directory_permission;
+        let work_dir = self.active_work_dir();
+        let work_dir_label = work_dir.display().to_string();
+        if !permission.allows_write() {
+            self.reject_tool(
+                id,
+                reply,
+                "目录权限为「仅可查看」：不能修改本地文件或执行本机命令。请先在输入框底栏切换目录权限。",
+                ToolApproval::Denied,
+            );
+            return;
+        }
+        let full_access = permission == DirectoryPermission::FullAccess;
+        match action {
+            LocalActionKind::Execute => {
+                let command = args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                if command.is_empty() {
+                    self.reject_tool(
+                        id,
+                        reply,
+                        "local_execute 需要 command 参数",
+                        ToolApproval::Denied,
+                    );
+                    return;
+                }
+                let reason = local_arg(&args, "reason");
+                let purpose = local_arg(&args, "purpose");
+                let effect = local_arg(&args, "effect");
+                let expected = local_arg(&args, "expected");
+                let host = format!("本机 PowerShell · {work_dir_label}");
+                let record_id = self.record_approval_request(
+                    ApprovalRecordKind::LocalExecute,
+                    &command,
+                    &reason,
+                    &purpose,
+                    &effect,
+                    &expected,
+                    &host,
+                    id,
+                );
+                if full_access {
+                    // FullAccess: no approval; still recorded in the audit log.
+                    self.ai.mark_tool_approval(id, Some(ToolApproval::Approved));
+                    self.spawn_local_command(id, &command, work_dir, reply, record_id);
+                } else {
+                    self.pending_approvals.push(Approval {
+                        tool_id: id.to_string(),
+                        reply,
+                        kind: ApprovalKind::LocalExecute,
+                        command,
+                        reason,
+                        purpose,
+                        effect,
+                        expected,
+                        tab_id: 0,
+                        host,
+                        record_id,
+                        content: None,
+                    });
+                    self.ai.mark_tool_approval(id, Some(ToolApproval::Pending));
+                }
+            }
+            LocalActionKind::WriteFile => {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let content = args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if path.is_empty() {
+                    self.reject_tool(
+                        id,
+                        reply,
+                        "write_workspace_file 需要 path 参数",
+                        ToolApproval::Denied,
+                    );
+                    return;
+                }
+                let scope = if full_access {
+                    i18n::tr("本机任意路径").to_string()
+                } else {
+                    format!("{} {work_dir_label}", i18n::tr("会话工作目录"))
+                };
+                let purpose = Some(if full_access {
+                    i18n::tr("写入/覆盖本机文件（完全权限）").to_string()
+                } else {
+                    i18n::tr("写入/覆盖会话工作目录内的文件（需审批）").to_string()
+                });
+                let effect = Some(format!(
+                    "{}：{}（{} 字符，范围：{scope}）",
+                    i18n::tr("写入或覆盖文件"),
+                    path,
+                    content.chars().count()
+                ));
+                let expected = Some(i18n::tr("文件内容变为审批中预览的内容").to_string());
+                let reason = local_arg(&args, "reason")
+                    .or_else(|| Some(i18n::tr("Agent 请求写入本地文件").to_string()));
+                let host = format!("本机文件 · {work_dir_label}");
+                let record_id = self.record_approval_request(
+                    ApprovalRecordKind::LocalWrite,
+                    &path,
+                    &reason,
+                    &purpose,
+                    &effect,
+                    &expected,
+                    &host,
+                    id,
+                );
+                if full_access {
+                    let result = rs_shell_core::agent::write_local_file(&args, &work_dir, true);
+                    self.finish_local_write(id, reply, record_id, result);
+                } else {
+                    self.pending_approvals.push(Approval {
+                        tool_id: id.to_string(),
+                        reply,
+                        kind: ApprovalKind::LocalWrite,
+                        command: path,
+                        reason,
+                        purpose,
+                        effect,
+                        expected,
+                        tab_id: 0,
+                        host,
+                        record_id,
+                        content: Some(content.clone()),
+                    });
+                    self.ai.mark_tool_approval(id, Some(ToolApproval::Pending));
+                }
+            }
+        }
+    }
+
+    fn finish_local_write(
+        &mut self,
+        id: &str,
+        reply: ToolSender<ToolReply>,
+        record_id: u64,
+        result: ToolReply,
+    ) {
+        let ok = !result.is_error;
+        self.mark_approval_record(
+            record_id,
+            if ok {
+                ApprovalStatus::Succeeded
+            } else {
+                ApprovalStatus::Failed
+            },
+            Some(if ok {
+                i18n::tr("已写入本机文件")
+            } else {
+                i18n::tr("写入本机文件失败")
+            }),
+        );
+        self.ai.mark_tool_approval(
+            id,
+            Some(if ok {
+                ToolApproval::Approved
+            } else {
+                ToolApproval::Denied
+            }),
+        );
+        let _ = reply.send(result);
+    }
+
+    fn spawn_local_command(
+        &mut self,
+        id: &str,
+        command: &str,
+        work_dir: PathBuf,
+        reply: ToolSender<ToolReply>,
+        record_id: u64,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let threaded = command.to_string();
+        std::thread::spawn(move || {
+            let result = rs_shell_core::agent::run_local_command(&threaded, &work_dir);
+            let _ = tx.send(result);
+        });
+        self.pending_local_execs.push(PendingLocalExec {
+            tool_id: id.to_string(),
+            reply,
+            record_id,
+            started: Instant::now(),
+            rx,
+        });
+        self.mark_approval_record(
+            record_id,
+            ApprovalStatus::Running,
+            Some(i18n::tr("正在本机执行 PowerShell 命令")),
+        );
+        self.toast(if ui_en() {
+            format!("Running on this computer: {command}")
+        } else {
+            format!("正在本机执行：{command}")
+        });
+    }
+
+    /// Collect finished local PowerShell commands (run on a worker thread) and
+    /// answer the waiting Agent tool call. A command that runs over 5 minutes
+    /// is abandoned with a clear timeout message.
+    fn poll_local_execs(&mut self) {
+        if self.pending_local_execs.is_empty() {
+            return;
+        }
+        let mut finished: Vec<(PendingLocalExec, ToolReply)> = Vec::new();
+        let mut index = 0;
+        while index < self.pending_local_execs.len() {
+            let timed_out = self.pending_local_execs[index].started.elapsed()
+                >= Duration::from_secs(300);
+            match self.pending_local_execs[index].rx.try_recv() {
+                Ok(result) => {
+                    let item = self.pending_local_execs.remove(index);
+                    finished.push((item, result));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let item = self.pending_local_execs.remove(index);
+                    finished.push((item, ToolReply::err("本机 PowerShell 线程意外退出")));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    if timed_out {
+                        let item = self.pending_local_execs.remove(index);
+                        finished.push((
+                            item,
+                            ToolReply::err(
+                                "本机命令超过 300 秒未结束，已放弃等待（命令可能仍在后台运行）",
+                            ),
+                        ));
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+        }
+        if finished.is_empty() {
+            return;
+        }
+        for (item, result) in finished {
+            let ok = !result.is_error;
+            if item.record_id != 0 {
+                self.approval_log.mark(
+                    item.record_id,
+                    if ok {
+                        ApprovalStatus::Succeeded
+                    } else {
+                        ApprovalStatus::Failed
+                    },
+                    Some(if ok {
+                        i18n::tr("本机命令已完成并回读输出")
+                    } else {
+                        i18n::tr("本机命令未成功完成")
+                    }),
+                );
+            }
+            self.ai.mark_tool_approval(
+                &item.tool_id,
+                Some(if ok {
+                    ToolApproval::Approved
+                } else {
+                    ToolApproval::Denied
+                }),
+            );
+            let _ = item.reply.send(result);
+        }
+        self.save_approval_log();
     }
 
     fn deny_all_approvals(&mut self, reason: &str, badge: ToolApproval) {
@@ -3451,7 +3794,26 @@ impl App {
         let approval = self.pending_approvals.remove(0);
         let tool_id = approval.tool_id.clone();
         let record_id = approval.record_id;
-        if !self.cfg.agent.mode.is_read_write() {
+        let local_kind = matches!(
+            approval.kind,
+            ApprovalKind::LocalExecute | ApprovalKind::LocalWrite
+        );
+        if local_kind
+            && !self.cfg.agent.directory_permission.allows_write()
+        {
+            self.mark_approval_record(
+                record_id,
+                ApprovalStatus::Cancelled,
+                Some(i18n::tr("目录权限已变为仅可查看：已取消本机写入或执行")),
+            );
+            self.ai
+                .mark_tool_approval(&tool_id, Some(ToolApproval::Cancelled));
+            let _ = approval
+                .reply
+                .send(ToolReply::err("目录权限已变为仅可查看：已取消本机写入或执行"));
+            return;
+        }
+        if !local_kind && !self.cfg.agent.mode.is_read_write() {
             self.mark_approval_record(
                 record_id,
                 ApprovalStatus::Cancelled,
@@ -3475,6 +3837,12 @@ impl App {
                     "用户拒绝了执行该命令。不要绕过或重试，询问用户下一步，或给出替代的手动命令。"
                 }
                 ApprovalKind::Type => "用户拒绝了写入终端输入行。",
+                ApprovalKind::LocalExecute => {
+                    "用户拒绝了在本机执行该命令。不要绕过或重试，询问用户下一步，或给出替代的手动命令。"
+                }
+                ApprovalKind::LocalWrite => {
+                    "用户拒绝了写入该本地文件。不要绕过或重试，询问用户下一步。"
+                }
             };
             self.ai
                 .mark_tool_approval(&tool_id, Some(ToolApproval::Denied));
@@ -3482,24 +3850,29 @@ impl App {
             self.toast(i18n::tr("已拒绝 Agent 请求"));
             return;
         }
-        let Some(index) = self.tabs.iter().position(|tab| tab.id == approval.tab_id) else {
-            self.mark_approval_record(
-                record_id,
-                ApprovalStatus::Cancelled,
-                Some(i18n::tr("目标终端标签已关闭")),
-            );
-            self.ai
-                .mark_tool_approval(&tool_id, Some(ToolApproval::Cancelled));
-            let _ = approval.reply.send(ToolReply::err("目标终端标签已关闭"));
-            return;
+        let index = if local_kind {
+            0
+        } else {
+            let Some(index) = self.tabs.iter().position(|tab| tab.id == approval.tab_id) else {
+                self.mark_approval_record(
+                    record_id,
+                    ApprovalStatus::Cancelled,
+                    Some(i18n::tr("目标终端标签已关闭")),
+                );
+                self.ai
+                    .mark_tool_approval(&tool_id, Some(ToolApproval::Cancelled));
+                let _ = approval.reply.send(ToolReply::err("目标终端标签已关闭"));
+                return;
+            };
+            if !self.tabs[index].connected() {
+                self.mark_approval_record(record_id, ApprovalStatus::Cancelled, Some(i18n::tr("目标终端未连接")));
+                self.ai
+                    .mark_tool_approval(&tool_id, Some(ToolApproval::Cancelled));
+                let _ = approval.reply.send(ToolReply::err("目标终端未连接"));
+                return;
+            }
+            index
         };
-        if !self.tabs[index].connected() {
-            self.mark_approval_record(record_id, ApprovalStatus::Cancelled, Some(i18n::tr("目标终端未连接")));
-            self.ai
-                .mark_tool_approval(&tool_id, Some(ToolApproval::Cancelled));
-            let _ = approval.reply.send(ToolReply::err("目标终端未连接"));
-            return;
-        }
         match approval.kind {
             ApprovalKind::Type => {
                 let result: Result<(), String> = match self.tabs[index].session.as_ref() {
@@ -3596,6 +3969,23 @@ impl App {
                 self.ai
                     .mark_tool_approval(&tool_id, Some(ToolApproval::Approved));
                 self.toast(if ui_en() { format!("Filled the command into the left terminal and pressed Enter: {command}") } else { format!("已把命令填入左侧终端并回车：{command}") });
+            }
+            ApprovalKind::LocalExecute => {
+                let command = approval.command.clone();
+                let work_dir = self.active_work_dir();
+                self.ai
+                    .mark_tool_approval(&tool_id, Some(ToolApproval::Approved));
+                self.spawn_local_command(&tool_id, &command, work_dir, approval.reply, record_id);
+            }
+            ApprovalKind::LocalWrite => {
+                let work_dir = self.active_work_dir();
+                let content = approval.content.clone().unwrap_or_default();
+                let args = json!({
+                    "path": approval.command,
+                    "content": content,
+                });
+                let result = rs_shell_core::agent::write_local_file(&args, &work_dir, false);
+                self.finish_local_write(&tool_id, approval.reply, record_id, result);
             }
         }
     }
@@ -9684,7 +10074,6 @@ impl App {
                                                     session.work_dir
                                                 ))
                                                 .clicked()
-                                                && !selected
                                             {
                                                 activate = Some(session.id.clone());
                                             }
@@ -9720,6 +10109,16 @@ impl App {
         }
         if let Some(id) = activate {
             self.activate_session(id);
+            // Picking a conversation from the recent-tasks list should reveal
+            // that conversation: close the chooser and make sure the Agent
+            // column (where the transcript lives) is visible.
+            self.show_sessions = false;
+            self.cfg.ui.show_sessions_panel = false;
+            if !self.show_ai {
+                self.show_ai = true;
+                self.cfg.ui.show_ai_panel = true;
+            }
+            self.save_config();
         }
         if hide {
             self.show_sessions = false;
@@ -10062,13 +10461,13 @@ impl App {
                     self.restart_agent_keeping_chat();
                     let notice = match permission {
                         DirectoryPermission::ReadOnly => {
-                            i18n::tr("已切换目录权限为「仅可查看」：Agent 只能读取工作区/技能文件并生成产出文档，不能修改工作区文件。")
+                            i18n::tr("已切换目录权限为「仅可查看」：Agent 只能读取工作区/技能文件并生成产出文档，不能写入或执行本机命令。")
                         }
                         DirectoryPermission::WorkspaceWrite => {
-                            i18n::tr("已切换目录权限为「工作区内修改」：Agent 可用 write_workspace_file 在当前工作目录内写入/覆盖文本文件；工作区之外始终不可写。")
+                            i18n::tr("已切换目录权限为「工作区内修改」：Agent 可在当前工作目录写入/覆盖文件、以它为启动目录运行本机命令；每次写入或命令都需你逐条审批。")
                         }
                         DirectoryPermission::FullAccess => {
-                            i18n::tr("已切换目录权限为「完全权限」：Agent 可读写当前系统用户可访问的本地文件，不受工作区限制（支持绝对路径）。请仅在可信任务中使用。")
+                            i18n::tr("已切换目录权限为「完全权限」：Agent 可读写任意本地文件，并可直接执行本机 PowerShell 命令（仍记入审批记录）。请仅在可信任务中使用。")
                         }
                     };
                     self.ai.push_notice(notice);
@@ -11288,14 +11687,21 @@ impl App {
         let effect = first.effect.clone();
         let expected = first.expected.clone();
         let host = first.host.clone();
+        let local_content = first.content.clone();
         let queue_len = self.pending_approvals.len();
-        let risk = safety::assess(&command);
+        let risk = if kind == ApprovalKind::LocalWrite {
+            safety::Risk::Safe
+        } else {
+            safety::assess(&command)
+        };
         let mut decision: Option<bool> = None;
         let mut readonly_review = false;
-        let title = match kind {
+        let title = i18n::tr(match kind {
             ApprovalKind::Execute => "Agent 请求在左侧终端执行命令",
             ApprovalKind::Type => "Agent 请求写入终端输入行",
-        };
+            ApprovalKind::LocalExecute => "Agent 请求在本机执行 PowerShell 命令",
+            ApprovalKind::LocalWrite => "Agent 请求写入本机文件",
+        });
         let width = 680.0;
         widgets::modal(ctx, "approval", width, |ui| {
             if modal_header(
@@ -11315,19 +11721,33 @@ impl App {
                 })
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    let target_line = match kind {
+                        ApprovalKind::Execute => if ui_en() {
+                            format!("Target terminal: {host} · Left terminal · fill and press Enter")
+                        } else {
+                            format!("目标终端：{host} · 左侧终端 · 直接填入并回车")
+                        },
+                        ApprovalKind::Type => if ui_en() {
+                            format!("Target terminal: {host} · Terminal input line")
+                        } else {
+                            format!("目标终端：{host} · 终端输入行")
+                        },
+                        ApprovalKind::LocalExecute => if ui_en() {
+                            format!("This computer · {host}")
+                        } else {
+                            format!("本机（此电脑）· {host}")
+                        },
+                        ApprovalKind::LocalWrite => if ui_en() {
+                            format!("This computer · local file · {host}")
+                        } else {
+                            format!("本机（此电脑）· 本地文件 · {host}")
+                        },
+                    };
                     ui.label(
-                        RichText::new(if ui_en() { format!("Target terminal: {host} · {}", match kind { ApprovalKind::Execute => "Left terminal · fill and press Enter", ApprovalKind::Type => "Terminal input line" }) } else { format!(
-                            "目标终端：{host} · {}",
-                            match kind {
-                                ApprovalKind::Execute => "左侧终端 · 直接填入并回车",
-                                ApprovalKind::Type => "终端输入行",
-                            }
-                        ) })
-                        .size(11.5)
-                        .color(theme::muted()),
+                        RichText::new(target_line).size(11.5).color(theme::muted()),
                     );
                     ui.add_space(7.0);
-                    if kind == ApprovalKind::Execute {
+                    if matches!(kind, ApprovalKind::Execute | ApprovalKind::LocalExecute) {
                         for (label, value, color) in [
                             (
                                 "命令解析 · 这条命令做什么",
@@ -11382,6 +11802,8 @@ impl App {
                         RichText::new(match kind {
                             ApprovalKind::Execute => "即将在远端主机执行：",
                             ApprovalKind::Type => "即将写入远端终端输入行（不按回车）：",
+                            ApprovalKind::LocalExecute => "即将在这台电脑上执行（PowerShell）：",
+                            ApprovalKind::LocalWrite => "即将写入/覆盖本机文件（目标路径）：",
                         })
                         .size(11.0)
                         .color(theme::muted()),
@@ -11402,6 +11824,41 @@ impl App {
                                 )
                                 .wrap(),
                             );
+                            if kind == ApprovalKind::LocalWrite {
+                                if let Some(content) = local_content.as_deref() {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(if ui_en() {
+                                            "File content (preview)"
+                                        } else {
+                                            "文件内容（预览）"
+                                        })
+                                        .size(10.0)
+                                        .color(theme::muted()),
+                                    );
+                                    ui.add_space(3.0);
+                                    let preview = truncate_chars(content, 1600);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(preview)
+                                                .font(theme::mono_font(11.2))
+                                                .color(theme::text_dim()),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if content.chars().count() > 1600 {
+                                        ui.label(
+                                            RichText::new(if ui_en() {
+                                                "…preview truncated; the full content will be written"
+                                            } else {
+                                                "…预览已截断，审批后将写入完整内容"
+                                            })
+                                            .size(9.5)
+                                            .color(theme::faint()),
+                                        );
+                                    }
+                                }
+                            }
                         });
                     ui.add_space(8.0);
                     let (risk_color, risk_text) = match &risk {
@@ -11426,6 +11883,12 @@ impl App {
                         ApprovalKind::Type => {
                             "批准后只把单行文本写入终端输入行，不会按回车；需要你按回车才会执行。拒绝后 Agent 不会重试。"
                         }
+                        ApprovalKind::LocalExecute => {
+                            "批准后会在本机（此电脑）用 PowerShell 执行这条命令并采集输出。工作区内修改下命令以当前会话的工作目录为启动目录，只应修改该目录内的文件；完全权限下不弹此窗、直接执行。本次执行会记录到审批记录。拒绝后 Agent 不会重试或绕过。"
+                        }
+                        ApprovalKind::LocalWrite => {
+                            "批准后才会写入/覆盖目标文件：工作区内修改仅允许会话工作目录内的相对路径；完全权限下不弹此窗、直接写入。拒绝后 Agent 不会重试或绕过。"
+                        }
                     };
                     ui.add(
                         egui::Label::new(RichText::new(note).size(10.5).color(theme::faint()))
@@ -11448,7 +11911,8 @@ impl App {
                     let _ = widgets::kbd(ui, "↵");
                     ui.label(RichText::new("批准").size(10.5).color(theme::faint()));
                     ui.add_space(6.0);
-                    if widgets::small_button(ui, i18n::tr("只读复核当前回显"), Btn::Ghost)
+                    if !matches!(kind, ApprovalKind::LocalExecute | ApprovalKind::LocalWrite)
+                        && widgets::small_button(ui, i18n::tr("只读复核当前回显"), Btn::Ghost)
                         .on_hover_text(
                             i18n::tr("让模型基于当前终端回显与已保存记录给出观察和下一步建议；不运行命令，也不会改变待审批状态。"),
                         )
@@ -11460,6 +11924,8 @@ impl App {
                         let approve_label = match kind {
                             ApprovalKind::Execute => i18n::tr("批准并执行"),
                             ApprovalKind::Type => i18n::tr("批准写入"),
+                            ApprovalKind::LocalExecute => i18n::tr("批准并执行"),
+                            ApprovalKind::LocalWrite => i18n::tr("批准写入"),
                         };
                         if widgets::small_button(ui, approve_label, Btn::Primary).clicked() {
                             decision = Some(true);
@@ -17802,6 +18268,7 @@ impl eframe::App for App {
         self.drain_events();
         self.drain_agent();
         self.poll_pending_exec();
+        self.poll_local_execs();
         self.poll_readonly_review();
         self.schedule_probe();
         if ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::K))
