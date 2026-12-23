@@ -1140,16 +1140,18 @@ enum SettingsSection {
     Background,
     Layout,
     Language,
+    Update,
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 6] = [
+    const ALL: [SettingsSection; 7] = [
         SettingsSection::Model,
         SettingsSection::Agent,
         SettingsSection::Appearance,
         SettingsSection::Background,
         SettingsSection::Layout,
         SettingsSection::Language,
+        SettingsSection::Update,
     ];
 
     fn label(self) -> &'static str {
@@ -1160,6 +1162,7 @@ impl SettingsSection {
             SettingsSection::Background => "背景图",
             SettingsSection::Layout => "窗口与布局",
             SettingsSection::Language => "语言",
+            SettingsSection::Update => "版本与更新",
         })
     }
 }
@@ -1433,6 +1436,21 @@ struct PendingLocalExec {
     rx: mpsc::Receiver<ToolReply>,
 }
 
+#[derive(Clone)]
+enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate { current: String, latest: String },
+    Available { version: String },
+    Downloading { version: String },
+    Error(String),
+}
+
+enum UpdateMessage {
+    Checked(Result<rs_shell_core::update::CheckResult, String>),
+    Staged(Result<rs_shell_core::update::StagedUpdate, String>),
+}
+
 /// One in-flight `server_info` tool request waiting for the SSH task to return
 /// the fixed read-only OS probe result.
 struct PendingSystemInfo {
@@ -1618,6 +1636,9 @@ pub struct App {
     pending_artifacts: PendingArtifacts,
     pending_exec: HashMap<u64, PendingExec>,
     pending_local_execs: Vec<PendingLocalExec>,
+    update_state: UpdateUiState,
+    update_confirm: Option<rs_shell_core::update::ReleaseInfo>,
+    update_rx: Option<mpsc::Receiver<UpdateMessage>>,
     next_exec_id: u64,
     pending_system_info: Vec<PendingSystemInfo>,
     next_system_info_id: u64,
@@ -1867,6 +1888,9 @@ impl App {
             pending_artifacts: PendingArtifacts::default(),
             pending_exec: HashMap::new(),
             pending_local_execs: Vec::new(),
+            update_state: UpdateUiState::Idle,
+            update_confirm: None,
+            update_rx: None,
             next_exec_id: 1,
             pending_system_info: Vec::new(),
             next_system_info_id: 1,
@@ -11661,6 +11685,7 @@ impl App {
         self.conversation_picker_window(ctx);
         self.approval_log_window(ctx);
         self.about_window(ctx);
+        self.update_window(ctx);
         // The approval dialog is last so it is always on top.
         self.approval_window(ctx);
         self.draw_toast(ctx);
@@ -12965,8 +12990,215 @@ impl App {
         }
     }
 
+    fn start_update_check(&mut self) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+        ) {
+            return;
+        }
+        self.update_state = UpdateUiState::Checking;
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateMessage::Checked(
+                rs_shell_core::update::check_for_update(),
+            ));
+        });
+    }
+
+    fn start_update_download(&mut self, release: rs_shell_core::update::ReleaseInfo) {
+        self.update_confirm = None;
+        self.update_state = UpdateUiState::Downloading {
+            version: release.version.clone(),
+        };
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(UpdateMessage::Staged(
+                rs_shell_core::update::download_and_stage(&release),
+            ));
+        });
+    }
+
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.update_rx else {
+            return;
+        };
+        let message = match rx.try_recv() {
+            Ok(message) => message,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.update_rx = None;
+                self.update_state = UpdateUiState::Error(i18n::tr("更新任务意外中断").into());
+                return;
+            }
+        };
+        self.update_rx = None;
+        match message {
+            UpdateMessage::Checked(Ok(result)) => {
+                if let Some(release) = result.release {
+                    self.update_state = UpdateUiState::Available {
+                        version: release.version.clone(),
+                    };
+                    self.update_confirm = Some(release);
+                } else {
+                    self.update_state = UpdateUiState::UpToDate {
+                        current: result.current.clone(),
+                        latest: result.latest.clone(),
+                    };
+                    let message = if result.current == result.latest {
+                        if ui_en() {
+                            format!("You're on the latest version (v{}).", result.current)
+                        } else {
+                            format!("已经是最新版本了（v{}）", result.current)
+                        }
+                    } else if ui_en() {
+                        format!(
+                            "v{} is already up to date (latest GitHub release: v{}).",
+                            result.current, result.latest
+                        )
+                    } else {
+                        format!(
+                            "当前版本 v{} 已是最新（GitHub 最新发布为 v{}）。",
+                            result.current, result.latest
+                        )
+                    };
+                    self.toast(message);
+                }
+            }
+            UpdateMessage::Checked(Err(error)) => {
+                let message = if ui_en() {
+                    format!("Update check failed: {error}")
+                } else {
+                    format!("检查更新失败：{error}")
+                };
+                self.update_state = UpdateUiState::Error(message.clone());
+                self.toast(message);
+            }
+            UpdateMessage::Staged(Ok(staged)) => {
+                match rs_shell_core::update::apply_update_and_restart(&staged) {
+                    Ok(()) => {
+                        self.update_state = UpdateUiState::Idle;
+                        self.toast(i18n::tr("更新已就绪，正在重启应用…"));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(error) => {
+                        let message = if ui_en() {
+                            format!("Update failed: {error}")
+                        } else {
+                            format!("更新失败：{error}")
+                        };
+                        self.update_state = UpdateUiState::Error(message.clone());
+                        self.toast(message);
+                    }
+                }
+            }
+            UpdateMessage::Staged(Err(error)) => {
+                let message = if ui_en() {
+                    format!("Update failed: {error}")
+                } else {
+                    format!("更新失败：{error}")
+                };
+                self.update_state = UpdateUiState::Error(message.clone());
+                self.toast(message);
+            }
+        }
+    }
+
+    fn update_window(&mut self, ctx: &egui::Context) {
+        let Some(release) = self.update_confirm.clone() else {
+            return;
+        };
+        let mut answer: Option<bool> = None;
+        if escape_pressed(ctx) {
+            answer = Some(false);
+        }
+        let width = 470.0;
+        let current = rs_shell_core::update::current_version();
+        widgets::modal(ctx, "update-confirm", width, |ui| {
+            if modal_header(ui, i18n::tr("发现新版本"), None, width) {
+                answer = Some(false);
+            }
+            egui::Frame::none()
+                .inner_margin(Margin::symmetric(16.0, 14.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(if ui_en() {
+                                format!("Update to the latest version v{}?", release.version)
+                            } else {
+                                format!("是否更新到最新版本 v{}？", release.version)
+                            })
+                            .size(13.5)
+                            .color(theme::text()),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(if ui_en() {
+                            format!("Current v{current} → latest v{}", release.version)
+                        } else {
+                            format!("当前版本 v{current} → 最新版本 v{}", release.version)
+                        })
+                        .size(11.0)
+                        .color(theme::muted()),
+                    );
+                    if !release.name.trim().is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(&release.name)
+                                .size(11.0)
+                                .color(theme::text_dim()),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(i18n::tr(
+                                "将下载便携版更新包，校验 SHA-256 后替换当前 rs-shell.exe，完成后自动重启。当前对话与设置会保留。",
+                            ))
+                            .size(10.5)
+                            .color(theme::faint()),
+                        )
+                        .wrap(),
+                    );
+                });
+            modal_footer(ui, width, |ui| {
+                ui.horizontal(|ui| {
+                    let _ = widgets::kbd(ui, "Esc");
+                    ui.label(RichText::new(i18n::tr("否")).size(10.5).color(theme::faint()));
+                    ui.add_space(10.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::small_button(ui, i18n::tr("是"), Btn::Primary).clicked() {
+                            answer = Some(true);
+                        }
+                        if widgets::small_button(ui, i18n::tr("否"), Btn::Ghost).clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+            });
+        });
+        match answer {
+            Some(true) => self.start_update_download(release),
+            Some(false) => {
+                self.update_confirm = None;
+                self.update_state = UpdateUiState::Idle;
+                self.toast(i18n::tr("已取消更新"));
+            }
+            None => {}
+        }
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context) {
-        if self.settings.is_some() && self.pending_approvals.is_empty() && escape_pressed(ctx) {
+        if self.settings.is_some()
+            && self.pending_approvals.is_empty()
+            && self.update_confirm.is_none()
+            && escape_pressed(ctx)
+        {
             self.settings = None;
             self.reset_settings_transients();
             return;
@@ -13876,6 +14108,141 @@ impl App {
                                 );
                             });
                             ui.add_space(8.0);
+                            }
+                            if self.settings_section == SettingsSection::Update {
+                                widgets::section_header(
+                                    ui,
+                                    i18n::tr("版本与更新"),
+                                    i18n::tr("检查 GitHub 上的最新发布版本；有更新时可一键下载并自动重启"),
+                                );
+                                ui.add_space(9.0);
+                                form_row(ui, i18n::tr("当前版本"), label_width, |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "v{}",
+                                            rs_shell_core::update::current_version()
+                                        ))
+                                        .font(theme::mono_font(12.5))
+                                        .color(theme::text()),
+                                    );
+                                });
+                                ui.add_space(8.0);
+                                form_row(ui, i18n::tr("检查更新"), label_width, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let busy = matches!(
+                                            self.update_state,
+                                            UpdateUiState::Checking
+                                                | UpdateUiState::Downloading { .. }
+                                        );
+                                        let button_label = match self.update_state {
+                                            UpdateUiState::Checking => i18n::tr("检查中…"),
+                                            UpdateUiState::Downloading { .. } => {
+                                                i18n::tr("正在下载更新…")
+                                            }
+                                            _ => i18n::tr("检查更新"),
+                                        };
+                                        let mut start_clicked = false;
+                                        if widgets::small_button(ui, button_label, Btn::Accent)
+                                            .clicked()
+                                            && !busy
+                                        {
+                                            start_clicked = true;
+                                        }
+                                        ui.add_space(8.0);
+                                        let (status, color) = match &self.update_state {
+                                            UpdateUiState::Idle => (
+                                                i18n::tr(
+                                                    "点击「检查更新」获取 GitHub Releases 上的最新版本。",
+                                                )
+                                                .to_string(),
+                                                theme::faint(),
+                                            ),
+                                            UpdateUiState::Checking => (
+                                                i18n::tr("正在检查最新版本…").to_string(),
+                                                theme::muted(),
+                                            ),
+                                            UpdateUiState::UpToDate { current, latest } => {
+                                                if current == latest {
+                                                    (
+                                                        if ui_en() {
+                                                            format!(
+                                                                "You're on the latest version (v{current})."
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "已经是最新版本了（v{current}）。"
+                                                            )
+                                                        },
+                                                        theme::ok(),
+                                                    )
+                                                } else {
+                                                    (
+                                                        if ui_en() {
+                                                            format!(
+                                                                "v{current} is already up to date (latest GitHub release: v{latest})."
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "当前版本 v{current} 已是最新（GitHub 最新发布为 v{latest}）。"
+                                                            )
+                                                        },
+                                                        theme::ok(),
+                                                    )
+                                                }
+                                            }
+                                            UpdateUiState::Available { version } => (
+                                                if ui_en() {
+                                                    format!(
+                                                        "New version v{version} available."
+                                                    )
+                                                } else {
+                                                    format!("发现新版本 v{version}。")
+                                                },
+                                                theme::accent_text(),
+                                            ),
+                                            UpdateUiState::Downloading { version } => (
+                                                if ui_en() {
+                                                    format!(
+                                                        "Downloading and verifying v{version}; the app will restart automatically when done."
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "正在下载并校验 v{version}；完成后会自动替换并重启应用。"
+                                                    )
+                                                },
+                                                theme::accent_text(),
+                                            ),
+                                            UpdateUiState::Error(error) => (
+                                                error.clone(),
+                                                theme::danger(),
+                                            ),
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(status).size(11.0).color(color),
+                                            )
+                                            .wrap(),
+                                        );
+                                        if start_clicked {
+                                            self.start_update_check();
+                                        }
+                                    });
+                                });
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(label_width + 8.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(i18n::tr(
+                                                "更新包从 GitHub Releases 下载，并用发布附带的 SHA256SUMS.txt 校验 SHA-256；替换的是当前 rs-shell.exe，完成后自动重启。",
+                                            ))
+                                            .size(10.0)
+                                            .color(theme::faint()),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                                ui.add_space(8.0);
                             }
                             if let Some(note) = &draft.note {
                                 ui.label(RichText::new(note).size(10.5).color(theme::warn()));
@@ -17529,6 +17896,7 @@ impl App {
             || self.palette_open
             || self.confirm_delete.is_some()
             || self.confirm_delete_folder.is_some()
+            || self.update_confirm.is_some()
             || !self.pending_approvals.is_empty()
             || self.tabs.iter().any(|tab| tab.files.editor_open())
     }
@@ -18269,6 +18637,7 @@ impl eframe::App for App {
         self.drain_agent();
         self.poll_pending_exec();
         self.poll_local_execs();
+        self.poll_update(ctx);
         self.poll_readonly_review();
         self.schedule_probe();
         if ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::K))

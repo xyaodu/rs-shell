@@ -22,6 +22,7 @@ pub mod skill_import;
 pub mod skills;
 pub mod ssh;
 pub mod terminal;
+pub mod update;
 
 pub use config::{
     AgentMode, AgentSettings, AiSettings, AppConfig, AuthMethod, ServerProfile, TunnelKind,
