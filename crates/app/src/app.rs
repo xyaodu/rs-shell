@@ -17316,17 +17316,63 @@ impl App {
                                         (None, Some(os)) => truncate_chars(os, 18),
                                         (None, None) => String::new(),
                                     };
-                                    ui.painter().text(
-                                        Pos2::new(name_left, rect.top() + 30.0),
-                                        Align2::LEFT_CENTER,
-                                        truncate_chars(&profile.endpoint(), 30),
-                                        theme::mono_font(9.8),
-                                        if is_active {
-                                            theme::muted()
-                                        } else {
-                                            theme::faint()
-                                        },
-                                    );
+                                    let endpoint_text =
+                                        truncate_chars(&profile.endpoint(), 30);
+                                    let endpoint_font = theme::mono_font(9.8);
+                                    let trailing_font = theme::body_font(9.5);
+                                    let endpoint_width = ui.fonts(|fonts| {
+                                        fonts
+                                            .layout_no_wrap(
+                                                endpoint_text.clone(),
+                                                endpoint_font.clone(),
+                                                theme::text(),
+                                            )
+                                            .size()
+                                            .x
+                                    });
+                                    let trailing_width = if trailing.is_empty() {
+                                        0.0
+                                    } else {
+                                        ui.fonts(|fonts| {
+                                            fonts
+                                                .layout_no_wrap(
+                                                    trailing.clone(),
+                                                    trailing_font.clone(),
+                                                    theme::muted(),
+                                                )
+                                                .size()
+                                                .x
+                                        })
+                                    };
+                                    let right_edge = rect.right() - 8.0;
+                                    // The endpoint and the latency / OS suffix share
+                                    // the second line. In the narrow host rail they
+                                    // collide unless the row has room for both plus
+                                    // a gap; drop the suffix rather than overlap.
+                                    let trailing_fits = trailing_width > 0.0
+                                        && name_left + endpoint_width + 10.0 + trailing_width
+                                            <= right_edge;
+                                    let endpoint_clip_right = if trailing_fits {
+                                        right_edge - trailing_width - 8.0
+                                    } else {
+                                        right_edge
+                                    };
+                                    ui.painter()
+                                        .with_clip_rect(Rect::from_min_max(
+                                            Pos2::new(name_left, rect.top() + 24.0),
+                                            Pos2::new(endpoint_clip_right, rect.bottom()),
+                                        ))
+                                        .text(
+                                            Pos2::new(name_left, rect.top() + 30.0),
+                                            Align2::LEFT_CENTER,
+                                            endpoint_text,
+                                            endpoint_font,
+                                            if is_active {
+                                                theme::muted()
+                                            } else {
+                                                theme::faint()
+                                            },
+                                        );
                                     ui.painter().text(
                                         Pos2::new(rect.right() - 8.0, rect.top() + 13.0),
                                         Align2::RIGHT_CENTER,
@@ -17338,24 +17384,26 @@ impl App {
                                             theme::faint()
                                         },
                                     );
-                                    ui.painter()
-                                        .with_clip_rect(Rect::from_min_max(
-                                            Pos2::new(name_left, rect.top() + 24.0),
-                                            Pos2::new(rect.right() - 8.0, rect.bottom()),
-                                        ))
-                                        .text(
-                                            Pos2::new(rect.right() - 8.0, rect.top() + 30.0),
-                                            Align2::RIGHT_CENTER,
-                                            trailing,
-                                            theme::body_font(9.5),
-                                            theme::muted(),
-                                        );
+                                    if trailing_fits {
+                                        ui.painter()
+                                            .with_clip_rect(Rect::from_min_max(
+                                                Pos2::new(name_left, rect.top() + 24.0),
+                                                Pos2::new(right_edge, rect.bottom()),
+                                            ))
+                                            .text(
+                                                Pos2::new(right_edge, rect.top() + 30.0),
+                                                Align2::RIGHT_CENTER,
+                                                trailing.clone(),
+                                                trailing_font,
+                                                theme::muted(),
+                                            );
+                                    }
                                     let last_connected = if profile.last_connected_at > 0 {
                                         relative_time(profile.last_connected_at, now)
                                     } else {
                                         i18n::tr("尚未连接").to_string()
                                     };
-                                    let response = response.on_hover_text(format!(
+                                    let mut tooltip = format!(
                                         "{}\n{}\n{} · {}\n{} · {}",
                                         profile.name,
                                         profile.endpoint(),
@@ -17363,7 +17411,12 @@ impl App {
                                         profile.group.replace('/', " / "),
                                         state_label,
                                         last_connected,
-                                    ));
+                                    );
+                                    if !trailing.is_empty() {
+                                        tooltip.push('\n');
+                                        tooltip.push_str(&trailing);
+                                    }
+                                    let response = response.on_hover_text(tooltip);
                                     if response.clicked() {
                                         let pointer_x = ui
                                             .ctx()

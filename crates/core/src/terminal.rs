@@ -5,6 +5,7 @@
 
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
+use vt100::capture::BasicFormattedCaptureRange;
 use vt100::{Callbacks, Parser, Screen};
 
 fn nz(value: u16) -> NonZeroU16 {
@@ -18,6 +19,7 @@ pub struct TerminalBuffer {
     cwd: Arc<Mutex<Option<String>>>,
     cols: u16,
     rows: u16,
+    scrollback: usize,
     raw: Vec<u8>,
     /// Bumped on every write/resize; the UI uses it to invalidate its row cache.
     pub generation: u64,
@@ -96,6 +98,7 @@ impl TerminalBuffer {
             cwd,
             cols,
             rows,
+            scrollback,
             raw: Vec::new(),
             generation: 0,
         }
@@ -113,8 +116,13 @@ impl TerminalBuffer {
         self.parser.process(bytes);
         self.raw.extend_from_slice(bytes);
         if self.raw.len() > RAW_CAP {
-            let overflow = self.raw.len() - RAW_CAP;
-            self.raw.drain(..overflow);
+            let mut cut = self.raw.len() - RAW_CAP;
+            // Keep the replay log starting on a line boundary so a later
+            // width change never replays half an escape sequence.
+            if let Some(newline) = self.raw[cut..].iter().position(|byte| *byte == b'\n') {
+                cut += newline + 1;
+            }
+            self.raw.drain(..cut);
         }
         self.generation = self.generation.wrapping_add(1);
     }
@@ -125,9 +133,26 @@ impl TerminalBuffer {
         if cols == self.cols && rows == self.rows {
             return false;
         }
+        let reflow = cols != self.cols
+            && !self.raw.is_empty()
+            && !self.parser.screen().alternate_screen();
         self.cols = cols;
         self.rows = rows;
-        self.parser.set_size(nz(rows), nz(cols));
+        if reflow {
+            // vt100 resizes rows by truncating or padding cells, which leaves
+            // soft-wrapped output split at the old width (and loses any cells
+            // outside a narrower window). Replay the recorded output at the
+            // new width so wrapped logical lines are rebuilt for the new grid.
+            let callbacks = CwdCallbacks {
+                cwd: Arc::clone(&self.cwd),
+            };
+            let mut parser =
+                Parser::new_with_callbacks(nz(rows), nz(cols), self.scrollback, callbacks);
+            parser.process(&self.raw);
+            self.parser = parser;
+        } else {
+            self.parser.set_size(nz(rows), nz(cols));
+        }
         self.generation = self.generation.wrapping_add(1);
         true
     }
@@ -234,6 +259,35 @@ impl TerminalBuffer {
 
     pub fn clear_scrollback(&mut self) {
         self.parser.screen_mut().clear_scrollback();
+        if !self.raw.is_empty() {
+            // The replay log still holds the history that was just cleared.
+            // Replace it with the visible screen so a later reflow cannot
+            // bring the cleared scrollback back.
+            self.raw = self.visible_snapshot();
+        }
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// A replay log for the current visible screen. The basic capture keeps
+    /// soft-wrapped rows joined, so it still reflows after a later width
+    /// change. Newlines in it are display breaks only; give them a carriage
+    /// return when replaying, and re-apply input modes the capture omits.
+    fn visible_snapshot(&self) -> Vec<u8> {
+        let screen = self.parser.screen();
+        let mut captured = String::new();
+        let _ = screen.write_contents_formatted_basic(
+            &mut captured,
+            BasicFormattedCaptureRange::Visible,
+        );
+        let body = captured.trim_end_matches('\n').replace('\n', "\r\n");
+        let mut snapshot = String::from("\x1b[0m");
+        snapshot.push_str(&body);
+        snapshot.push_str("\x1b[0m");
+        snapshot.push_str(&screen.input_mode_formatted());
+        if screen.hide_cursor() {
+            snapshot.push_str("\x1b[?25l");
+        }
+        snapshot.into_bytes()
     }
 }
 
@@ -317,5 +371,117 @@ mod tests {
         assert_eq!(buf.cwd().as_deref(), Some("/home/dev/my project"));
         buf.feed(b"\x1b]7;not-a-file-uri\x07");
         assert_eq!(buf.cwd().as_deref(), Some("/home/dev/my project"));
+    }
+
+    #[test]
+    fn widening_reflows_soft_wrapped_output_to_the_new_width() {
+        let mut buf = TerminalBuffer::new(20, 5, 100);
+        buf.feed(b"0123456789abcdefghijklmnopqrstuvwxyz\r\n$ ");
+        let before = visible_rows(&buf);
+        assert_eq!(
+            &before[..2],
+            ["0123456789abcdefghij", "klmnopqrstuvwxyz"],
+            "fixture must soft-wrap the line at 20 columns"
+        );
+        assert_eq!(before[2], "$");
+
+        buf.resize(60, 5);
+        let after = visible_rows(&buf);
+        let mut lines = after.iter().map(String::as_str);
+        assert_eq!(
+            lines.next(),
+            Some("0123456789abcdefghijklmnopqrstuvwxyz"),
+            "a soft-wrapped line must rejoin when the terminal widens"
+        );
+        assert_eq!(lines.next(), Some("$"));
+        assert_eq!(buf.screen().cursor_position(), (1, 2));
+    }
+
+    #[test]
+    fn narrowing_reflows_long_lines_into_the_new_width() {
+        let mut buf = TerminalBuffer::new(60, 5, 100);
+        buf.feed(b"0123456789abcdefghijklmnopqrstuvwxyz\r\n$ ");
+        buf.resize(20, 5);
+        let after = visible_rows(&buf);
+        let lines: Vec<&str> = after.iter().map(String::as_str).collect();
+        assert_eq!(lines[0], "0123456789abcdefghij");
+        assert_eq!(lines[1], "klmnopqrstuvwxyz");
+        assert_eq!(lines[2], "$");
+    }
+
+    #[test]
+    fn widening_reflows_scrollback_lines_as_well() {
+        let mut buf = TerminalBuffer::new(20, 3, 100);
+        buf.feed(b"first line is long enough to wrap\r\nsecond\r\nthird\r\n$ ");
+        let before = buf.lines_with_scrollback();
+        assert!(
+            before.iter().any(|line| line == "first line is long e"),
+            "fixture must wrap the first line at 20 columns: {before:?}"
+        );
+        buf.resize(80, 3);
+        let after = buf.lines_with_scrollback();
+        assert!(
+            after
+                .iter()
+                .any(|line| line == "first line is long enough to wrap"),
+            "scrollback must reflow when the terminal widens: {after:?}"
+        );
+        assert!(after.iter().any(|line| line == "second"));
+        assert!(after.iter().any(|line| line == "third"));
+    }
+
+    #[test]
+    fn widening_keeps_cell_style() {
+        let mut buf = TerminalBuffer::new(20, 4, 100);
+        buf.feed(b"\x1b[31m0123456789abcdefghijklmnopqrstuvwxyz\x1b[0m\r\n$ ");
+        buf.resize(60, 4);
+        assert_eq!(
+            buf.screen().cell(0, 35).map(|cell| cell.fgcolor()),
+            Some(vt100::Color::Idx(1))
+        );
+    }
+
+    #[test]
+    fn clearing_scrollback_does_not_resurrect_history_on_reflow() {
+        let mut buf = TerminalBuffer::new(20, 3, 100);
+        buf.feed(b"first line is long enough to wrap\r\nsecond\r\nthird\r\n$ ");
+        assert!(buf.scrollback_len() > 0);
+        buf.clear_scrollback();
+        assert_eq!(buf.scrollback_len(), 0);
+
+        buf.resize(80, 3);
+        let lines = buf.lines_with_scrollback();
+        assert!(
+            !lines.iter().any(|line| line.contains("first line")),
+            "cleared history must not come back after reflow: {lines:?}"
+        );
+        assert!(lines.iter().any(|line| line == "second"), "{lines:?}");
+        assert!(lines.iter().any(|line| line == "third"), "{lines:?}");
+        assert_eq!(buf.screen().cursor_position(), (2, 2));
+    }
+
+    #[test]
+    fn clearing_scrollback_keeps_the_visible_wrapped_line_reflowable() {
+        let mut buf = TerminalBuffer::new(20, 4, 100);
+        buf.feed(b"first line is long enough to wrap\r\nsecond\r\n$ ");
+        buf.clear_scrollback();
+        buf.resize(80, 4);
+        let lines = buf.lines_with_scrollback();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "first line is long enough to wrap"),
+            "the visible wrapped line still reflows: {lines:?}"
+        );
+        assert!(lines.iter().any(|line| line == "second"));
+        assert_eq!(buf.screen().cursor_position(), (2, 2));
+    }
+
+    fn visible_rows(buf: &TerminalBuffer) -> Vec<String> {
+        let (cols, _) = buf.size();
+        buf.screen()
+            .rows(0, cols)
+            .map(|row| row.trim_end().to_string())
+            .collect()
     }
 }
