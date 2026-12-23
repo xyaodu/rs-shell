@@ -18715,6 +18715,8 @@ impl eframe::App for App {
             || self.readonly_reviewing
             || !self.pending_approvals.is_empty()
             || !self.pending_exec.is_empty()
+            || !self.pending_local_execs.is_empty()
+            || self.update_rx.is_some()
             || any_connected
             || self.settings_testing
             || self
