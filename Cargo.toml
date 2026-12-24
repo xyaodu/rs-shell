@@ -51,9 +51,11 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = "z"
-lto = "fat"
+# Thin LTO + parallel codegen keeps release packaging fast. Fat LTO with a
+# single codegen unit made every release take 20+ minutes on CI runners.
+# (The shipped Windows build is MSVC; GNU targets that hit dlltool races can
+# still override codegen-units for a local build.)
+lto = "thin"
 panic = "abort"
 strip = true
-# rustc invokes dlltool concurrently per CGU for raw-dylib imports on the GNU
-# target; single-CGU codegen avoids the dlltool temp-file race on Windows.
-codegen-units = 1
+codegen-units = 16
