@@ -47,6 +47,7 @@ impl ToolApproval {
 pub enum TerminalPermission {
     Blocked,
     Observe,
+    ReadOnlyCommand,
     AskEach,
     Full,
 }
@@ -56,6 +57,7 @@ impl TerminalPermission {
         match self {
             TerminalPermission::Blocked => "禁止访问",
             TerminalPermission::Observe => "仅查看",
+            TerminalPermission::ReadOnlyCommand => "只读命令",
             TerminalPermission::AskEach => "逐条审批",
             TerminalPermission::Full => "完全权限",
         }
@@ -68,6 +70,9 @@ impl TerminalPermission {
             }
             TerminalPermission::Observe => {
                 "可读取终端屏幕输出，不能执行或输入命令。"
+            }
+            TerminalPermission::ReadOnlyCommand => {
+                "可读取终端并直接执行通过安全校验的单行只读检查命令（用于总结现状、排查问题、准备方案；写操作、串联、重定向和危险命令一律拒绝，且仍记入审批记录）。"
             }
             TerminalPermission::AskEach => {
                 "可读取终端并请求执行或输入命令；每条都需你在弹窗中确认。"
@@ -83,6 +88,8 @@ impl TerminalPermission {
             TerminalPermission::Full
         } else if mode == AgentMode::ReadWrite {
             TerminalPermission::AskEach
+        } else if mode == AgentMode::ReadOnlyCommand {
+            TerminalPermission::ReadOnlyCommand
         } else if read_terminal {
             TerminalPermission::Observe
         } else {
@@ -302,6 +309,9 @@ pub struct AiPanel {
     assistant_index: Option<usize>,
     round: usize,
     tools_used: usize,
+    /// Fingerprint of the transcript last painted. A different fingerprint
+    /// means new output arrived, so the conversation scrolls to the newest row.
+    scroll_fingerprint: Option<u64>,
 }
 
 impl Default for AiPanel {
@@ -335,6 +345,7 @@ impl Default for AiPanel {
             assistant_index: None,
             round: 0,
             tools_used: 0,
+            scroll_fingerprint: None,
         }
     }
 }
@@ -361,6 +372,7 @@ impl AiPanel {
         self.queued.clear();
         self.input_focus_pending = false;
         self.last_usage = None;
+        self.scroll_fingerprint = None;
     }
 
     pub fn reset_stream_state(&mut self) {
@@ -526,7 +538,7 @@ impl AiPanel {
             AgentEvent::ThinkingDelta(delta) => {
                 let idx = self.ensure_streaming_assistant();
                 if let Some(AgentItem::Assistant { thinking, .. }) = self.items.get_mut(idx) {
-                    if thinking.chars().count() < 4000 {
+                    if thinking.chars().count() < 24_000 {
                         thinking.push_str(&delta);
                     }
                 }
@@ -776,15 +788,17 @@ impl AiPanel {
         let locked = self.busy;
 
         // Whole drawer floats as one rounded paper card with a gentle border.
-        // Its children stay transparent on the header so the corners remain
-        // visible (the bottom composer gets its own rounded lower corners).
+        // Subtract the 2px stroke (1px left + 1px right) so the card never
+        // overflows its SidePanel clip rect on the right edge.
+        let inner_panel_width = (panel_width - 2.0).max(120.0);
         let card = egui::Frame::none()
             .fill(theme::panel())
             .stroke(Stroke::new(1.0_f32, theme::border()))
             .rounding(Rounding::same(18.0))
             .inner_margin(Margin::same(0.0))
             .show(ui, |ui| {
-        ui.set_width(panel_width);
+        ui.set_width(inner_panel_width);
+        ui.set_max_width(inner_panel_width);
 
         // Slim Agent identity row + one compact utility toolbar. The old
         // multi-line identity block stays gone, but the drawer still names
@@ -1029,10 +1043,72 @@ impl AiPanel {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), egui::Sense::hover());
         ui.painter().rect_filled(rect, 0.0, theme::soft());
 
-        self.draw_chat(ui, &mut actions, panel_width);
+        self.draw_chat(ui, &mut actions, inner_panel_width);
             });
         let _ = card;
         actions
+    }
+
+    /// Fingerprint of everything the transcript visibly contains. A change
+    /// means new output arrived (new message, streamed token, tool result,
+    /// notice or approval state), which is the cue to scroll to the newest row.
+    fn transcript_fingerprint(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        self.items.len().hash(&mut hasher);
+        self.busy.hash(&mut hasher);
+        for item in &self.items {
+            match item {
+                AgentItem::User { text, references } => {
+                    0u8.hash(&mut hasher);
+                    text.len().hash(&mut hasher);
+                    references.len().hash(&mut hasher);
+                }
+                AgentItem::Assistant {
+                    text,
+                    thinking,
+                    streaming,
+                    error,
+                    tools_used,
+                    ..
+                } => {
+                    1u8.hash(&mut hasher);
+                    text.len().hash(&mut hasher);
+                    thinking.len().hash(&mut hasher);
+                    streaming.hash(&mut hasher);
+                    error.hash(&mut hasher);
+                    tools_used.hash(&mut hasher);
+                }
+                AgentItem::Tool {
+                    name,
+                    output,
+                    is_error,
+                    running,
+                    approval,
+                    ..
+                } => {
+                    2u8.hash(&mut hasher);
+                    name.hash(&mut hasher);
+                    output.as_ref().map(String::len).hash(&mut hasher);
+                    is_error.hash(&mut hasher);
+                    running.hash(&mut hasher);
+                    let approval = match approval {
+                        None => 0u8,
+                        Some(ToolApproval::Pending) => 1,
+                        Some(ToolApproval::Approved) => 2,
+                        Some(ToolApproval::Denied) => 3,
+                        Some(ToolApproval::Cancelled) => 4,
+                    };
+                    approval.hash(&mut hasher);
+                }
+                AgentItem::Notice(text) => {
+                    3u8.hash(&mut hasher);
+                    text.len().hash(&mut hasher);
+                }
+            }
+        }
+        hasher.finish()
     }
 
     fn draw_chat(&mut self, ui: &mut Ui, actions: &mut Vec<AiAction>, panel_width: f32) {
@@ -1085,11 +1161,13 @@ impl AiPanel {
             ui.add_space(6.0);
         }
         // ScrollArea's content UI can report an unbounded width to its
-        // children. Pin the column to the real panel width so labels (and
-        // glyph-level wrapping for long terminal output) stay inside the
-        // drawer instead of running under the window edge.
+        // children. Pin the column to the real panel width and reserve room
+        // for the vertical scrollbar so right edges of messages/cards are
+        // never clipped or covered by the scrollbar.
+        const CHAT_LEFT_PAD: f32 = 16.0;
+        const CHAT_RIGHT_PAD: f32 = 22.0;
         let chat_outer_width = ui.available_width();
-        let chat_content_width = (chat_outer_width - 36.0).max(120.0);
+        let chat_content_width = (chat_outer_width - CHAT_LEFT_PAD - CHAT_RIGHT_PAD).max(120.0);
         let reference_height = if self.references.is_empty() {
             0.0
         } else {
@@ -1119,18 +1197,36 @@ impl AiPanel {
                 0.0
             };
         let list_height = (ui.available_height() - composer_height).max(90.0);
-        egui::ScrollArea::vertical()
+        // Auto-follow new output: whenever the transcript changes (new message,
+        // streamed token, tool result, notice or approval state) force the
+        // viewport to the newest row, even if the user had scrolled up earlier.
+        // Between output changes the normal stick-to-bottom behavior lets the
+        // user scroll freely without being snapped back.
+        let fingerprint = self.transcript_fingerprint();
+        // The first paint of a fresh scroll area already starts stuck to the
+        // bottom; only later changes need an explicit jump (forcing on the
+        // very first frame would scroll before the content is measured).
+        let has_new_output =
+            matches!(self.scroll_fingerprint, Some(previous) if previous != fingerprint);
+        // A large finite offset is clamped by egui to the real maximum.
+        // (`f32::INFINITY` makes egui's content measurement NaN.)
+        const SCROLL_TO_END: f32 = 1_000_000.0;
+        let mut scroll_area = egui::ScrollArea::vertical()
             .id_salt("agent-chat")
             .stick_to_bottom(true)
             .max_height(list_height)
             .min_scrolled_height(list_height)
             .max_width(chat_outer_width)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .auto_shrink([false, false]);
+        if has_new_output {
+            // Scroll to the very end for this frame.
+            scroll_area = scroll_area.vertical_scroll_offset(SCROLL_TO_END);
+        }
+        scroll_area.show(ui, |ui| {
                 egui::Frame::none()
                     .inner_margin(Margin {
-                        left: 18.0,
-                        right: 18.0,
+                        left: CHAT_LEFT_PAD,
+                        right: CHAT_RIGHT_PAD,
                         top: 14.0,
                         bottom: 8.0,
                     })
@@ -1141,7 +1237,7 @@ impl AiPanel {
                             draw_empty_state(ui, self.mode, &mut self.input);
                             return;
                         }
-                        for item in &self.items {
+                        for (msg_index, item) in self.items.iter().enumerate() {
                             // A wide child (long log line, code block or markdown
                             // table) must never be allowed to widen the whole
                             // scroll viewport. Restore the known column width
@@ -1161,6 +1257,7 @@ impl AiPanel {
                                     tools_used,
                                 } => draw_assistant_message(
                                     ui,
+                                    msg_index,
                                     text,
                                     thinking,
                                     *streaming,
@@ -1178,6 +1275,7 @@ impl AiPanel {
                         }
                     });
             });
+        self.scroll_fingerprint = Some(fingerprint);
 
         // Composer pinned to the bottom: one rounded card containing the
         // input, permission menus, model menu, context gauge and round send
@@ -1315,6 +1413,42 @@ impl AiPanel {
                 let mut busy_send: Option<BusySend> = None;
                 let input_focus_pending = self.input_focus_pending;
                 self.input_focus_pending = false;
+
+                if self.busy {
+                    let phase = ((ui.ctx().input(|i| i.time) * 2.2) as usize) % 3;
+                    let dots = match phase {
+                        0 => ".",
+                        1 => "..",
+                        _ => "…",
+                    };
+                    let working_label = match i18n::language() {
+                        UiLanguage::En => format!("AI working{dots}"),
+                        UiLanguage::ZhCn => format!("AI 工作中{dots}"),
+                    };
+                    ui.ctx().request_repaint_after(Duration::from_millis(350));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let _ = widgets::dot(ui, theme::accent(), 2.2);
+                        ui.label(
+                            RichText::new(working_label)
+                                .size(10.5)
+                                .color(theme::accent_text()),
+                        );
+                        if let Some(detail) = self
+                            .status_line
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            ui.label(
+                                RichText::new(format!("· {detail}"))
+                                    .size(9.8)
+                                    .color(theme::muted()),
+                            );
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
 
                 let card = egui::Frame::none()
                     .fill(theme::input_bg())
@@ -1718,7 +1852,7 @@ fn draw_composer_menu(
                         ComposerMenu::Terminal => {
                             ui.label(RichText::new("终端权限").strong());
                             ui.label(
-                                RichText::new("「逐条审批」下每次执行或输入都需你确认；「完全权限」会跳过逐条确认，但仍记入审批记录。")
+                                RichText::new("「只读命令」直接执行安全只读检查并记入审批记录；「逐条审批」每次确认；「完全权限」跳过逐条确认。")
                                     .size(10.0)
                                     .color(theme::faint()),
                             );
@@ -1726,6 +1860,7 @@ fn draw_composer_menu(
                             for option in [
                                 TerminalPermission::Blocked,
                                 TerminalPermission::Observe,
+                                TerminalPermission::ReadOnlyCommand,
                                 TerminalPermission::AskEach,
                                 TerminalPermission::Full,
                             ] {
@@ -1844,7 +1979,7 @@ fn draw_composer_menu(
                                 if !deepseek {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.label(
-                                            RichText::new("仅 DeepSeek 接口生效")
+                                            RichText::new("仅 DeepSeek / GLM 生效")
                                                 .size(9.5)
                                                 .color(theme::faint()),
                                         );
@@ -1876,10 +2011,17 @@ fn draw_composer_menu(
                                         }
                                     }
                                 });
+                                ui.label(
+                                    RichText::new(
+                                        "部分新版 GLM 模型要求开启思考；若「关闭」报错，请改选 Low。调低强度可明显缩短等待时间。",
+                                    )
+                                    .size(9.2)
+                                    .color(theme::faint()),
+                                );
                             } else {
                                 ui.label(
                                     RichText::new(
-                                        "当前接口不发送思考强度参数；切换到 DeepSeek 后可在此快捷调整。",
+                                        "当前接口不发送思考强度参数；切换到 DeepSeek 或 GLM 模型后可在此快捷调整。",
                                     )
                                     .size(9.5)
                                     .color(theme::faint()),
@@ -2071,6 +2213,10 @@ fn draw_empty_state(ui: &mut Ui, mode: AgentMode, input: &mut String) {
             "先看看当前情况",
             "Agent 能读取什么、能否写入或执行，取决于当前选择的目录权限和终端权限。需要确认的操作会在弹窗中说明。",
         ),
+        AgentMode::ReadOnlyCommand => (
+            "先只读排查再出方案",
+            "当前为「只读命令」模式：Agent 可直接执行通过安全校验的单行只读检查命令来总结现状和排查问题；写操作与危险命令一律拒绝。",
+        ),
         AgentMode::ReadWrite => (
             "描述你要完成的任务",
             "Agent 能读取什么、能否写入或执行，取决于当前选择的目录权限和终端权限。需要确认的操作会在弹窗中说明。",
@@ -2137,9 +2283,7 @@ fn role_label(
         );
         ui.add_space(2.0);
         ui.label(egui::RichText::new(text).size(9.8).color(theme::muted()));
-        if streaming {
-            ui.spinner();
-        }
+        let _ = streaming;
         if let Some(copy) = copy {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if widgets::button_sized(ui, i18n::tr("复制"), Btn::Subtle, 20.0, 10.0).clicked() {
@@ -2237,8 +2381,125 @@ fn draw_user_message(ui: &mut Ui, text: &str, references: &[AiReference]) {
     });
 }
 
+fn draw_thinking_block(
+    ui: &mut Ui,
+    msg_index: usize,
+    thinking: &str,
+    streaming: bool,
+) {
+    let trimmed = thinking.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let char_count = trimmed.chars().count();
+    let state_id = ui.id().with(("ai-thinking-expanded", msg_index));
+    let mut expanded = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(state_id))
+        .unwrap_or(streaming);
+    let header_label = match i18n::language() {
+        UiLanguage::En => {
+            if streaming {
+                format!("Thinking · {char_count} chars (live)")
+            } else {
+                format!("Thinking · {char_count} chars")
+            }
+        }
+        UiLanguage::ZhCn => {
+            if streaming {
+                format!("思考过程 · {char_count} 字符（实时）")
+            } else {
+                format!("思考过程 · {char_count} 字符")
+            }
+        }
+    };
+    egui::Frame::none()
+        .fill(theme::panel_alt())
+        .stroke(Stroke::new(1.0_f32, theme::border()))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(Margin::symmetric(9.0, 5.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let resp = ui
+                .horizontal(|ui| {
+                    ui.label(
+                        RichText::new(if expanded { "▾" } else { "▸" })
+                            .font(theme::mono_font(9.5))
+                            .color(theme::muted()),
+                    );
+                    ui.label(
+                        RichText::new(&header_label)
+                            .size(9.8)
+                            .color(if streaming {
+                                theme::accent_text()
+                            } else {
+                                theme::muted()
+                            }),
+                    );
+                    if !expanded {
+                        let tail = tail_chars(trimmed, 60);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(tail.replace('\n', " "))
+                                    .size(9.5)
+                                    .color(theme::faint()),
+                            )
+                            .truncate(),
+                        );
+                    }
+                })
+                .response;
+            let toggle = ui
+                .interact(
+                    resp.rect,
+                    ui.id().with(("ai-thinking-toggle", msg_index)),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(i18n::tr("点击展开 / 收起完整思考过程"));
+            if toggle.clicked() {
+                expanded = !expanded;
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(state_id, expanded));
+            }
+            if expanded {
+                ui.add_space(4.0);
+                let max_h = if streaming { 200.0 } else { 320.0 };
+                egui::ScrollArea::vertical()
+                    .id_salt(("ai-thinking-scroll", msg_index))
+                    .max_height(max_h)
+                    .stick_to_bottom(streaming)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(trimmed)
+                                    .size(10.6)
+                                    .color(theme::text_dim()),
+                            )
+                            .wrap(),
+                        );
+                    });
+            }
+        });
+    ui.add_space(4.0);
+}
+
+fn tail_chars(text: &str, max: usize) -> String {
+    let total = text.chars().count();
+    if total <= max {
+        text.to_string()
+    } else {
+        let mut s = String::from("…");
+        s.extend(text.chars().skip(total - max));
+        s
+    }
+}
+
 fn draw_assistant_message(
     ui: &mut Ui,
+    msg_index: usize,
     text: &str,
     thinking: &str,
     streaming: bool,
@@ -2259,9 +2520,17 @@ fn draw_assistant_message(
             None
         },
     );
+    if !thinking.trim().is_empty() {
+        draw_thinking_block(ui, msg_index, thinking, streaming);
+    }
     if streaming && text.is_empty() {
-        let hint = thinking_stream_hint(thinking);
-        ui.label(RichText::new(hint).size(11.5).color(theme::muted()));
+        if thinking.trim().is_empty() {
+            ui.label(
+                RichText::new(i18n::tr("正在等待模型响应…"))
+                    .size(11.2)
+                    .color(theme::muted()),
+            );
+        }
         return;
     }
     if streaming {
@@ -3317,9 +3586,6 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if *running && !pending_approval {
-                            ui.spinner();
-                        }
                         ui.label(
                             RichText::new(status)
                                 .size(10.2)
@@ -3641,19 +3907,6 @@ fn assistant_round_label_in(lang: UiLanguage, round: usize, tools_used: usize) -
                 format!("AGENT · 第 {round} 轮")
             }
         }
-    }
-}
-
-/// Placeholder shown while the model is streaming and has not produced answer
-/// text yet: either the bare thinking hint or a short excerpt of its thinking.
-fn thinking_stream_hint(thinking: &str) -> String {
-    let trimmed = thinking.trim();
-    if trimmed.is_empty() {
-        return i18n::tr("正在思考…").to_string();
-    }
-    match i18n::language() {
-        UiLanguage::En => format!("Thinking: {}", truncate_chars(trimmed, 140)),
-        UiLanguage::ZhCn => format!("思考：{}", truncate_chars(trimmed, 140)),
     }
 }
 
@@ -4107,12 +4360,40 @@ mod english_render_audit {
 
         let texts = render(&mut panel, 394.0);
         let joined = texts.join("\n");
+        assert!(joined.contains("AI 工作中"), "{joined}");
         assert!(joined.contains("AI 正在运行"), "{joined}");
         assert!(joined.contains("插话"), "{joined}");
         assert!(joined.contains("排队"), "{joined}");
         assert!(joined.contains("Enter 插话（AI 收到并继续）"), "{joined}");
         assert!(joined.contains("排队中"), "{joined}");
         assert!(joined.contains("做完这个再做 B"), "{joined}");
+    }
+
+    #[test]
+    fn terminal_permission_maps_readonly_command_mode() {
+        assert_eq!(
+            TerminalPermission::from_config(AgentMode::ReadOnlyCommand, true, false),
+            TerminalPermission::ReadOnlyCommand
+        );
+        assert_eq!(TerminalPermission::ReadOnlyCommand.label(), "只读命令");
+    }
+
+    #[test]
+    fn streaming_thinking_shows_tail_and_full_length() {
+        let mut panel = AiPanel::new(AgentMode::ReadOnly);
+        panel.status = AgentStatus::Ready;
+        panel.model = "glm-5".into();
+        panel.deepseek = true;
+        panel.push_user_with_references("排查问题".into(), vec![]);
+        panel.handle_event(AgentEvent::AssistantStart);
+        let long_thinking = format!("开头内容{}结尾标记XYZ", "分析".repeat(200));
+        panel.handle_event(AgentEvent::ThinkingDelta(long_thinking));
+
+        let texts = render(&mut panel, 394.0);
+        let joined = texts.join("\n");
+        assert!(joined.contains("思考过程"), "{joined}");
+        assert!(joined.contains("结尾标记XYZ"), "full thinking should be rendered: {joined}");
+        assert!(joined.contains("AI 工作中"), "{joined}");
     }
 
     #[test]
@@ -4193,6 +4474,161 @@ mod english_render_audit {
         assert!(
             !rows.iter().any(|row| row.ends_with('m') || row.starts_with("nt")),
             "tokens must not be split mid-word: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn transcript_fingerprint_changes_when_new_output_arrives() {
+        let mut panel = AiPanel::new(AgentMode::ReadOnly);
+        panel.status = AgentStatus::Ready;
+        let empty = panel.transcript_fingerprint();
+        panel.push_user_with_references("排查磁盘".into(), vec![]);
+        let with_user = panel.transcript_fingerprint();
+        assert_ne!(empty, with_user, "a new user message is new output");
+        panel.handle_event(AgentEvent::AssistantStart);
+        panel.handle_event(AgentEvent::TextDelta("第一段".into()));
+        let first_delta = panel.transcript_fingerprint();
+        assert_ne!(with_user, first_delta, "streamed text is new output");
+        assert_eq!(
+            first_delta,
+            panel.transcript_fingerprint(),
+            "an idle frame without new output must not keep scrolling"
+        );
+        panel.handle_event(AgentEvent::TextDelta("第二段".into()));
+        assert_ne!(
+            first_delta,
+            panel.transcript_fingerprint(),
+            "more streamed text is new output"
+        );
+        panel.handle_event(AgentEvent::ToolStart {
+            id: "t1".into(),
+            name: "terminal_read".into(),
+            args: serde_json::json!({"lines": 10}),
+        });
+        let with_tool = panel.transcript_fingerprint();
+        assert_ne!(
+            first_delta,
+            with_tool,
+            "a new tool card is new output"
+        );
+        panel.handle_event(AgentEvent::ToolEnd {
+            id: "t1".into(),
+            name: "terminal_read".into(),
+            output: "disk usage".into(),
+            is_error: false,
+        });
+        assert_ne!(
+            with_tool,
+            panel.transcript_fingerprint(),
+            "a tool result is new output"
+        );
+    }
+
+    /// Reproduces the chat ScrollArea rules: stick-to-bottom, force the end on
+    /// new output, and allow scrolling up between outputs.
+    #[test]
+    fn new_output_forces_scroll_back_to_the_newest_row() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, UiFont::System, TerminalFont::Consolas);
+        let mut rows = 40usize;
+        let mut frame = 0usize;
+        let mut render = |ctx: &egui::Context,
+                          rows: usize,
+                          new_output: bool,
+                          wheel_up: bool|
+         -> (f32, f32) {
+            let mut input = RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(800.0, 700.0),
+            ));
+            input.time = Some(frame as f64 / 60.0);
+            if wheel_up {
+                input
+                    .events
+                    .push(egui::Event::PointerMoved(Pos2::new(300.0, 100.0)));
+                input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: Vec2::new(0.0, 4.0),
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut seen = (0.0f32, 0.0f32);
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut area = egui::ScrollArea::vertical()
+                        .id_salt("auto-scroll-test")
+                        .stick_to_bottom(true)
+                        .max_height(200.0)
+                        .min_scrolled_height(200.0)
+                        .auto_shrink([false, false]);
+                    if new_output {
+                        area = area.vertical_scroll_offset(1_000_000.0);
+                    }
+                    let shown = area.show(ui, |ui| {
+                        for row in 0..rows {
+                            ui.label(format!("chat row {row} with enough text to take height"));
+                        }
+                    });
+                    seen = (
+                        shown.state.offset.y,
+                        (shown.content_size.y - shown.inner_rect.height()).max(0.0),
+                    );
+                });
+            });
+            frame += 1;
+            seen
+        };
+
+        let (offset0, max0) = render(&ctx, rows, true, false);
+        assert!(max0 > 100.0, "fixture must overflow: max={max0}");
+        assert!(
+            (offset0 - max0).abs() < 1.0,
+            "initial transcript should show the newest row: offset={offset0} max={max0}"
+        );
+
+        // The user scrolls up with the wheel to read older rows. egui smooths
+        // wheel input over several frames.
+        let mut offset = offset0;
+        for wheel in 0..40 {
+            let (next, _) = render(&ctx, rows, false, wheel == 0);
+            offset = next;
+            if offset < max0 - 60.0 {
+                break;
+            }
+        }
+        assert!(
+            offset < max0 - 40.0,
+            "wheel input must scroll up: offset={offset} max={max0}"
+        );
+        // Let egui's smoothed wheel momentum settle; without new output the
+        // reader must stay where they scrolled.
+        let mut settled = offset;
+        for _ in 0..80 {
+            let (next, _) = render(&ctx, rows, false, false);
+            if (next - settled).abs() < 0.05 {
+                settled = next;
+                break;
+            }
+            settled = next;
+        }
+        assert!(
+            settled < max0 - 40.0,
+            "no new output must not snap the reader back: settled={settled} max={max0}"
+        );
+
+        // New output arrives while the user is scrolled up.
+        rows += 1;
+        let (new_offset, new_max) = render(&ctx, rows, true, false);
+        assert!(new_max > max0, "content must grow: {new_max} vs {max0}");
+        assert!(
+            (new_offset - new_max).abs() < 1.0,
+            "new output must force the viewport back to the newest row: offset={new_offset} max={new_max}"
+        );
+        let (idle, _) = render(&ctx, rows, false, false);
+        assert!(
+            (idle - new_max).abs() < 1.0,
+            "idle frames after new output stay at the end: idle={idle} max={new_max}"
         );
     }
 }

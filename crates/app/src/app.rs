@@ -433,6 +433,11 @@ struct SessionRecord {
     /// conversation that produced each document.
     #[serde(default)]
     artifact_names: Vec<String>,
+    /// Index into `items` where the active server context starts. Advancing
+    /// this on a server switch keeps prior transcripts visible for reference
+    /// without replaying old-server context into the new server's model turns.
+    #[serde(default)]
+    context_start: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -464,6 +469,7 @@ impl SessionRecord {
             archived: false,
             terminal_targets: Vec::new(),
             artifact_names: Vec::new(),
+            context_start: 0,
         }
     }
 }
@@ -996,17 +1002,21 @@ fn apply_connection_export(
     report
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProviderPreset {
     DeepSeek,
+    Glm,
+    Kimi,
     OpenAi,
     Ollama,
     Custom,
 }
 
 impl ProviderPreset {
-    const ALL: [ProviderPreset; 4] = [
+    const ALL: [ProviderPreset; 6] = [
         ProviderPreset::DeepSeek,
+        ProviderPreset::Glm,
+        ProviderPreset::Kimi,
         ProviderPreset::OpenAi,
         ProviderPreset::Ollama,
         ProviderPreset::Custom,
@@ -1015,6 +1025,8 @@ impl ProviderPreset {
     fn label(self) -> &'static str {
         i18n::tr(match self {
             ProviderPreset::DeepSeek => "DeepSeek（官方 API）",
+            ProviderPreset::Glm => "GLM / 智谱（官方 API）",
+            ProviderPreset::Kimi => "Kimi / Moonshot（官方 API）",
             ProviderPreset::OpenAi => "OpenAI",
             ProviderPreset::Ollama => "Ollama（本地）",
             ProviderPreset::Custom => "自定义（OpenAI 兼容）",
@@ -1024,6 +1036,8 @@ impl ProviderPreset {
     fn short_label(self) -> &'static str {
         i18n::tr(match self {
             ProviderPreset::DeepSeek => "DeepSeek",
+            ProviderPreset::Glm => "GLM",
+            ProviderPreset::Kimi => "Kimi",
             ProviderPreset::OpenAi => "OpenAI",
             ProviderPreset::Ollama => "Ollama",
             ProviderPreset::Custom => "自定义",
@@ -1033,6 +1047,8 @@ impl ProviderPreset {
     fn base_url(self) -> &'static str {
         match self {
             ProviderPreset::DeepSeek => "https://api.deepseek.com",
+            ProviderPreset::Glm => "https://open.bigmodel.cn/api/paas/v4",
+            ProviderPreset::Kimi => "https://api.moonshot.cn/v1",
             ProviderPreset::OpenAi => "https://api.openai.com/v1",
             ProviderPreset::Ollama => "http://127.0.0.1:11434/v1",
             ProviderPreset::Custom => "",
@@ -1040,17 +1056,14 @@ impl ProviderPreset {
     }
 
     fn default_model(self) -> &'static str {
-        match self {
-            ProviderPreset::DeepSeek => "deepseek-flash",
-            ProviderPreset::OpenAi => "gpt-4o-mini",
-            ProviderPreset::Ollama => "qwen2.5-coder:7b",
-            ProviderPreset::Custom => "",
-        }
+        ""
     }
 
     fn api_key_env(self) -> &'static str {
         match self {
             ProviderPreset::DeepSeek => "DEEPSEEK_API_KEY",
+            ProviderPreset::Glm => "ZHIPU_API_KEY",
+            ProviderPreset::Kimi => "MOONSHOT_API_KEY",
             ProviderPreset::OpenAi => "OPENAI_API_KEY",
             ProviderPreset::Ollama => "",
             ProviderPreset::Custom => "",
@@ -1061,6 +1074,14 @@ impl ProviderPreset {
         let lower = base_url.trim().to_ascii_lowercase();
         if lower.contains("api.deepseek.com") {
             ProviderPreset::DeepSeek
+        } else if lower.contains("bigmodel.cn")
+            || lower.contains("api.z.ai")
+            || lower.contains("://z.ai")
+            || lower.contains("zhipu")
+        {
+            ProviderPreset::Glm
+        } else if lower.contains("moonshot.cn") || lower.contains("moonshot.ai") {
+            ProviderPreset::Kimi
         } else if lower.contains("api.openai.com") {
             ProviderPreset::OpenAi
         } else if lower.contains("127.0.0.1:11434") || lower.contains("localhost:11434") {
@@ -1071,20 +1092,11 @@ impl ProviderPreset {
     }
 }
 
-/// Quick-select models for the composer menu. Old configs without a curated
-/// list get the provider's built-in suggestions; the active model is always
-/// present even when it was typed manually or was not checked in the fetched
-/// catalogue.
+/// Quick-select models for the composer menu. Models come from「获取模型」or
+/// manual input rather than hardcoded provider lists; the active model is
+/// always included so it remains visible even if unchecked.
 fn model_choices_for(ai: &AiSettings) -> Vec<String> {
-    let mut choices: Vec<String> = match &ai.model_choices {
-        Some(selected) => selected.clone(),
-        None => match ProviderPreset::detect(&ai.base_url) {
-            ProviderPreset::DeepSeek => vec!["deepseek-flash".into(), "deepseek-v4-pro".into()],
-            ProviderPreset::OpenAi => vec!["gpt-4o-mini".into(), "gpt-4o".into()],
-            ProviderPreset::Ollama => vec!["qwen2.5-coder:7b".into()],
-            ProviderPreset::Custom => Vec::new(),
-        },
-    };
+    let mut choices: Vec<String> = ai.model_choices.clone().unwrap_or_default();
     let mut normalized: Vec<String> = Vec::new();
     for choice in choices.drain(..) {
         let choice = choice.trim().to_string();
@@ -1825,7 +1837,11 @@ impl App {
             &session_store.sessions[active_idx].artifact_names,
         );
         let selected_artifact = artifacts.first().map(|artifact| artifact.name.clone());
-        let resume_context_pending = !session_store.sessions[active_idx].items.is_empty();
+        let active_context_start = session_store.sessions[active_idx]
+            .context_start
+            .min(session_store.sessions[active_idx].items.len());
+        let resume_context_pending =
+            active_context_start < session_store.sessions[active_idx].items.len();
         let initial_items = agent_items_from_session(&session_store.sessions[active_idx].items);
         let sessions = session_store.sessions;
         let knowledge_index =
@@ -2141,6 +2157,14 @@ impl App {
         self.sessions[index].title = title;
     }
 
+    fn active_session_context_start(&self) -> usize {
+        self.sessions
+            .iter()
+            .find(|session| session.id == self.active_session)
+            .map(|session| session.context_start)
+            .unwrap_or(0)
+    }
+
     fn activate_session(&mut self, id: String) {
         if id == self.active_session || !self.sessions.iter().any(|session| session.id == id) {
             return;
@@ -2154,9 +2178,10 @@ impl App {
             return;
         };
         let items = self.sessions[index].items.clone();
+        let context_start = self.sessions[index].context_start.min(items.len());
         self.ai.items = agent_items_from_session(&items);
         self.start_agent(false);
-        self.resume_context_pending = !items.is_empty();
+        self.resume_context_pending = context_start < items.len();
         self.artifacts = self.load_session_artifacts();
         self.selected_artifact = self.artifacts.first().map(|artifact| artifact.name.clone());
         self.new_task_open = false;
@@ -2527,7 +2552,8 @@ impl App {
     /// visible conversation. `resume_context_pending` asks the next prompt to
     /// carry the visible transcript as its context seed.
     fn restart_agent_keeping_chat(&mut self) {
-        let had_context = !self.ai.items.is_empty();
+        let context_start = self.active_session_context_start();
+        let had_context = context_start < self.ai.items.len();
         self.start_agent(false);
         if had_context {
             self.resume_context_pending = true;
@@ -3031,18 +3057,51 @@ impl App {
             .map(|tab| (tab.id, tab.endpoint.clone(), tab.sftp_only))
             .collect();
         let mut changed = false;
+        let mut active_removed: Vec<String> = Vec::new();
         for session in &mut self.sessions {
             let before = session.terminal_targets.len();
+            let is_active = session.id == self.active_session;
             session.terminal_targets.retain(|target| {
-                open_tabs.iter().any(|(tab_id, endpoint, sftp_only)| {
+                let keep = open_tabs.iter().any(|(tab_id, endpoint, sftp_only)| {
                     target.tab_id == *tab_id
                         && target.endpoint == *endpoint
                         && !*sftp_only
-                })
+                });
+                if !keep && is_active {
+                    active_removed.push(format!(
+                        "{} · {} ({})",
+                        target.term_id, target.title, target.endpoint
+                    ));
+                }
+                keep
             });
             if session.terminal_targets.len() != before {
                 changed = true;
             }
+        }
+        if !active_removed.is_empty() && self.agent.is_some() && !self.ai.items.is_empty() {
+            let old_desc = active_removed.join("、");
+            let notice = if ui_en() {
+                format!(
+                    "──────── Target server closed · context isolated ────────\nClosed target: {old_desc}\nThe model context has been reset so switching to another server will not reuse this server's state."
+                )
+            } else {
+                format!(
+                    "──────── 目标服务器已关闭 · 已隔离旧上下文 ────────\n已关闭目标：{old_desc}\n已重置模型上下文，后续切换其他服务器时不会再沿用该服务器状态。"
+                )
+            };
+            self.start_agent(false);
+            self.resume_context_pending = false;
+            self.ai.push_notice(notice);
+            self.sync_active_session_items();
+            if let Some(session) = self
+                .sessions
+                .iter_mut()
+                .find(|session| session.id == self.active_session)
+            {
+                session.context_start = session.items.len();
+            }
+            changed = true;
         }
         if changed {
             self.save_sessions();
@@ -3055,12 +3114,23 @@ impl App {
             self.cfg.agent.read_terminal,
             self.cfg.agent.terminal_full_access,
         );
+        let mode_str = match self.cfg.agent.mode {
+            AgentMode::ReadOnly => "read_only",
+            AgentMode::ReadOnlyCommand => "read_only_command",
+            AgentMode::ReadWrite => "read_write",
+        };
         json!({
-            "mode": if self.cfg.agent.mode.is_read_write() { "read_write" } else { "read_only" },
+            "mode": mode_str,
+            "can_execute_readonly": self.cfg.agent.mode.allows_execute(),
             "can_write_terminal": self.cfg.agent.mode.is_read_write(),
             "read_terminal_enabled": self.cfg.agent.read_terminal,
             "terminal_permission": terminal_permission.label(),
-            "approval_required": terminal_permission != TerminalPermission::Full,
+            "approval_required": matches!(
+                terminal_permission,
+                TerminalPermission::AskEach
+                    | TerminalPermission::Blocked
+                    | TerminalPermission::Observe
+            ),
             "directory_permission": self.cfg.agent.directory_permission.label(),
             "directory_full_access_enabled": self.cfg.agent.directory_permission.is_full_access(),
             "directory_write_enabled": self
@@ -3320,19 +3390,38 @@ impl App {
                     &record_host,
                     id,
                 );
-                if !self.cfg.agent.mode.is_read_write() {
+                if !self.cfg.agent.mode.allows_execute() {
                     self.mark_approval_record(
                         record_id,
                         ApprovalStatus::Denied,
-                        Some(i18n::tr("未进入审批：当前为只读模式")),
+                        Some(i18n::tr("未进入审批：当前为仅查看/禁止访问模式")),
                     );
                     self.reject_tool(
                         id,
                         reply,
-                        "当前为只读模式（read-only）：禁止写入或执行终端。请只分析并生成命令供用户手动执行，不要重试执行。",
+                        "当前为仅查看/禁止访问模式：禁止执行终端命令。请只分析并生成命令供用户手动执行，或提示用户切换到「只读命令」/「逐条审批」。",
                         ToolApproval::Denied,
                     );
                     return;
+                }
+                let readonly_auto = self.cfg.agent.mode.allows_readonly_execute();
+                if readonly_auto {
+                    if let Err(why) = safety::check_readonly_command(&command) {
+                        self.mark_approval_record(
+                            record_id,
+                            ApprovalStatus::Denied,
+                            Some(&format!("未进入执行：只读命令模式拒绝非只读命令（{why}）")),
+                        );
+                        self.reject_tool(
+                            id,
+                            reply,
+                            format!(
+                                "当前为「只读命令」模式，已拒绝该命令：{why}。该模式只允许安全、单行、无写入的只读检查命令；请改用只读命令排查，或提示用户切换到「逐条审批」执行。"
+                            ),
+                            ToolApproval::Denied,
+                        );
+                        return;
+                    }
                 }
                 let command = match safety::sanitize_for_insert(&command) {
                     Ok(command) => command,
@@ -3367,8 +3456,8 @@ impl App {
                     record_id,
                     content: None,
                 });
-                if self.cfg.agent.terminal_full_access {
-                    // 完全权限：仍走同一执行/记录路径，只是不再进入人工审批弹窗。
+                if self.cfg.agent.terminal_full_access || readonly_auto {
+                    // 完全权限 / 只读命令（已通过 Rust 安全白名单校验）：仍走同一执行/记录路径。
                     self.answer_approval(true);
                 } else {
                     self.ai.mark_tool_approval(id, Some(ToolApproval::Pending));
@@ -3417,12 +3506,12 @@ impl App {
                     self.mark_approval_record(
                         record_id,
                         ApprovalStatus::Denied,
-                        Some(i18n::tr("未进入审批：当前为只读模式")),
+                        Some(i18n::tr("未进入审批：当前模式不允许写入终端输入行")),
                     );
                     self.reject_tool(
                         id,
                         reply,
-                        "当前为只读模式（read-only）：禁止写入终端输入行。请把命令放在回答里让用户手动输入。",
+                        "当前模式（仅查看/只读命令）禁止写入终端输入行。请把命令放在回答里让用户手动输入，或提示切换到「逐条审批」。",
                         ToolApproval::Denied,
                     );
                     return;
@@ -3837,17 +3926,26 @@ impl App {
                 .send(ToolReply::err("目录权限已变为仅可查看：已取消本机写入或执行"));
             return;
         }
-        if !local_kind && !self.cfg.agent.mode.is_read_write() {
+        let mode_allows_remote = match approval.kind {
+            ApprovalKind::Execute => {
+                self.cfg.agent.mode.is_read_write()
+                    || (self.cfg.agent.mode.allows_readonly_execute()
+                        && safety::check_readonly_command(&approval.command).is_ok())
+            }
+            ApprovalKind::Type => self.cfg.agent.mode.is_read_write(),
+            ApprovalKind::LocalExecute | ApprovalKind::LocalWrite => true,
+        };
+        if !local_kind && !mode_allows_remote {
             self.mark_approval_record(
                 record_id,
                 ApprovalStatus::Cancelled,
-                Some(i18n::tr("当前为只读模式：已取消写入或执行")),
+                Some(i18n::tr("当前权限模式不允许该终端操作：已取消")),
             );
             self.ai
                 .mark_tool_approval(&tool_id, Some(ToolApproval::Cancelled));
             let _ = approval
                 .reply
-                .send(ToolReply::err("当前为只读模式：已取消写入或执行"));
+                .send(ToolReply::err("当前权限模式不允许该终端操作：已取消"));
             return;
         }
         if !approve {
@@ -3985,10 +4083,15 @@ impl App {
                         record_id,
                     },
                 );
+                let running_note = if self.cfg.agent.mode.allows_readonly_execute() {
+                    i18n::tr("只读命令模式：已通过安全校验并填入左侧终端回车，等待回显/提示符")
+                } else {
+                    i18n::tr("已填入左侧终端并回车，等待回显/提示符")
+                };
                 self.mark_approval_record(
                     record_id,
                     ApprovalStatus::Running,
-                    Some(i18n::tr("已填入左侧终端并回车，等待回显/提示符")),
+                    Some(running_note),
                 );
                 self.ai
                     .mark_tool_approval(&tool_id, Some(ToolApproval::Approved));
@@ -9390,15 +9493,13 @@ impl App {
             self.cfg.agent.read_terminal,
             self.cfg.agent.terminal_full_access,
         );
-        self.ai.deepseek = matches!(
-            ProviderPreset::detect(&self.cfg.ai.base_url),
-            ProviderPreset::DeepSeek
-        );
+        self.ai.deepseek =
+            agent::supports_thinking_effort(&self.cfg.ai.base_url, &self.cfg.ai.model);
         self.ai.deepseek_thinking = self.cfg.ai.deepseek_thinking;
         self.ai.model_choices = model_choices_for(&self.cfg.ai);
         self.ai.terminal_targets = self.terminal_target_choices();
         let mut actions = Vec::new();
-        const AI_GUTTER: f32 = 8.0;
+        const AI_GUTTER: f32 = 12.0;
         let compact_layout = ctx.screen_rect().width() < 1440.0;
         let artifacts_reserve = if self.show_artifacts {
             self.cfg.ui.artifacts_panel_width.clamp(220.0, 520.0)
@@ -9428,15 +9529,16 @@ impl App {
         };
         egui::SidePanel::right("ai_panel")
             .resizable(true)
+            .show_separator_line(false)
             .default_width(target_width)
             .width_range(theme::control::AI_MIN..=max_width)
-            // The drawer floats as a paper card with a real gutter on the
-            // canvas (as in the prototype), rather than a flush browser-like
-            // side panel. The right gutter is included in the persisted width
-            // so resizing the drawer cannot gradually shrink it frame by frame.
+            // The drawer floats as a paper card with symmetrical gutters on
+            // the canvas so its right border never collides with the adjacent
+            // artifact panel's resize handle. The gutter is included in the
+            // persisted width so resizing cannot gradually shrink it.
             .frame(egui::Frame::none().fill(theme::bg()).inner_margin(Margin {
-                left: 0.0,
-                right: 8.0,
+                left: 6.0,
+                right: 6.0,
                 top: 8.0,
                 bottom: 8.0,
             }))
@@ -9464,6 +9566,7 @@ impl App {
         let mut pick_folder = false;
         egui::SidePanel::right("sessions_panel")
             .resizable(true)
+            .show_separator_line(false)
             .default_width(self.cfg.ui.sessions_panel_width.clamp(280.0, 420.0))
             .width_range(280.0..=420.0)
             .frame(egui::Frame::none().fill(theme::panel()))
@@ -10133,16 +10236,14 @@ impl App {
         }
         if let Some(id) = activate {
             self.activate_session(id);
-            // Picking a conversation from the recent-tasks list should reveal
-            // that conversation: close the chooser and make sure the Agent
-            // column (where the transcript lives) is visible.
-            self.show_sessions = false;
-            self.cfg.ui.show_sessions_panel = false;
+            // Keep the recent-tasks panel open so the user can browse across
+            // conversations without re-opening it; only ensure the Agent
+            // transcript column is visible.
             if !self.show_ai {
                 self.show_ai = true;
                 self.cfg.ui.show_ai_panel = true;
+                self.save_config();
             }
-            self.save_config();
         }
         if hide {
             self.show_sessions = false;
@@ -10163,12 +10264,13 @@ impl App {
         let mut copy_content: Option<String> = None;
         egui::SidePanel::right("artifact_panel")
             .resizable(true)
+            .show_separator_line(false)
             .default_width(self.cfg.ui.artifacts_panel_width.clamp(220.0, 520.0))
             .width_range(220.0..=520.0)
             .frame(egui::Frame::none().fill(theme::panel()))
             .show(ctx, |ui| {
-                self.cfg.ui.artifacts_panel_width = ui.available_width();
                 let rect = ui.max_rect();
+                self.cfg.ui.artifacts_panel_width = rect.width().clamp(220.0, 520.0);
                 ui.painter().line_segment(
                     [
                         Pos2::new(rect.left() + 0.5, rect.top()),
@@ -10502,6 +10604,7 @@ impl App {
                 let (mode, read_terminal) = match permission {
                     TerminalPermission::Blocked => (AgentMode::ReadOnly, false),
                     TerminalPermission::Observe => (AgentMode::ReadOnly, true),
+                    TerminalPermission::ReadOnlyCommand => (AgentMode::ReadOnlyCommand, true),
                     TerminalPermission::AskEach => (AgentMode::ReadWrite, true),
                     TerminalPermission::Full => (AgentMode::ReadWrite, true),
                 };
@@ -10515,9 +10618,9 @@ impl App {
                 self.ai.mode = mode;
                 self.ai.terminal_permission = permission;
                 if changed {
-                    if mode == AgentMode::ReadOnly {
+                    if !mode.is_read_write() {
                         self.deny_all_approvals(
-                            i18n::tr("终端权限已切换为不可执行，待审批的写入/执行已取消"),
+                            i18n::tr("终端权限已切换，待审批的写入/执行已取消"),
                             ToolApproval::Cancelled,
                         );
                     } else if full_access {
@@ -10533,6 +10636,9 @@ impl App {
                         }
                         TerminalPermission::Observe => {
                             i18n::tr("已切换终端权限为「仅查看」：可用 terminal_read 查看屏幕；执行/输入命令会被拒绝。")
+                        }
+                        TerminalPermission::ReadOnlyCommand => {
+                            i18n::tr("已切换终端权限为「只读命令」：可直接执行通过安全校验的单行只读检查命令（总结现状、排查问题），写操作、串联、重定向和危险命令会被拒绝；每步仍记入审批记录。")
                         }
                         TerminalPermission::AskEach => {
                             i18n::tr("已切换终端权限为「逐条审批」：可请求执行/输入命令，但每一条仍需你在弹窗中亲自批准，不会自动执行。")
@@ -10649,7 +10755,74 @@ impl App {
                             break;
                         }
                     }
+                    let removed_old = old_targets.iter().any(|old| {
+                        !new_targets
+                            .iter()
+                            .any(|new| new.tab_id == old.tab_id && new.endpoint == old.endpoint)
+                    });
+                    let added_new = new_targets.iter().any(|new| {
+                        !old_targets
+                            .iter()
+                            .any(|old| old.tab_id == new.tab_id && old.endpoint == new.endpoint)
+                    });
+                    let switched_away =
+                        removed_old && !old_targets.is_empty() && !self.ai.items.is_empty();
+                    let old_desc = old_targets
+                        .iter()
+                        .map(|t| format!("{} · {} ({})", t.term_id, t.title, t.endpoint))
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    let new_desc = new_targets
+                        .iter()
+                        .map(|t| format!("{} · {} ({})", t.term_id, t.title, t.endpoint))
+                        .collect::<Vec<_>>()
+                        .join("、");
                     self.sessions[index].terminal_targets = new_targets;
+                    if switched_away {
+                        // Switching away from an earlier server must isolate the
+                        // LLM context so commands/outputs from server A never
+                        // pollute actions on server B. Keep the visible history
+                        // in the UI for reference, but start a fresh worker and
+                        // advance `context_start` past the separator notice.
+                        let switch_notice = if new_desc.is_empty() {
+                            if ui_en() {
+                                format!(
+                                    "──────── Target server cleared · context isolated ────────\nPrevious target: {old_desc}\nThe model context has been reset; earlier messages remain visible above for reference."
+                                )
+                            } else {
+                                format!(
+                                    "──────── 已清空目标服务器 · 已隔离旧上下文 ────────\n原目标：{old_desc}\n已开启新的模型上下文，上方历史记录仅保留供查看，不会再影响后续操作。"
+                                )
+                            }
+                        } else if ui_en() {
+                            format!(
+                                "──────── Target server switched · context isolated ────────\nPrevious: {old_desc}\nCurrent: {new_desc}\nStarted a fresh model context to avoid cross-server confusion; earlier messages remain visible above."
+                            )
+                        } else {
+                            format!(
+                                "──────── 目标服务器已切换 · 已隔离旧上下文 ────────\n原目标：{old_desc}\n新目标：{new_desc}\n为避免把上一台服务器的状态带到当前服务器，已开启新的模型上下文（上方历史记录仍保留供查看）。"
+                            )
+                        };
+                        self.start_agent(false);
+                        self.resume_context_pending = false;
+                        self.ai.push_notice(switch_notice);
+                        self.sync_active_session_items();
+                        if let Some(session) = self
+                            .sessions
+                            .iter_mut()
+                            .find(|session| session.id == self.active_session)
+                        {
+                            session.context_start = session.items.len();
+                        }
+                    } else if added_new && !old_targets.is_empty() && !new_desc.is_empty() {
+                        let added_notice = if ui_en() {
+                            format!("Target terminals updated. Current targets: {new_desc}")
+                        } else {
+                            format!("已新增目标终端，当前目标：{new_desc}")
+                        };
+                        self.ai.push_notice(added_notice);
+                        self.sync_active_session_items();
+                    }
                     self.save_sessions();
                     let notice = if let Some(session) = self
                         .sessions
@@ -10716,9 +10889,11 @@ impl App {
                             self.save_config();
                             self.restart_agent_keeping_chat();
                             let notice = if effort == ReasoningEffort::Off {
-                                i18n::tr("已关闭 DeepSeek 思考模式").to_string()
+                                i18n::tr("已关闭思考模式").to_string()
+                            } else if ui_en() {
+                                format!("Thinking effort set to {}", reasoning_effort_label(effort))
                             } else {
-                                if ui_en() { format!("DeepSeek thinking effort set to {}", reasoning_effort_label(effort)) } else { format!("已切换 DeepSeek 思考强度为 {}", effort.label()) }
+                                format!("已切换思考强度为 {}", effort.label())
                             };
                             self.toast(notice);
                         }
@@ -10848,14 +11023,26 @@ impl App {
             return false;
         };
         let mut effective_prompt = Self::agent_prompt_with_references(&prompt, &references);
+        let current_targets = self.selected_terminal_targets();
         if self.resume_context_pending {
             let stored = session_items_from_ui(&self.ai.items);
-            let recap = session_recap(&stored);
+            let start = self.active_session_context_start().min(stored.len());
+            let recap = session_recap(&stored[start..]);
             if !recap.trim().is_empty() {
                 effective_prompt = format!(
-                    "【继续已有会话】以下是本会话此前的可见对话记录，用于保持任务上下文：\n\n{recap}\n\n---\n{effective_prompt}"
+                    "【继续已有会话】以下是本会话当前服务器上下文的可见对话记录，用于保持任务上下文：\n\n{recap}\n\n---\n{effective_prompt}"
                 );
             }
+        }
+        if !current_targets.is_empty() && self.active_session_context_start() > 0 && self.ai.items.iter().rev().take(3).any(|item| matches!(item, AgentItem::Notice(t) if t.contains("目标服务器已切换") || t.contains("Target server switched"))) {
+            let target_summary = current_targets
+                .iter()
+                .map(|t| format!("{} · {} ({})", t.term_id, t.title, t.endpoint))
+                .collect::<Vec<_>>()
+                .join("、");
+            effective_prompt = format!(
+                "【当前目标终端】{target_summary}\n请仅针对以上当前目标终端执行分析与操作，不要沿用切换前其他服务器的信息。\n\n{effective_prompt}"
+            );
         }
         match agent.prompt(&effective_prompt) {
             Ok(()) => {
@@ -12446,7 +12633,7 @@ impl App {
             self.show_approval_log = false;
             return;
         }
-        let list_height = (ctx.screen_rect().height() - 285.0).clamp(300.0, 720.0);
+        let list_height = (ctx.screen_rect().height() - 250.0).max(320.0);
         let total = self.approval_log.records.len();
         let pending = self
             .approval_log
@@ -12546,7 +12733,7 @@ impl App {
         });
         widgets::page_view(ctx, "approvals", self.shell_left_width, theme::control::TOPBAR, |ui| {
             let view_width = ui.available_width();
-            let shell_width = (view_width - 48.0).clamp(600.0, 1140.0);
+            let shell_width = (view_width - 32.0).max(view_width.min(560.0));
             let side = ((view_width - shell_width) * 0.5).max(0.0);
             ui.horizontal_top(|ui| {
                 ui.add_space(side);
@@ -12734,13 +12921,15 @@ impl App {
                                             !collapsed,
                                             theme::accent_text(),
                                         );
+                                        let title_max_chars =
+                                            ((head_rect.width() - 60.0) / 8.0).max(40.0) as usize;
                                         ui.painter().text(
                                             Pos2::new(
                                                 head_rect.left() + 25.0,
                                                 head_rect.center().y - 8.0,
                                             ),
                                             Align2::LEFT_CENTER,
-                                            ellipsize_chars(&group.title, 52),
+                                            ellipsize_chars(&group.title, title_max_chars),
                                             FontId::proportional(11.6),
                                             if hovered {
                                                 theme::text()
@@ -13320,7 +13509,7 @@ impl App {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(
-                                            "填好服务商、模型与 API Key 后，点右下角「保存并应用」；当前对话会保留。",
+                                            "选好服务商并填写 API Key 后，点「获取模型」选择要使用的模型；最后点右下角「保存并应用」。",
                                         )
                                         .size(10.0)
                                         .color(theme::faint()),
@@ -13593,34 +13782,10 @@ impl App {
                                     .wrap(),
                                 );
                             });
-                            if draft.preset == ProviderPreset::DeepSeek {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(label_width + 8.0);
-                                    for (model, suffix) in [
-                                        ("deepseek-flash", i18n::tr(" · 快速")),
-                                        ("deepseek-v4-pro", i18n::tr(" · 更强")),
-                                    ] {
-                                        let selected = draft.ai.model.trim() == model;
-                                        let label = format!("{model}{suffix}");
-                                        let kind = if selected { Btn::Accent } else { Btn::Ghost };
-                                        if widgets::small_button(ui, &label, kind).clicked() {
-                                            draft.ai.model = model.to_string();
-                                        }
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.add_space(label_width + 8.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(
-                                                "可选 deepseek-flash（更快）或 deepseek-v4-pro（更强）；旧 deepseek-chat 配置会自动迁移。",
-                                            )
-                                            .size(10.0)
-                                            .color(theme::faint()),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
+                            if agent::supports_thinking_effort(
+                                &draft.ai.base_url,
+                                &draft.ai.model,
+                            ) {
                                 form_row(ui, "思考强度", label_width, |ui| {
                                     for option in [
                                         ReasoningEffort::Off,
@@ -13641,7 +13806,7 @@ impl App {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(
-                                                "越高思考越深入，耗时与 Token 消耗也会增加；默认 High。",
+                                                "支持 DeepSeek / GLM：越高思考越深入，耗时与 Token 消耗也会增加。部分新版 GLM 不支持关闭思考，如报错请改选 Low。",
                                             )
                                             .size(10.0)
                                             .color(theme::faint()),
@@ -13652,11 +13817,15 @@ impl App {
                             }
                             let key_hint = match draft.preset {
                                 ProviderPreset::DeepSeek => "输入 DeepSeek API Key，或读取下方环境变量",
+                                ProviderPreset::Glm => "输入 GLM API Key，或读取下方环境变量",
+                                ProviderPreset::Kimi => "输入 Kimi API Key，或读取下方环境变量",
                                 ProviderPreset::OpenAi => "输入 OpenAI API Key，或读取下方环境变量",
                                 _ => "本地 Ollama 可留空",
                             };
                             let key_env_hint = match draft.preset {
                                 ProviderPreset::DeepSeek => "DEEPSEEK_API_KEY",
+                                ProviderPreset::Glm => "ZHIPU_API_KEY",
+                                ProviderPreset::Kimi => "MOONSHOT_API_KEY",
                                 ProviderPreset::OpenAi => "OPENAI_API_KEY",
                                 _ => "RS_SHELL_AI_KEY",
                             };
@@ -21737,13 +21906,26 @@ mod server_info_tests {
         let mut ai = AiSettings::default();
         assert_eq!(model_choices_for(&ai), vec!["qwen2.5-coder:7b"]);
 
-        // An old config that never fetched a catalogue keeps preset defaults.
+        // Without fetched model_choices, no hardcoded provider list is injected;
+        // only the active model is exposed.
         ai.base_url = "https://api.deepseek.com".into();
         ai.model = "deepseek-flash".into();
+        assert_eq!(model_choices_for(&ai), vec!["deepseek-flash"]);
+        ai.model.clear();
+        assert!(model_choices_for(&ai).is_empty());
+
+        // Provider detection recognizes GLM and Kimi presets with empty default_model.
         assert_eq!(
-            model_choices_for(&ai),
-            vec!["deepseek-flash", "deepseek-v4-pro"]
+            ProviderPreset::detect("https://open.bigmodel.cn/api/paas/v4"),
+            ProviderPreset::Glm
         );
+        assert_eq!(
+            ProviderPreset::detect("https://api.moonshot.cn/v1"),
+            ProviderPreset::Kimi
+        );
+        assert_eq!(ProviderPreset::DeepSeek.default_model(), "");
+        assert_eq!(ProviderPreset::Glm.default_model(), "");
+        assert_eq!(ProviderPreset::Kimi.default_model(), "");
 
         // A curated list is trimmed/deduplicated, and a manually typed active
         // model is still selectable even when it was not checked.

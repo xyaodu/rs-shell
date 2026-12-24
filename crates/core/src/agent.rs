@@ -478,7 +478,8 @@ async fn run_prompt(
         let text = turn.text.clone();
         messages.push(assistant_message(
             &turn,
-    config.deepseek_thinking != ReasoningEffort::Off && is_deepseek_endpoint(&config.base_url),
+            config.deepseek_thinking != ReasoningEffort::Off
+                && supports_thinking_effort(&config.base_url, &config.model),
         ));
         let _ = events.send(AgentEvent::AssistantEnd { text });
 
@@ -1025,6 +1026,22 @@ fn is_deepseek_endpoint(base_url: &str) -> bool {
         .contains("api.deepseek.com")
 }
 
+fn is_glm_endpoint_or_model(base_url: &str, model: &str) -> bool {
+    let url = base_url.trim().to_ascii_lowercase();
+    let model = model.trim().to_ascii_lowercase();
+    url.contains("bigmodel.cn")
+        || url.contains("api.z.ai")
+        || url.contains("://z.ai")
+        || url.contains("zhipu")
+        || model.contains("glm")
+}
+
+/// Whether this endpoint/model supports configurable `thinking` and
+/// `reasoning_effort` (`Off` / `Low` / `High` / `Max`).
+pub fn supports_thinking_effort(base_url: &str, model: &str) -> bool {
+    is_deepseek_endpoint(base_url) || is_glm_endpoint_or_model(base_url, model)
+}
+
 fn apply_sse_data(
     payload: &str,
     completion: &mut Completion,
@@ -1169,6 +1186,8 @@ async fn compact_context(
     });
     if is_deepseek_endpoint(&config.base_url) {
         body["thinking"] = json!({"type": "disabled"});
+    } else if is_glm_endpoint_or_model(&config.base_url, &config.model) {
+        body["reasoning_effort"] = json!("low");
     }
     let response = post_with_retry(http, config, &body, abort).await?;
     let status = response.status();
@@ -1392,11 +1411,11 @@ fn stream_request_body(config: &AgentConfig, messages: &[Value]) -> Value {
         "tools": tool_definitions_for(config),
         "tool_choice": "auto",
     });
-    if is_deepseek_endpoint(&config.base_url) {
-        // DeepSeek V4 defaults to thinking mode. `thinking.type` decides
-        // enabled/disabled; `reasoning_effort` selects low/high/max. Always
-        // send thinking explicitly so tool-call turns know whether
-        // reasoning_content must be echoed back.
+    if supports_thinking_effort(&config.base_url, &config.model) {
+        // DeepSeek V4 and GLM (Zhipu / bigmodel.cn / z.ai) support
+        // `thinking.type` (enabled/disabled) and `reasoning_effort`
+        // (low/high/max). Always send `thinking` explicitly so tool-call turns
+        // know whether `reasoning_content` must be echoed back.
         let enabled = config.deepseek_thinking != ReasoningEffort::Off;
         body["thinking"] = json!({
             "type": if enabled { "enabled" } else { "disabled" }
@@ -1497,7 +1516,7 @@ fn tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "terminal_execute",
-                "description": "在指定目标终端的输入行填入一条单行命令并按回车，等待完成后回读该终端屏幕。必须传 terminal_list 返回的 terminal_id；绝不能改向当前活动标签或其他终端。禁止访问/仅查看会被拒绝；逐条审批模式每次弹审批；完全权限直接执行。若要并行对多台已选终端执行同一命令，可在同一回复中发出多个针对不同 terminal_id 的 terminal_execute 调用，这些调用会并发派发；每个目标仍有自己的审批/记录，等全部结果返回后再判断。有前后依赖的命令必须等前一结果返回后下一轮再调用。审批展示 purpose/effect/expected，必须用中文具体填写。使用非交互参数（如 -y），不要启动分页器或需继续输入的程序。",
+                "description": "在指定目标终端的输入行填入一条单行命令并按回车，等待完成后回读该终端屏幕。必须传 terminal_list 返回的 terminal_id；绝不能改向当前活动标签或其他终端。禁止访问/仅查看会被拒绝；只读命令模式仅允许通过安全校验的单行只读检查命令（写操作、重定向、串联、危险命令均拒绝）；逐条审批模式每次弹审批；完全权限直接执行。若要并行对多台已选终端执行同一命令，可在同一回复中发出多个针对不同 terminal_id 的 terminal_execute 调用，这些调用会并发派发；每个目标仍有自己的审批/记录，等全部结果返回后再判断。有前后依赖的命令必须等前一结果返回后下一轮再调用。审批展示 purpose/effect/expected，必须用中文具体填写。使用非交互参数（如 -y），不要启动分页器或需继续输入的程序。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -2224,7 +2243,8 @@ pub fn system_prompt(config: &AgentConfig) -> String {
 - 不要每轮例行调用 `session_info` / `terminal_list`；只有准备读取或操作终端，或用户明确要求查看当前状态时才调用。`session_info` 已包含当前目标终端概况，确认目标时无需重复调用 `terminal_list`。
 
 ## 模式规则
-- 终端权限为禁止访问/仅查看（不能执行）：绝不能写入或执行远端终端。`terminal_execute` / `terminal_type` 会被拒绝（这是预期行为，不要反复重试）。此时你的职责是分析问题并生成可直接复制的单行命令，告诉用户切到「逐条审批」或「完全权限」，或手动执行。
+- 终端权限为禁止访问/仅查看（不能执行）：绝不能写入或执行远端终端。`terminal_execute` / `terminal_type` 会被拒绝（这是预期行为，不要反复重试）。此时你的职责是分析问题并生成可直接复制的单行命令，告诉用户切到「只读命令」「逐条审批」或「完全权限」，或手动执行。
+- 只读命令模式（`session_info.mode == "read_only_command"`）：允许直接调用 `terminal_execute` 执行**安全、单行、无写入的只读检查命令**（如 `ls`/`cat`/`df`/`free`/`ps`/`ss`/`ip addr show`/`systemctl status`/`journalctl -n`/`docker ps`/`nginx -t` 等，可用于先总结现状、排查问题、准备方案）。禁止 `;` / `&&` / `||` / 重定向 `>` `<` / 命令替换 / `sudo` / `rm` / `restart` / `tail -f` / 写文件等；不合规命令会被 Rust 拒绝，此时不要绕过，改为给出命令并提示用户切到「逐条审批」执行。`terminal_type` 在该模式下仍被拒绝。
 - 逐条审批：可以调用 `terminal_execute` / `terminal_type`，但每次都会弹出审批。调用前用一句话说明要做什么、为什么；一次只批一条；收到拒绝后不要绕过（不要尝试用其他工具执行同一件事），而是询问或给出手动命令。
 - 完全权限：仅当 user 在输入区终端权限中显式选择时（session_info.approval_required=false）才会出现，此时 `terminal_execute` / `terminal_type` 直接执行、不弹审批。你仍必须逐条说明并填写 purpose/effect/expected，谨慎操作，不得把它当作放宽其他安全规则、技能门禁或本地目录权限的许可；用户可随时切回逐条审批。
 - **每条 `terminal_execute` 必须填写 `purpose`（命令解析：核心命令、关键参数、操作对象）、`effect`（会写入或改变什么，只读命令要明确写「只读检查，不修改」）、`expected`（预期输出、成功判据或失败意味着什么）**，另用 `reason` 说明为什么执行。审批弹窗会直接展示这三项，不能只写笼统的「检查一下」或复述命令。命令批准后会填进左侧终端并回车，结果通过终端回读返回；避免会停下来等输入的命令，优先使用 `-y` / `--no-pager` 等非交互参数。
@@ -2460,6 +2480,10 @@ pub fn test_connection(
             // A connectivity probe should be quick; DeepSeek otherwise
             // defaults to a long thinking turn.
             body["thinking"] = json!({ "type": "disabled" });
+        } else if is_glm_endpoint_or_model(base_url, model) {
+            // Some newer GLM models require thinking enabled; lower effort
+            // keeps the connectivity probe quick without triggering HTTP 400.
+            body["reasoning_effort"] = json!("low");
         }
         let mut request = http
             .post(endpoint)
@@ -2610,6 +2634,8 @@ pub fn read_only_review(config: &AgentConfig, prompt: &str) -> Result<String, St
         });
         if is_deepseek_endpoint(&config.base_url) {
             body["thinking"] = json!({ "type": "disabled" });
+        } else if is_glm_endpoint_or_model(&config.base_url, &config.model) {
+            body["reasoning_effort"] = json!("low");
         }
         let mut request = http
             .post(config.endpoint())
@@ -2751,7 +2777,33 @@ mod tests {
         assert!(is_deepseek_endpoint("https://api.deepseek.com"));
         assert!(is_deepseek_endpoint("https://API.DEEPSEEK.COM/v1"));
         assert!(!is_deepseek_endpoint("https://api.openai.com/v1"));
+        assert!(supports_thinking_effort(
+            "https://open.bigmodel.cn/api/paas/v4",
+            "glm-5"
+        ));
+        assert!(supports_thinking_effort(
+            "https://api.z.ai/api/paas/v4",
+            "custom"
+        ));
+        assert!(supports_thinking_effort(
+            "https://relay.example.com/v1",
+            "glm-4.6"
+        ));
+        assert!(!supports_thinking_effort(
+            "https://api.openai.com/v1",
+            "gpt-4o-mini"
+        ));
         let root = std::path::Path::new(".");
+        let mut glm = test_config(root, "https://open.bigmodel.cn/api/paas/v4".into());
+        glm.model = "glm-5".into();
+        glm.deepseek_thinking = ReasoningEffort::Low;
+        let glm_body = stream_request_body(&glm, &[]);
+        assert_eq!(glm_body["thinking"]["type"], "enabled");
+        assert_eq!(glm_body["reasoning_effort"], "low");
+        glm.deepseek_thinking = ReasoningEffort::Off;
+        let glm_off = stream_request_body(&glm, &[]);
+        assert_eq!(glm_off["thinking"]["type"], "disabled");
+        assert!(glm_off.get("reasoning_effort").is_none());
         let mut deepseek = test_config(root, "https://api.deepseek.com".into());
         deepseek.deepseek_thinking = ReasoningEffort::High;
         let body = stream_request_body(&deepseek, &[]);
