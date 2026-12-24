@@ -22,7 +22,8 @@ fn default_port() -> u16 {
     22
 }
 
-/// DeepSeek reasoning effort. `Off` keeps the thinking-mode disabled path;
+/// Reasoning effort for providers that support configurable thinking
+/// (DeepSeek, GLM / Zhipu). `Off` disables thinking where supported;
 /// Low/High/Max map to the provider's `reasoning_effort` values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -326,8 +327,8 @@ pub struct AiSettings {
     pub api_key_env: String,
     #[serde(default)]
     pub extra_system_prompt: String,
-    /// DeepSeek V4 defaults to thinking mode and requires `reasoning_content`
-    /// to be echoed back when tools are present. Only sent to DeepSeek.
+    /// Reasoning effort for providers that support thinking mode (DeepSeek,
+    /// GLM / Zhipu). `reasoning_content` is echoed back when tools are attached.
     #[serde(default = "default_reasoning_effort")]
     pub deepseek_thinking: ReasoningEffort,
 }
@@ -729,13 +730,19 @@ impl CustomCommand {
 /// * `ReadOnly`: the agent may inspect the terminal and generate commands, but
 ///   rs-shell rejects every tool call that would write to or execute on the
 ///   terminal.
+/// * `ReadOnlyCommand`: the agent may execute single-line commands that pass
+///   the strict Rust read-only allowlist (`safety::check_readonly_command`) to
+///   inspect status, troubleshoot, and prepare plans; non-read-only commands
+///   and `terminal_type` are rejected.
 /// * `ReadWrite`: the agent may request to write to or execute on the terminal;
-///   every such request is paused until the human approves it in the UI.
+///   every such request is paused until the human approves it in the UI (or
+///   runs directly when `terminal_full_access` is explicitly enabled).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentMode {
     #[default]
     ReadOnly,
+    ReadOnlyCommand,
     ReadWrite,
 }
 
@@ -744,9 +751,18 @@ impl AgentMode {
         matches!(self, AgentMode::ReadWrite)
     }
 
+    pub fn allows_readonly_execute(self) -> bool {
+        matches!(self, AgentMode::ReadOnlyCommand)
+    }
+
+    pub fn allows_execute(self) -> bool {
+        matches!(self, AgentMode::ReadOnlyCommand | AgentMode::ReadWrite)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
-            AgentMode::ReadOnly => "只读",
+            AgentMode::ReadOnly => "查看",
+            AgentMode::ReadOnlyCommand => "只读命令",
             AgentMode::ReadWrite => "读写",
         }
     }

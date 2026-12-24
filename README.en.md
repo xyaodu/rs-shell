@@ -8,7 +8,7 @@
 <p align="center"><b>Pure-Rust native SSH / SFTP terminal · native, auditable AI Agent</b></p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.3.1-blue.svg" alt="version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.3.2-blue.svg" alt="version"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2021-orange.svg?logo=rust" alt="Rust"></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="license"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2F%20macOS%20Universal-lightgrey.svg" alt="platform">
@@ -81,5 +81,5 @@ Permissions are enforced by Rust / the UI, not by prompts; the terminal is View-
 
 ## Documentation and License
 
-- [Changelog](CHANGELOG.md) · [v1.3.1 release notes](docs/release-notes-v1.3.1.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
+- [Changelog](CHANGELOG.md) · [v1.3.2 release notes](docs/release-notes-v1.3.2.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 - License: dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

@@ -17,8 +17,12 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "已取消" => "Cancelled",
         "禁止访问" => "No access",
         "仅查看" => "View only",
+        "只读命令" => "Read-only cmd",
         "逐条审批" => "Approve each",
         "完全权限" => "Full access",
+        "可读取终端并直接执行通过安全校验的单行只读检查命令（用于总结现状、排查问题、准备方案；写操作、串联、重定向和危险命令一律拒绝，且仍记入审批记录）。" => {
+            "Can read the terminal and run single-line read-only diagnostic commands that pass the safety allowlist (for status summaries, troubleshooting, and planning; writes, chaining, redirection, and risky commands are denied, and every step is still logged)."
+        }
         "不读取终端屏幕，也不能执行或输入命令。" => {
             "Does not read the terminal screen and cannot execute or type commands."
         }
@@ -174,8 +178,8 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
             "Full access removes workspace restrictions and allows any local path the current system user can read or write; enable only for trusted tasks."
         }
         "终端权限" => "Terminal permission",
-        "「逐条审批」下每次执行或输入都需你确认；「完全权限」会跳过逐条确认，但仍记入审批记录。" => {
-            "Under Approve each, every execution or input needs your confirmation; Full access skips per-command confirmation but is still recorded in the approval log."
+        "「只读命令」直接执行安全只读检查并记入审批记录；「逐条审批」每次确认；「完全权限」跳过逐条确认。" => {
+            "Read-only cmd runs safe read-only checks directly (still logged); Approve each asks every time; Full access skips per-command confirmation."
         }
         "模型：" => "Model: ",
         "模型" => "Model",
@@ -215,9 +219,12 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         }
         "上下文预算" => "Context budget",
         "思考强度" => "Thinking effort",
-        "仅 DeepSeek 接口生效" => "Only applies to the DeepSeek API",
-        "当前接口不发送思考强度参数；切换到 DeepSeek 后可在此快捷调整。" => {
-            "The current API does not send a thinking-effort parameter; switch to DeepSeek to adjust it quickly here."
+        "仅 DeepSeek / GLM 生效" => "Applies to DeepSeek / GLM",
+        "部分新版 GLM 模型要求开启思考；若「关闭」报错，请改选 Low。调低强度可明显缩短等待时间。" => {
+            "Some newer GLM models require thinking enabled; if Off returns an error, choose Low. Lower effort reduces wait time."
+        }
+        "当前接口不发送思考强度参数；切换到 DeepSeek 或 GLM 模型后可在此快捷调整。" => {
+            "The current API does not send a thinking-effort parameter; switch to a DeepSeek or GLM model to adjust it here."
         }
         "管理模型列表…" => "Manage model list…",
         "在设置中手动填写模型、获取模型并编辑快捷选择列表" => {
@@ -235,6 +242,12 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
 
         // ---- Empty state ----
         "先看看当前情况" => "Take a look at what's going on",
+        "先只读排查再出方案" => "Inspect read-only, then plan",
+        "当前为「只读命令」模式：Agent 可直接执行通过安全校验的单行只读检查命令来总结现状和排查问题；写操作与危险命令一律拒绝。" => {
+            "Read-only command mode is active: the Agent can run single-line read-only checks that pass the safety allowlist to summarize status and troubleshoot; writes and risky commands are denied."
+        }
+        "正在等待模型响应…" => "Waiting for model response…",
+        "点击展开 / 收起完整思考过程" => "Click to expand / collapse full thinking",
         "描述你要完成的任务" => "Describe the task you want to complete",
         "Agent 能读取什么、能否写入或执行，取决于当前选择的目录权限和终端权限。需要确认的操作会在弹窗中说明。" => {
             "What the Agent can read and whether it can write or execute depend on the selected directory and terminal permissions. Actions that require confirmation are explained in a dialog."
