@@ -2,6 +2,12 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 工程
+
+- 发布打包提速：Release 构建改为 thin LTO + 16 codegen units（本地冷构建 3 分 05 秒）；macOS arm64 / x86_64 改为并行任务构建、workspace 测试移到独立任务、再用 lipo 合并打包；去掉在 tag 构建中从未命中的 rust-cache（此前仅保存就耗时约 2.5 分钟）。旧流水线 v1.3.1 约 23 分钟、v1.3.2 约 25 分钟；新流水线在并行验证中（与 v1.3.2 发布构建同时运行、含 macOS runner 排队）为 13 分 35 秒。
+
 ## [1.3.2] - 2026-12-24
 
 ### 新增

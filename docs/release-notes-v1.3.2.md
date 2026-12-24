@@ -65,7 +65,8 @@
 - 自动化：`cargo test --workspace -j 1` 为 **199 passed / 0 failed / 2 ignored**（忽略项为需要网络或英文界面渲染的审计测试，均已单独运行通过）；`cargo check --workspace --all-targets` 通过。
 - 自动滚动：`transcript_fingerprint_changes_when_new_output_arrives` 覆盖新消息 / 流式文本 / 工具结果触发滚动；`new_output_forces_scroll_back_to_the_newest_row` 用 egui ScrollArea 模拟用户滚轮上翻 → 无新输出时不回弹 → 新输出到达后跳回最新行。
 - 「只读命令」：Rust 单元测试覆盖安全只读命令与受限管道通过，以及写入、串联、重定向、命令替换、`sudo`、危险命令被拒绝。
-- 版本检查：以 v1.3.1 对照 GitHub 最新发布 v1.3.2 应报告有更新；v1.3.2 对照同一发布应为已是最新（发布完成后复核）。
+- 版本检查与发布资产：以 v1.3.1 对照 GitHub 最新发布 v1.3.2 报告有更新（选中 `rs-shell-v1.3.2-windows-x64-portable.zip` 与 `SHA256SUMS.txt`）；v1.3.2 对照同一发布返回 `CURRENT=1.3.2 LATEST=1.3.2 HAS_UPDATE=false`。Windows 便携包已下载并按 `SHA256SUMS.txt` 校验一致。
+- 限制：本机到 GitHub 发布资产 CDN 的网络间歇性超时，本轮未能通过应用内下载完成 v1.3.1 → v1.3.2 的端到端替换；应用内更新链路沿用 v1.3.1 已验证的代码路径。
 - 本版本由 `main` 上的 `v1.3.2` 标签触发 GitHub Actions：Windows x64（标准包与 `-cloud` 包）在 `windows-latest` 上构建；macOS Universal 在 `macos-15-intel` 上编译 arm64 与 x86_64、运行测试并通过 `lipo` 合成。**macOS 安装包尚未在实体 Mac 上做人工界面走查**。
 - 安装包完整性见 Release 资产 `SHA256SUMS.txt`。
 
