@@ -20,6 +20,8 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "只读命令" => "Read-only cmd",
         "逐条审批" => "Approve each",
         "完全权限" => "Full access",
+        "终端全权" => "Terminal full",
+        "目录全权" => "Directory full",
         "可读取终端并直接执行通过安全校验的单行只读检查命令（用于总结现状、排查问题、准备方案；写操作、串联、重定向和危险命令一律拒绝，且仍记入审批记录）。" => {
             "Can read the terminal and run single-line read-only diagnostic commands that pass the safety allowlist (for status summaries, troubleshooting, and planning; writes, chaining, redirection, and risky commands are denied, and every step is still logged)."
         }
@@ -69,6 +71,15 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
             "Open the hidden AI chat panel (also available in View → AI panel or Ctrl+K)"
         }
         "当前对话的目标终端（可多选）" => "Target terminals for this conversation (multi-select)",
+        "目标终端" => "Target terminals",
+        "可多选 · Agent 仅能读取/执行勾选的终端" => {
+            "Multi-select · Agent can only read/execute checked terminals"
+        }
+        "本轮运行中，目标已锁定" => "A turn is running; targets are locked",
+        "清空" => "Clear",
+        "尚无已连接终端，请先打开 SSH 终端" => {
+            "No connected terminals yet; open an SSH terminal first"
+        }
         "也可以右键终端标签，快速设为 / 取消 Agent 目标。" => "You can also right-click a terminal tab to quickly add or remove it as an Agent target.",
         "Agent 只能读取/执行这里勾选的终端。切换界面标签页不会改变目标；新对话不自动选当前活动标签。" => {
             "The Agent can only read from or execute on the terminals checked here. Switching UI tabs does not change the target; a new conversation does not automatically select the active tab."
@@ -197,6 +208,9 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "Enter 插话（AI 收到并继续） · 「排队」本轮结束后自动发送" => {
             "Enter interjects (the AI receives it and continues) · Queue sends after this turn"
         }
+        "Enter 插话 · 「排队」本轮结束后自动发送" => {
+            "Enter to steer · Queue sends after this turn"
+        }
         "用户插话：当前回合的待审批请求已取消" => {
             "User interrupted: pending approval requests from the current turn were cancelled"
         }
@@ -211,9 +225,14 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "Enter 发送 · Ctrl+Enter 换行 · 写入与执行是否需审批，取决于当前终端权限" => {
             "Enter to send · Ctrl+Enter for a new line · Write/execute approval depends on the current terminal permission"
         },
+        "Enter 发送 · Ctrl+Enter 换行" => "Enter to send · Ctrl+Enter for a new line",
 
         // ---- Model / context / thinking effort popup ----
         "模型选择" => "Model selection",
+        "切换供应商或模型不会清空当前对话" => {
+            "Switching provider or model keeps the current conversation"
+        }
+        "暂无模型，请在设置中添加" => "No models yet; add one in Settings",
         "当前为自定义模型，请在设置里修改模型名称。" => {
             "This is a custom model; change the model name in Settings."
         }
@@ -248,6 +267,8 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         }
         "正在等待模型响应…" => "Waiting for model response…",
         "点击展开 / 收起完整思考过程" => "Click to expand / collapse full thinking",
+        "展开" => "Expand",
+        "收起" => "Collapse",
         "描述你要完成的任务" => "Describe the task you want to complete",
         "Agent 能读取什么、能否写入或执行，取决于当前选择的目录权限和终端权限。需要确认的操作会在弹窗中说明。" => {
             "What the Agent can read and whether it can write or execute depend on the selected directory and terminal permissions. Actions that require confirmation are explained in a dialog."
@@ -282,6 +303,7 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "写输入行" => "Write input line",
         "只读" => "Read-only",
         "点击展开 / 收起只读工具详情" => "Click to expand / collapse read-only tool details",
+        "点击展开 / 收起工具详情" => "Click to expand / collapse tool details",
         "运行中…" => "Running…",
         "失败/被拒绝" => "Failed / denied",
         "独立 exec 通道" => "Separate exec channel",

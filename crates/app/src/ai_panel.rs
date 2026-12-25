@@ -124,6 +124,14 @@ pub struct TerminalTargetChoice {
     pub available: bool,
 }
 
+/// One provider group shown in the chat model picker.
+#[derive(Clone, Default)]
+pub struct ModelProviderGroup {
+    pub id: String,
+    pub name: String,
+    pub models: Vec<String>,
+}
+
 pub enum AgentStatus {
     NotStarted,
     Ready,
@@ -162,6 +170,8 @@ pub enum AiAction {
     SetTerminalTargets(Vec<String>),
     ContinueReadonlyReview,
     SelectModel(String),
+    /// Pick a model from a specific saved provider (switches provider + model).
+    SelectProviderModel(String, String),
     SetContextWindow(u32),
     SetReasoningEffort(ReasoningEffort),
     OpenSettings,
@@ -175,6 +185,9 @@ pub enum AiAction {
     OpenConversationReference,
     CopyConversationId,
     SetConversationArchived(bool),
+    /// Clicking an artifact filename inside an assistant reply opens that
+    /// artifact in the 产出文件 preview column.
+    PreviewArtifact(String),
 }
 
 /// A user message waiting to be sent after the running turn ends.
@@ -241,6 +254,20 @@ struct ContextUsage {
     prompt_tokens: usize,
     completion_tokens: usize,
     total_tokens: usize,
+    /// `None` when the provider did not report cache-hit token counts.
+    cached_prompt_tokens: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct OutputRate {
+    tokens: usize,
+    elapsed_ms: u64,
+}
+
+impl OutputRate {
+    fn tokens_per_second(self) -> f64 {
+        self.tokens as f64 / (self.elapsed_ms.max(1) as f64 / 1000.0)
+    }
 }
 
 pub enum AgentItem {
@@ -294,6 +321,13 @@ pub struct AiPanel {
     /// Quick model choices for the current provider and DeepSeek reasoning
     /// toggle. Filled by the host app immediately before `draw`.
     pub model_choices: Vec<String>,
+    /// All saved providers and their selectable models, filled by the host app.
+    pub model_groups: Vec<ModelProviderGroup>,
+    pub active_provider_id: String,
+    /// Artifact filenames of the active conversation. Filled by the host app
+    /// before `draw`; occurrences in assistant Markdown become clickable links
+    /// that open the artifact preview.
+    pub artifact_names: Vec<String>,
     pub terminal_targets: Vec<TerminalTargetChoice>,
     pub deepseek: bool,
     pub deepseek_thinking: ReasoningEffort,
@@ -303,6 +337,9 @@ pub struct AiPanel {
     /// so the UI can fall back to a marked local estimate until the next
     /// completion reports usage.
     last_usage: Option<ContextUsage>,
+    /// Token rate for the most recent model round that completed with a
+    /// provider-reported `usage` and elapsed time. Cleared with `last_usage`.
+    last_output_rate: Option<OutputRate>,
     compaction_notice_index: Option<usize>,
     compaction_before_tokens: Option<usize>,
     post_compaction_tokens: Option<usize>,
@@ -312,6 +349,11 @@ pub struct AiPanel {
     /// Fingerprint of the transcript last painted. A different fingerprint
     /// means new output arrived, so the conversation scrolls to the newest row.
     scroll_fingerprint: Option<u64>,
+    /// Height actually occupied by the composer on the previous frame. The
+    /// chat list fills everything else; using the measured height (instead of
+    /// a hard-coded estimate) makes the card reach the bottom of the drawer
+    /// and gives the transcript all remaining vertical space.
+    composer_height: Option<f32>,
 }
 
 impl Default for AiPanel {
@@ -334,11 +376,15 @@ impl Default for AiPanel {
             directory_permission: DirectoryPermission::ReadOnly,
             terminal_permission: TerminalPermission::Observe,
             model_choices: Vec::new(),
+            model_groups: Vec::new(),
+            active_provider_id: String::new(),
+            artifact_names: Vec::new(),
             terminal_targets: Vec::new(),
             deepseek: false,
         deepseek_thinking: ReasoningEffort::High,
             composer_menu: None,
             last_usage: None,
+            last_output_rate: None,
             compaction_notice_index: None,
             compaction_before_tokens: None,
             post_compaction_tokens: None,
@@ -346,6 +392,7 @@ impl Default for AiPanel {
             round: 0,
             tools_used: 0,
             scroll_fingerprint: None,
+            composer_height: None,
         }
     }
 }
@@ -372,7 +419,9 @@ impl AiPanel {
         self.queued.clear();
         self.input_focus_pending = false;
         self.last_usage = None;
+        self.last_output_rate = None;
         self.scroll_fingerprint = None;
+        self.composer_height = None;
     }
 
     pub fn reset_stream_state(&mut self) {
@@ -395,6 +444,7 @@ impl AiPanel {
 
     pub fn invalidate_usage(&mut self) {
         self.last_usage = None;
+        self.last_output_rate = None;
         self.post_compaction_tokens = None;
     }
 
@@ -466,6 +516,7 @@ impl AiPanel {
         self.busy = true;
         self.status_line = Some(i18n::tr("思考中…").into());
         self.last_usage = None;
+        self.last_output_rate = None;
     }
 
     pub fn push_notice(&mut self, text: impl Into<String>) {
@@ -515,6 +566,7 @@ impl AiPanel {
             AgentEvent::AgentStart => {
                 self.busy = true;
                 self.status_line = Some(i18n::tr("思考中…").into());
+                self.last_output_rate = None;
             }
             AgentEvent::AssistantStart => {
                 self.round += 1;
@@ -538,8 +590,22 @@ impl AiPanel {
             AgentEvent::ThinkingDelta(delta) => {
                 let idx = self.ensure_streaming_assistant();
                 if let Some(AgentItem::Assistant { thinking, .. }) = self.items.get_mut(idx) {
-                    if thinking.chars().count() < 24_000 {
+                    // Keep the full reasoning readable; only guard against
+                    // pathological sizes. Long thinking is rendered inline
+                    // (the chat itself scrolls), never hidden behind a cap.
+                    // Use UTF-8 byte length for the O(1) check: counting
+                    // chars on every token delta would be quadratic.
+                    const MAX_THINKING_BYTES: usize = 600_000;
+                    if thinking.len() < MAX_THINKING_BYTES {
                         thinking.push_str(&delta);
+                        if thinking.len() > MAX_THINKING_BYTES {
+                            let mut cut = MAX_THINKING_BYTES;
+                            while cut > 0 && !thinking.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            thinking.truncate(cut);
+                            thinking.push_str("\n…（思考内容过长，已截断显示）");
+                        }
                     }
                 }
             }
@@ -568,11 +634,20 @@ impl AiPanel {
                 prompt_tokens,
                 completion_tokens,
                 total_tokens,
+                cached_prompt_tokens,
+                elapsed_ms,
             } => {
+                self.last_output_rate = elapsed_ms.and_then(|elapsed_ms| {
+                    (elapsed_ms > 0 && completion_tokens > 0).then_some(OutputRate {
+                        tokens: completion_tokens,
+                        elapsed_ms,
+                    })
+                });
                 self.last_usage = Some(ContextUsage {
                     prompt_tokens,
                     completion_tokens,
                     total_tokens,
+                    cached_prompt_tokens,
                 });
                 self.post_compaction_tokens = None;
             }
@@ -599,6 +674,7 @@ impl AiPanel {
                 self.replace_compaction_notice(notice);
                 self.compaction_before_tokens = None;
                 self.last_usage = None;
+                self.last_output_rate = None;
                 self.post_compaction_tokens = Some(after_tokens);
                 self.status_line = Some(i18n::tr("上下文已压缩，继续处理…").into());
             }
@@ -814,18 +890,21 @@ impl AiPanel {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let (glyph_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(20.0, 20.0), egui::Sense::hover());
-                    paint_sparkle(ui.painter(), glyph_rect.center(), 7.5, theme::accent());
+                        ui.allocate_exact_size(Vec2::new(18.0, 18.0), egui::Sense::hover());
+                    paint_sparkle(ui.painter(), glyph_rect.center(), 6.4, theme::accent());
                     ui.add_space(1.0);
                     ui.label(
                         RichText::new("Agent")
-                            .font(theme::heading_font(16.5))
+                            .font(theme::heading_font(14.0))
                             .color(theme::text()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::icon_button(ui, "»")
-                            .on_hover_text(i18n::tr("隐藏 AI 面板（顶部「AI 对话」可重新打开）"))
-                            .clicked()
+                        if widgets::icon_button(
+                            ui,
+                            widgets::ButtonIcon::ChevronRight,
+                            i18n::tr("隐藏 AI 面板（顶部「AI 对话」可重新打开）"),
+                        )
+                        .clicked()
                         {
                             actions.push(AiAction::Hide);
                         }
@@ -840,38 +919,55 @@ impl AiPanel {
                         let _ = widgets::dot(ui, status_color, 2.1);
                     });
                 });
-                ui.add_space(3.0);
+                ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    let menu = ui.menu_button(format!("{label} ▾"), |ui| {
-                        ui.set_min_width(330.0);
-                        ui.label(RichText::new("当前对话的目标终端（可多选）").strong());
-                        ui.label(
-                            RichText::new(
-                                "Agent 只能读取/执行这里勾选的终端。切换界面标签页不会改变目标；新对话不自动选当前活动标签。",
-                            )
-                            .size(10.0)
-                            .color(theme::faint()),
+                    // Compact utility toolbar: smaller type/padding than the
+                    // transcript so the panel header doesn't compete with the
+                    // conversation (especially at the minimum drawer width).
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().button_padding = egui::vec2(7.0, 2.5);
+                    let menu = ui.menu_button(RichText::new(&label).size(11.2), |ui| {
+                        ui.set_min_width(300.0);
+                        // The full rules stay one hover away instead of taking
+                        // four lines in the popup; the popup itself only keeps
+                        // the decision-relevant text.
+                        let title = ui.label(
+                            RichText::new(i18n::tr("目标终端"))
+                                .font(theme::heading_font(12.5))
+                                .color(theme::text()),
                         );
+                        let _ = title.on_hover_text(format!(
+                            "{}\n{}\n{}",
+                            i18n::tr("Agent 只能读取/执行这里勾选的终端。切换界面标签页不会改变目标；新对话不自动选当前活动标签。"),
+                            i18n::tr("也可以右键终端标签，快速设为 / 取消 Agent 目标。"),
+                            i18n::tr("未勾选的终端对 Agent 完全不可见、不可读、不可执行；已断开的已选目标会保留以便重连，关闭终端标签会自动移除。"),
+                        ));
                         ui.label(
-                            RichText::new(
-                                "也可以右键终端标签，快速设为 / 取消 Agent 目标。",
-                            )
-                            .size(10.0)
+                            RichText::new(i18n::tr(
+                                "可多选 · Agent 仅能读取/执行勾选的终端",
+                            ))
+                            .size(9.6)
                             .color(theme::faint()),
                         );
                         if locked {
                             ui.label(
-                                RichText::new("当前回合正在运行，目标终端已锁定；请等待完成或停止。")
-                                    .size(10.0)
+                                RichText::new(i18n::tr("本轮运行中，目标已锁定"))
+                                    .size(9.6)
                                     .color(theme::warn()),
                             );
                         }
                         if choices.is_empty() {
-                            ui.label(i18n::tr("尚无已连接终端：请先打开 SSH 终端，再回来选择目标。"));
+                            ui.label(
+                                RichText::new(i18n::tr("尚无已连接终端，请先打开 SSH 终端"))
+                                    .size(10.0)
+                                    .color(theme::faint()),
+                            );
                         }
                         if !locked && !choices.is_empty() {
+                            ui.add_space(1.0);
                             ui.horizontal(|ui| {
-                                if widgets::small_button(ui, i18n::tr("全选已连接"), Btn::Ghost)
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if widgets::small_button(ui, i18n::tr("全选"), Btn::Ghost)
                                     .clicked()
                                 {
                                     for choice in &choices {
@@ -883,7 +979,7 @@ impl AiPanel {
                                     }
                                     changed = true;
                                 }
-                                if widgets::small_button(ui, i18n::tr("清空选择"), Btn::Ghost)
+                                if widgets::small_button(ui, i18n::tr("清空"), Btn::Ghost)
                                     .clicked()
                                     && !selected_ids.is_empty()
                                 {
@@ -891,7 +987,7 @@ impl AiPanel {
                                     changed = true;
                                 }
                             });
-                            ui.separator();
+                            ui.add_space(1.0);
                         }
                         for choice in &choices {
                             let mut on = selected_ids.contains(&choice.term_id);
@@ -900,8 +996,13 @@ impl AiPanel {
                                 "{} · {} · {}{}",
                                 choice.term_id, choice.title, choice.endpoint, suffix
                             );
-                            let response =
-                                ui.add_enabled(!locked, egui::Checkbox::new(&mut on, text));
+                            let response = ui.add_enabled(
+                                !locked,
+                                egui::Checkbox::new(
+                                    &mut on,
+                                    RichText::new(text).size(11.5),
+                                ),
+                            );
                             if response.changed() {
                                 if on {
                                     selected_ids.push(choice.term_id.clone());
@@ -911,17 +1012,8 @@ impl AiPanel {
                                 changed = true;
                             }
                         }
-                        if !locked {
-                            ui.separator();
-                            ui.label(
-                                RichText::new(
-                                    "未勾选的终端对 Agent 完全不可见、不可读、不可执行；已断开的已选目标会保留以便重连，关闭终端标签会自动移除。",
-                                )
-                                .size(9.5)
-                                .color(theme::faint()),
-                            );
-                        }
-                    });
+                        },
+                    );
                     let hover = target_terminal_hover(&selected);
                     let _ = menu.response.on_hover_text(hover);
                     if changed {
@@ -947,7 +1039,7 @@ impl AiPanel {
                     {
                         actions.push(AiAction::OpenSkills);
                     }
-                    ui.menu_button(i18n::tr("更多"), |ui| {
+                    ui.menu_button(RichText::new(i18n::tr("更多")).size(11.0), |ui| {
                         ui.set_min_width(230.0);
                         if compact_actions {
                             if widgets::small_button(ui, i18n::tr("引用其他对话…"), Btn::Ghost)
@@ -1019,7 +1111,7 @@ impl AiPanel {
                     .response
                     .on_hover_text(i18n::tr("对话 ID · 归档 · 复制"));
                 });
-                ui.add_space(7.0);
+                ui.add_space(5.0);
             });
         if selected.is_empty() && choices.iter().any(|choice| choice.available) {
             ui.horizontal_wrapped(|ui| {
@@ -1028,11 +1120,11 @@ impl AiPanel {
                     RichText::new(i18n::tr(
                         "有已连接终端尚未选为 Agent 目标：点击上方「目标终端」可多选。",
                     ))
-                    .size(9.8)
+                    .size(9.2)
                     .color(theme::warn()),
                 );
             });
-            ui.add_space(4.0);
+            ui.add_space(3.0);
         }
         if changed {
             actions.push(AiAction::SetTerminalTargets(selected_ids));
@@ -1164,10 +1256,14 @@ impl AiPanel {
         // children. Pin the column to the real panel width and reserve room
         // for the vertical scrollbar so right edges of messages/cards are
         // never clipped or covered by the scrollbar.
-        const CHAT_LEFT_PAD: f32 = 16.0;
-        const CHAT_RIGHT_PAD: f32 = 22.0;
         let chat_outer_width = ui.available_width();
-        let chat_content_width = (chat_outer_width - CHAT_LEFT_PAD - CHAT_RIGHT_PAD).max(120.0);
+        // A wider right gutter on normal widths; at the minimum drawer width
+        // give the text a little more room instead of keeping desktop padding.
+        let narrow_chat = chat_outer_width < 400.0;
+        let chat_left_pad = if narrow_chat { 12.0 } else { 16.0 };
+        let chat_right_pad = if narrow_chat { 24.0 } else { 36.0 };
+        let chat_content_width =
+            (chat_outer_width - chat_left_pad - chat_right_pad).max(120.0);
         let reference_height = if self.references.is_empty() {
             0.0
         } else {
@@ -1190,12 +1286,16 @@ impl AiPanel {
         // English hint/footer copy is longer than the Chinese original and may
         // wrap to an extra line at narrow widths; reserve that line so the
         // composer is never clipped at the bottom of the drawer.
-        let composer_height = 164.0 + reference_height + queued_height + busy_send_height
+        let composer_estimate = 164.0 + reference_height + queued_height + busy_send_height
             + if i18n::language() == UiLanguage::En {
                 14.0
             } else {
                 0.0
             };
+        // Prefer the height actually measured on the previous frame; the old
+        // hard-coded 164px estimate was ~50px too tall and left the drawer's
+        // bottom empty instead of giving that room to the transcript.
+        let composer_height = self.composer_height.unwrap_or(composer_estimate);
         let list_height = (ui.available_height() - composer_height).max(90.0);
         // Auto-follow new output: whenever the transcript changes (new message,
         // streamed token, tool result, notice or approval state) force the
@@ -1208,25 +1308,18 @@ impl AiPanel {
         // very first frame would scroll before the content is measured).
         let has_new_output =
             matches!(self.scroll_fingerprint, Some(previous) if previous != fingerprint);
-        // A large finite offset is clamped by egui to the real maximum.
-        // (`f32::INFINITY` makes egui's content measurement NaN.)
-        const SCROLL_TO_END: f32 = 1_000_000.0;
-        let mut scroll_area = egui::ScrollArea::vertical()
+        let scroll_area = egui::ScrollArea::vertical()
             .id_salt("agent-chat")
             .stick_to_bottom(true)
             .max_height(list_height)
             .min_scrolled_height(list_height)
             .max_width(chat_outer_width)
             .auto_shrink([false, false]);
-        if has_new_output {
-            // Scroll to the very end for this frame.
-            scroll_area = scroll_area.vertical_scroll_offset(SCROLL_TO_END);
-        }
-        scroll_area.show(ui, |ui| {
+        let scroll_output = scroll_area.show(ui, |ui| {
                 egui::Frame::none()
                     .inner_margin(Margin {
-                        left: CHAT_LEFT_PAD,
-                        right: CHAT_RIGHT_PAD,
+                        left: chat_left_pad,
+                        right: chat_right_pad,
                         top: 14.0,
                         bottom: 8.0,
                     })
@@ -1244,6 +1337,16 @@ impl AiPanel {
                             // before every message.
                             ui.set_width(chat_content_width);
                             ui.set_max_width(chat_content_width);
+                            let prev = if msg_index == 0 {
+                                None
+                            } else {
+                                self.items.get(msg_index - 1)
+                            };
+                            let next = self.items.get(msg_index + 1);
+                            let in_assistant_turn = matches!(
+                                prev,
+                                Some(AgentItem::Assistant { .. } | AgentItem::Tool { .. })
+                            );
                             match item {
                                 AgentItem::User { text, references } => {
                                     draw_user_message(ui, text, references)
@@ -1253,33 +1356,79 @@ impl AiPanel {
                                     thinking,
                                     streaming,
                                     error,
-                                    round,
-                                    tools_used,
-                                } => draw_assistant_message(
-                                    ui,
-                                    msg_index,
-                                    text,
-                                    thinking,
-                                    *streaming,
-                                    *error,
-                                    *round,
-                                    *tools_used,
-                                    actions,
-                                ),
+                                    ..
+                                } => {
+                                    // One header per assistant turn, not per model
+                                    // round; copy only the final answer of the turn.
+                                    let show_header = !in_assistant_turn;
+                                    let show_copy = !text.trim().is_empty()
+                                        && !matches!(
+                                            next,
+                                            Some(
+                                                AgentItem::Assistant { .. }
+                                                    | AgentItem::Tool { .. }
+                                            )
+                                        );
+                                    draw_assistant_message(
+                                        ui,
+                                        msg_index,
+                                        text,
+                                        thinking,
+                                        *streaming,
+                                        *error,
+                                        show_header,
+                                        show_copy,
+                                        &self.artifact_names,
+                                        actions,
+                                    );
+                                }
                                 AgentItem::Tool { .. } => {
-                                    draw_tool_item(ui, item, actions);
+                                    // Tool rows share the assistant's content column
+                                    // (same left edge as thinking rows and answers).
+                                    let _ = indented_content(ui, |ui| {
+                                        draw_tool_item(ui, item, actions);
+                                    });
                                 }
                                 AgentItem::Notice(text) => draw_notice(ui, text),
                             }
-                            ui.add_space(9.0);
+                            // Tight stacks for consecutive tool rows; clear breaks
+                            // between narration, tools and the final answer.
+                            let gap = match item {
+                                AgentItem::User { .. } => 12.0,
+                                AgentItem::Assistant { .. } => match next {
+                                    Some(AgentItem::Tool { .. }) => 5.0,
+                                    Some(AgentItem::Assistant { .. }) => 8.0,
+                                    _ => 14.0,
+                                },
+                                AgentItem::Tool { .. } => match next {
+                                    Some(AgentItem::Tool { .. }) => 2.0,
+                                    Some(AgentItem::Assistant { .. }) => 6.0,
+                                    _ => 14.0,
+                                },
+                                AgentItem::Notice(_) => 8.0,
+                            };
+                            ui.add_space(gap);
                         }
                     });
             });
+        if has_new_output {
+            // Jump to the newest row for the NEXT frame instead of forcing an
+            // offset before layout. Setting `vertical_scroll_offset` before
+            // `show` shifts this frame's content off-screen, which made the
+            // transcript blank while the model streamed and then "flash" the
+            // whole answer at the end. Storing the bottom offset for the next
+            // frame paints the newest row and re-arms stick-to-bottom.
+            let mut state = scroll_output.state;
+            state.offset.y =
+                (scroll_output.content_size.y - scroll_output.inner_rect.height()).max(0.0);
+            egui::containers::scroll_area::State::store(state, ui.ctx(), scroll_output.id);
+        }
         self.scroll_fingerprint = Some(fingerprint);
 
         // Composer pinned to the bottom: one rounded card containing the
         // input, permission menus, model menu, context gauge and round send
         // button (same information architecture as a chat coding agent).
+        let composer_top = ui.cursor().top();
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), egui::Sense::hover());
         ui.painter().rect_filled(rect, 0.0, theme::soft());
@@ -1541,7 +1690,11 @@ impl AiPanel {
                         let mut model_anchor = Rect::NOTHING;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
-                            let terminal_label = i18n::tr(terminal.label());
+                        let terminal_label = if terminal == TerminalPermission::Full {
+                            i18n::tr("终端全权")
+                        } else {
+                            i18n::tr(terminal.label())
+                        };
                             let terminal_response =
                                 widgets::small_button(ui, terminal_label, Btn::Subtle)
                                     .on_hover_text(i18n::tr(terminal.detail()));
@@ -1557,7 +1710,7 @@ impl AiPanel {
                             let dir_label = match dir {
                                 DirectoryPermission::ReadOnly => i18n::tr("仅可查看"),
                                 DirectoryPermission::WorkspaceWrite => i18n::tr("工作区可写"),
-                                DirectoryPermission::FullAccess => i18n::tr("完全权限"),
+                                DirectoryPermission::FullAccess => i18n::tr("目录全权"),
                             };
                             let dir_response = widgets::small_button(ui, dir_label, Btn::Subtle)
                                 .on_hover_text(match dir {
@@ -1583,18 +1736,15 @@ impl AiPanel {
                             // The model selector belongs with the conversation:
                             // always show the current model name here (rather
                             // than only in the top bar or on hover).
-                            let narrow_composer = inner_width < 295.0;
+                            let narrow_composer = inner_width < 300.0;
                             let model_label = if current_model.trim().is_empty() {
                                 i18n::tr("未配置模型").to_string()
                             } else if narrow_composer {
-                                // At the minimum drawer width the usage ring is
-                                // hidden, leaving room for the full prefix and
-                                // a 14-char model name (e.g. deepseek-flash).
-                                format!(
-                                    "{}{}",
-                                    i18n::tr("模型："),
-                                    truncate_chars(current_model.trim(), 14)
-                                )
+                                // At the minimum drawer width the context ring
+                                // stays visible; drop the "模型：" prefix and
+                                // keep the model name short so the footer never
+                                // clips or overlaps.
+                                truncate_chars(current_model.trim(), 12)
                             } else {
                                 format!(
                                     "{}{}",
@@ -1654,6 +1804,25 @@ impl AiPanel {
                                         theme::faint()
                                     },
                                 );
+                                let enabled = ui.is_enabled() && armed;
+                                send_response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        enabled,
+                                        if self.busy {
+                                            i18n::tr("停止当前回合")
+                                        } else {
+                                            i18n::tr("发送 · Enter（Ctrl+Enter 换行）")
+                                        },
+                                    )
+                                });
+                                if enabled && send_response.has_focus() {
+                                    crate::ui::components::focus_ring(
+                                        ui.painter(),
+                                        send_rect,
+                                        Rounding::same(10.0),
+                                    );
+                                }
                                 let send_response = if armed {
                                     send_response.on_hover_cursor(egui::CursorIcon::PointingHand)
                                 } else {
@@ -1671,26 +1840,26 @@ impl AiPanel {
                                         send_clicked = true;
                                     }
                                 }
-                                if !narrow_composer {
-                                    ui.add_space(7.0);
-                                    let (context_rect, _) = ui.allocate_exact_size(
-                                        Vec2::new(34.0, 34.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    let context_response = draw_context_usage(
-                                        ui,
-                                        context_rect,
-                                        used,
-                                        self.context_window,
-                                        reported,
-                                    );
-                                    if context_response.clicked() {
-                                        menu_choice = if menu_choice == Some(ComposerMenu::Model) {
-                                            None
-                                        } else {
-                                            Some(ComposerMenu::Model)
-                                        };
-                                    }
+                                ui.add_space(if narrow_composer { 3.0 } else { 7.0 });
+                                let (context_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(34.0, 34.0),
+                                    egui::Sense::hover(),
+                                );
+                                let context_response = draw_context_usage(
+                                    ui,
+                                    context_rect,
+                                    used,
+                                    self.context_window,
+                                    reported,
+                                    self.last_usage,
+                                    self.last_output_rate,
+                                );
+                                if context_response.clicked() {
+                                    menu_choice = if menu_choice == Some(ComposerMenu::Model) {
+                                        None
+                                    } else {
+                                        Some(ComposerMenu::Model)
+                                    };
                                 }
                             });
                         });
@@ -1711,6 +1880,8 @@ impl AiPanel {
                                 deepseek,
                                 reasoning_effort,
                                 context_window,
+                                &self.model_groups,
+                                &self.active_provider_id,
                             );
                             if let Some(action) = action {
                                 actions.push(action);
@@ -1730,9 +1901,16 @@ impl AiPanel {
                 }
                 ui.add_space(3.0);
                 ui.vertical_centered(|ui| {
+                    let compact_hint = inner_width < 330.0;
                     ui.label(
                         RichText::new(if self.busy {
-                            "Enter 插话（AI 收到并继续） · 「排队」本轮结束后自动发送"
+                            if compact_hint {
+                                "Enter 插话 · 「排队」本轮结束后自动发送"
+                            } else {
+                                "Enter 插话（AI 收到并继续） · 「排队」本轮结束后自动发送"
+                            }
+                        } else if compact_hint {
+                            "Enter 发送 · Ctrl+Enter 换行"
                         } else {
                             "Enter 发送 · Ctrl+Enter 换行 · 写入与执行是否需审批，取决于当前终端权限"
                         })
@@ -1772,6 +1950,8 @@ impl AiPanel {
                     actions.push(AiAction::Send(prompt));
                 }
             });
+        let composer_bottom = ui.cursor().top();
+        self.composer_height = Some((composer_bottom - composer_top).max(1.0));
     }
 }
 
@@ -1790,6 +1970,8 @@ fn draw_composer_menu(
     deepseek: bool,
     reasoning_effort: ReasoningEffort,
     context_window: usize,
+    model_groups: &[ModelProviderGroup],
+    active_provider_id: &str,
 ) -> (Option<AiAction>, bool) {
     let screen = ctx.screen_rect();
     let width = 350.0_f32;
@@ -1876,10 +2058,24 @@ fn draw_composer_menu(
                             }
                         }
                         ComposerMenu::Model => {
+                            let grouped = !model_groups.is_empty();
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("模型选择").strong());
-                                if choices.len() > 4 {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if grouped {
+                                        let active_name = model_groups
+                                            .iter()
+                                            .find(|group| group.id == active_provider_id)
+                                            .map(|group| group.name.as_str())
+                                            .unwrap_or("");
+                                        if !active_name.is_empty() {
+                                            ui.label(
+                                                RichText::new(active_name)
+                                                    .size(9.5)
+                                                    .color(theme::accent_text()),
+                                            );
+                                        }
+                                    } else if choices.len() > 4 {
                                         let count_label = match i18n::language() {
                                             UiLanguage::En => {
                                                 format!("{} total · Scroll to choose", choices.len())
@@ -1893,10 +2089,84 @@ fn draw_composer_menu(
                                             .size(9.5)
                                             .color(theme::faint()),
                                         );
-                                    });
-                                }
+                                    }
+                                });
                             });
-                            if choices.is_empty() {
+                            if grouped {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("composer-model-groups")
+                                    .max_height(210.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        for group in model_groups {
+                                            let active = group.id == active_provider_id;
+                                            ui.horizontal(|ui| {
+                                                let _ = widgets::dot(
+                                                    ui,
+                                                    if active {
+                                                        theme::accent()
+                                                    } else {
+                                                        theme::faint()
+                                                    },
+                                                    2.0,
+                                                );
+                                                ui.label(
+                                                    RichText::new(&group.name)
+                                                        .size(9.8)
+                                                        .color(if active {
+                                                            theme::text()
+                                                        } else {
+                                                            theme::muted()
+                                                        }),
+                                                );
+                                                if active {
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            ui.label(
+                                                                RichText::new("当前")
+                                                                    .size(9.0)
+                                                                    .color(theme::accent_text()),
+                                                            );
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                            if group.models.is_empty() {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "暂无模型，请在设置中添加",
+                                                    )
+                                                    .size(9.5)
+                                                    .color(theme::faint()),
+                                                );
+                                            }
+                                            for model in &group.models {
+                                                let selected = active && model == current_model;
+                                                let response = ui
+                                                    .selectable_label(
+                                                        selected,
+                                                        format!("    {}", truncate_chars(model, 44)),
+                                                    )
+                                                    .on_hover_text(model);
+                                                if response.clicked() {
+                                                    action = Some(AiAction::SelectProviderModel(
+                                                        group.id.clone(),
+                                                        model.clone(),
+                                                    ));
+                                                    close = true;
+                                                }
+                                            }
+                                            ui.add_space(3.0);
+                                        }
+                                    });
+                                ui.label(
+                                    RichText::new("切换供应商或模型不会清空当前对话")
+                                        .size(9.2)
+                                        .color(theme::faint()),
+                                );
+                            } else if choices.is_empty() {
                                 ui.label(
                                     RichText::new("当前为自定义模型，请在设置里修改模型名称。")
                                         .size(10.0)
@@ -2094,6 +2364,103 @@ fn format_context_tokens(tokens: usize) -> String {
     }
 }
 
+fn format_exact_tokens(tokens: usize) -> String {
+    let digits = tokens.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn context_usage_tooltip(
+    used: usize,
+    limit: usize,
+    reported: bool,
+    usage: Option<ContextUsage>,
+    output_rate: Option<OutputRate>,
+    language: UiLanguage,
+) -> String {
+    let limit = limit.max(1);
+    let ratio = used as f32 / limit as f32;
+    let usage_source = if reported {
+        i18n::tr("模型返回的用量统计")
+    } else {
+        i18n::tr("根据当前对话估算（模型未返回用量）")
+    };
+    let token_pair = format!(
+        "{} / {}",
+        format_exact_tokens(used),
+        format_exact_tokens(limit)
+    );
+    let cache_line = match usage.and_then(|usage| {
+        usage
+            .cached_prompt_tokens
+            .map(|cached| (cached, usage.prompt_tokens))
+    }) {
+        Some((cached, prompt)) if prompt > 0 => {
+            let percent = (cached as f64 / prompt as f64 * 100.0).clamp(0.0, 100.0);
+            match language {
+                UiLanguage::En => format!(
+                    "Cache hit: {percent:.1}% ({} / {} prompt tokens)",
+                    format_exact_tokens(cached),
+                    format_exact_tokens(prompt)
+                ),
+                UiLanguage::ZhCn => format!(
+                    "缓存命中率：{percent:.1}%（{} / {} prompt tokens）",
+                    format_exact_tokens(cached),
+                    format_exact_tokens(prompt)
+                ),
+            }
+        }
+        _ => match language {
+            UiLanguage::En => "Cache hit: not reported by the model".to_string(),
+            UiLanguage::ZhCn => "缓存命中率：暂无（模型未上报缓存用量）".to_string(),
+        },
+    };
+    let rate_line = match output_rate {
+        Some(rate) => match language {
+            UiLanguage::En => format!(
+                "Output rate (last round): {:.1} tokens/s ({} tokens / {:.2} s)",
+                rate.tokens_per_second(),
+                format_exact_tokens(rate.tokens),
+                rate.elapsed_ms as f64 / 1000.0
+            ),
+            UiLanguage::ZhCn => format!(
+                "输出速率（上一轮）：{:.1} tokens/s（{} tokens / {:.2} 秒）",
+                rate.tokens_per_second(),
+                format_exact_tokens(rate.tokens),
+                rate.elapsed_ms as f64 / 1000.0
+            ),
+        },
+        None => match language {
+            UiLanguage::En => "Output rate: no provider usage for the last round".to_string(),
+            UiLanguage::ZhCn => "输出速率：暂无（上一轮没有模型用量或耗时）".to_string(),
+        },
+    };
+    let percent_detail = ratio * 100.0;
+    let mut tooltip = match language {
+        UiLanguage::En => format!(
+            "Context: {}{percent_detail:.1}% ({token_pair} tokens)\nSource: {usage_source}\n{cache_line}\n{rate_line}\nClick to open quick choices for model, context budget, and thinking effort",
+            if reported { "" } else { "~" },
+        ),
+        UiLanguage::ZhCn => format!(
+            "上下文用量：{}{percent_detail:.1}%（{token_pair} tokens）\n来源：{usage_source}\n{cache_line}\n{rate_line}\n点击打开模型、上下文预算和思考强度快捷选择",
+            if reported { "" } else { "约 " },
+        ),
+    };
+    if ratio >= 0.9 {
+        tooltip.push('\n');
+        tooltip.push_str(i18n::tr(
+            "已接近或超过上下文预算：可调大「上下文预算」，或归档当前任务后新建任务。",
+        ));
+    }
+    tooltip
+}
+
 /// Circular context-budget gauge shown beside the bottom model picker.
 /// Filled arc ends clockwise from 12 o'clock; the percentage is painted inside
 /// the ring and the exact/mark-estimated token counts sit next to it.
@@ -2103,6 +2470,8 @@ fn draw_context_usage(
     used: usize,
     limit: usize,
     reported: bool,
+    usage: Option<ContextUsage>,
+    output_rate: Option<OutputRate>,
 ) -> egui::Response {
     let response = ui.interact(rect, ui.id().with("ai-context-usage"), egui::Sense::click());
     let limit = limit.max(1);
@@ -2147,7 +2516,7 @@ fn draw_context_usage(
     painter.text(
         center,
         Align2::CENTER_CENTER,
-        percent_text,
+        &percent_text,
         FontId::monospace(if percent >= 100 { 8.2 } else { 9.4 }),
         if response.hovered() {
             theme::text()
@@ -2157,32 +2526,25 @@ fn draw_context_usage(
             theme::muted()
         },
     );
-    let percent_detail = ratio * 100.0;
-    let usage_source = if reported {
-        i18n::tr("模型返回的用量统计")
-    } else {
-        i18n::tr("根据当前对话估算（模型未返回用量）")
-    };
-    let token_pair = format!(
-        "{} / {}",
-        format_context_tokens(used),
-        format_context_tokens(limit)
+    let tooltip = context_usage_tooltip(
+        used,
+        limit,
+        reported,
+        usage,
+        output_rate,
+        i18n::language(),
     );
-    let mut tooltip = match i18n::language() {
-        UiLanguage::En => format!(
-            "Context usage: {}{percent_detail:.1}% ({token_pair} tokens)\nSource: {usage_source}\nClick to open quick choices for model, context budget, and thinking effort",
-            if reported { "" } else { "~" },
-        ),
-        UiLanguage::ZhCn => format!(
-            "上下文用量：{}{percent_detail:.1}%（{token_pair} tokens）\n来源：{usage_source}\n点击打开模型、上下文预算和思考强度快捷选择",
-            if reported { "" } else { "约 " },
-        ),
-    };
-    if ratio >= 0.9 {
-        tooltip.push('\n');
-        tooltip.push_str(i18n::tr(
-            "已接近或超过上下文预算：可调大「上下文预算」，或归档当前任务后新建任务。",
-        ));
+    let context_label = format!("{} {percent_text}", i18n::tr("上下文预算"));
+    let enabled = ui.is_enabled();
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, context_label.as_str())
+    });
+    if enabled && response.has_focus() {
+        crate::ui::components::focus_ring(
+            ui.painter(),
+            rect,
+            Rounding::same(theme::radius::SM),
+        );
     }
     response
         .on_hover_text(tooltip)
@@ -2260,43 +2622,57 @@ fn draw_empty_state(ui: &mut Ui, mode: AgentMode, input: &mut String) {
     }
 }
 
-fn role_label(
-    ui: &mut Ui,
-    text: &str,
-    streaming: bool,
-    actions: &mut Vec<AiAction>,
-    copy: Option<&str>,
-) {
+/// Left gutter shared by thinking rows, tool rows and answer bodies, so every
+/// part of an assistant turn lines up under the small RS avatar.
+const ASSISTANT_INDENT: f32 = 30.0;
+
+fn indented_content<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::none()
+        .inner_margin(Margin {
+            left: ASSISTANT_INDENT,
+            right: 0.0,
+            top: 0.0,
+            bottom: 0.0,
+        })
+        .show(ui, add_contents)
+        .inner
+}
+
+/// One quiet header per assistant turn (not per model round): avatar + "Agent".
+/// Repeated "AGENT · 第 N 轮 · 已用工具 … 次" lines and per-round copy chips were
+/// the main source of clutter; a turn now reads as one block: header, then
+/// thinking/tools/answer all aligned to the same left edge.
+fn assistant_turn_header(ui: &mut Ui, streaming: bool) {
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
         ui.painter().rect_filled(
             rect,
-            Rounding::same(7.0),
-            theme::alpha(theme::accent(), 22),
+            Rounding::same(5.0),
+            theme::alpha(theme::accent(), 24),
         );
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,
             "RS",
-            FontId::proportional(8.2),
+            FontId::proportional(7.2),
             theme::accent_text(),
         );
         ui.add_space(2.0);
-        ui.label(egui::RichText::new(text).size(9.8).color(theme::muted()));
-        let _ = streaming;
-        if let Some(copy) = copy {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::button_sized(ui, i18n::tr("复制"), Btn::Subtle, 20.0, 10.0).clicked() {
-                    actions.push(AiAction::Copy(copy.to_string()));
-                }
-            });
+        ui.label(
+            RichText::new("Agent")
+                .font(theme::heading_font(10.0))
+                .color(theme::text()),
+        );
+        if streaming {
+            ui.add_space(1.0);
+            let _ = widgets::dot(ui, theme::accent(), 2.0);
         }
     });
 }
 
 fn draw_user_message(ui: &mut Ui, text: &str, references: &[AiReference]) {
     let max_width = (ui.available_width() * 0.92).max(120.0);
-    let content_max = (max_width - 24.0).max(80.0);
+    let content_max = (max_width - 8.0).max(80.0);
     // Fit short messages to their content instead of stretching every bubble
     // to the full column width. Long messages still wrap at the same 92% cap.
     let measured_text_width = ui.fonts(|fonts| {
@@ -2317,16 +2693,10 @@ fn draw_user_message(ui: &mut Ui, text: &str, references: &[AiReference]) {
     };
     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
         ui.set_max_width(max_width);
+        // User messages are plain right-aligned text: no bubble/box. The
+        // transparent frame only keeps the measured width and spacing.
         egui::Frame::none()
-            .fill(theme::alpha(theme::accent(), 20))
-            .stroke(Stroke::new(1.0_f32, theme::alpha(theme::accent(), 46)))
-            .rounding(Rounding {
-                nw: 12.0,
-                ne: 12.0,
-                sw: 12.0,
-                se: 3.0,
-            })
-            .inner_margin(Margin::symmetric(12.0, 9.0))
+            .inner_margin(Margin::symmetric(4.0, 5.0))
             .show(ui, |ui| {
                 ui.set_width(inner_width);
                 // The outer message bubble is right-aligned, so its contents
@@ -2371,8 +2741,8 @@ fn draw_user_message(ui: &mut Ui, text: &str, references: &[AiReference]) {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(text)
-                                .size(12.3)
-                                .color(theme::text_soft()),
+                                .size(12.4)
+                                .color(theme::text()),
                         )
                         .wrap(),
                     );
@@ -2392,11 +2762,16 @@ fn draw_thinking_block(
         return;
     }
     let char_count = trimmed.chars().count();
-    let state_id = ui.id().with(("ai-thinking-expanded", msg_index));
+    // Stable ids (not derived from the parent Ui) so the state survives layout
+    // changes and can be driven directly in tests.
+    let state_id = egui::Id::new(("ai-thinking-expanded", msg_index));
+    // Reasoning is collapsed by default: the transcript stays a clean list of
+    // slim rows. While streaming the header count updates live so there is
+    // still visible feedback.
     let mut expanded = ui
         .ctx()
         .data(|data| data.get_temp::<bool>(state_id))
-        .unwrap_or(streaming);
+        .unwrap_or(false);
     let header_label = match i18n::language() {
         UiLanguage::En => {
             if streaming {
@@ -2413,87 +2788,79 @@ fn draw_thinking_block(
             }
         }
     };
-    egui::Frame::none()
-        .fill(theme::panel_alt())
-        .stroke(Stroke::new(1.0_f32, theme::border()))
-        .rounding(Rounding::same(6.0))
-        .inner_margin(Margin::symmetric(9.0, 5.0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let resp = ui
-                .horizontal(|ui| {
-                    ui.label(
-                        RichText::new(if expanded { "▾" } else { "▸" })
-                            .font(theme::mono_font(9.5))
-                            .color(theme::muted()),
-                    );
-                    ui.label(
-                        RichText::new(&header_label)
-                            .size(9.8)
-                            .color(if streaming {
-                                theme::accent_text()
-                            } else {
-                                theme::muted()
-                            }),
-                    );
-                    if !expanded {
-                        let tail = tail_chars(trimmed, 60);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(tail.replace('\n', " "))
-                                    .size(9.5)
-                                    .color(theme::faint()),
-                            )
-                            .truncate(),
-                        );
-                    }
-                })
-                .response;
-            let toggle = ui
-                .interact(
-                    resp.rect,
-                    ui.id().with(("ai-thinking-toggle", msg_index)),
-                    egui::Sense::click(),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(i18n::tr("点击展开 / 收起完整思考过程"));
-            if toggle.clicked() {
-                expanded = !expanded;
-                ui.ctx()
-                    .data_mut(|data| data.insert_temp(state_id, expanded));
-            }
-            if expanded {
-                ui.add_space(4.0);
-                let max_h = if streaming { 200.0 } else { 320.0 };
-                egui::ScrollArea::vertical()
-                    .id_salt(("ai-thinking-scroll", msg_index))
-                    .max_height(max_h)
-                    .stick_to_bottom(streaming)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(trimmed)
-                                    .size(10.6)
-                                    .color(theme::text_dim()),
-                            )
-                            .wrap(),
-                        );
-                    });
-            }
-        });
-    ui.add_space(4.0);
-}
-
-fn tail_chars(text: &str, max: usize) -> String {
-    let total = text.chars().count();
-    if total <= max {
-        text.to_string()
-    } else {
-        let mut s = String::from("…");
-        s.extend(text.chars().skip(total - max));
-        s
+    // A slim disclosure row instead of a boxed card: chevron + count + an
+    // explicit 展开 / 收起 affordance. No border or background.
+    let header = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(
+                RichText::new(if expanded { "▾" } else { "▸" })
+                    .font(theme::mono_font(9.5))
+                    .color(theme::muted()),
+            );
+            ui.label(
+                RichText::new(&header_label)
+                    .size(9.8)
+                    .color(if streaming {
+                        theme::accent_text()
+                    } else {
+                        theme::muted()
+                    }),
+            );
+        })
+        .response;
+    let toggle = ui
+        .interact(
+            header.rect,
+            egui::Id::new(("ai-thinking-toggle", msg_index)),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(i18n::tr("点击展开 / 收起完整思考过程"));
+    if toggle.clicked() {
+        expanded = !expanded;
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(state_id, expanded));
+    }
+    let enabled = ui.is_enabled();
+    toggle.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, header_label.as_str())
+    });
+    if enabled && toggle.has_focus() {
+        crate::ui::components::focus_ring(
+            ui.painter(),
+            toggle.rect,
+            Rounding::same(theme::radius::XS),
+        );
+    }
+    if expanded {
+        ui.add_space(3.0);
+        // Render the whole reasoning inline, marked only by a thin accent
+        // rule (not a box). The chat's own ScrollArea scrolls through it; no
+        // inner scroll area competes for the wheel.
+        let content = egui::Frame::none()
+            .inner_margin(Margin {
+                left: 11.0,
+                right: 2.0,
+                top: 1.0,
+                bottom: 3.0,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(trimmed)
+                            .size(10.6)
+                            .color(theme::text_dim()),
+                    )
+                    .wrap(),
+                );
+            });
+        ui.painter().vline(
+            content.response.rect.left(),
+            content.response.rect.y_range(),
+            Stroke::new(2.0_f32, theme::alpha(theme::accent(), 80)),
+        );
     }
 }
 
@@ -2504,32 +2871,33 @@ fn draw_assistant_message(
     thinking: &str,
     streaming: bool,
     error: bool,
-    round: usize,
-    tools_used: usize,
+    show_header: bool,
+    show_copy: bool,
+    artifacts: &[String],
     actions: &mut Vec<AiAction>,
 ) {
-    let label = assistant_round_label(round, tools_used);
-    role_label(
-        ui,
-        &label,
-        streaming,
-        actions,
-        if !streaming && !text.trim().is_empty() {
-            Some(text)
-        } else {
-            None
-        },
-    );
+    if show_header {
+        assistant_turn_header(ui, streaming);
+        ui.add_space(4.0);
+    }
     if !thinking.trim().is_empty() {
-        draw_thinking_block(ui, msg_index, thinking, streaming);
+        let _ = indented_content(ui, |ui| {
+            draw_thinking_block(ui, msg_index, thinking, streaming);
+        });
+        if !text.is_empty() {
+            ui.add_space(4.0);
+        }
     }
     if streaming && text.is_empty() {
         if thinking.trim().is_empty() {
-            ui.label(
-                RichText::new(i18n::tr("正在等待模型响应…"))
-                    .size(11.2)
-                    .color(theme::muted()),
-            );
+            ui.horizontal(|ui| {
+                ui.add_space(ASSISTANT_INDENT);
+                ui.label(
+                    RichText::new(i18n::tr("正在等待模型响应…"))
+                        .size(11.2)
+                        .color(theme::muted()),
+                );
+            });
         }
         return;
     }
@@ -2541,7 +2909,7 @@ fn draw_assistant_message(
         let frame = egui::Frame::none()
             .fill(theme::alpha(theme::accent(), 6))
             .inner_margin(Margin {
-                left: 30.0,
+                left: ASSISTANT_INDENT,
                 right: 2.0,
                 top: 2.0,
                 bottom: 2.0,
@@ -2568,16 +2936,34 @@ fn draw_assistant_message(
     let frame = egui::Frame::none()
         .fill(Color32::TRANSPARENT)
         .inner_margin(Margin {
-            left: 30.0,
+            left: ASSISTANT_INDENT,
             right: 0.0,
             top: 1.0,
             bottom: 1.0,
         })
         .show(ui, |ui| {
             let width = (ui.available_width() - 2.0).max(80.0);
-            render_markdown(ui, text, error, width, actions);
+            render_markdown(
+                ui,
+                text,
+                error,
+                width,
+                actions,
+                &format!("chat-{msg_index}"),
+                artifacts,
+            );
         });
     let _ = frame;
+    // Copy lives at the end of the final answer of a turn (not on every model
+    // round), so the transcript stays quiet while the action is still handy.
+    if show_copy {
+        ui.add_space(1.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if widgets::small_button(ui, i18n::tr("复制"), Btn::Ghost).clicked() {
+                actions.push(AiAction::Copy(text.to_string()));
+            }
+        });
+    }
 }
 
 enum MarkdownSegment {
@@ -2635,13 +3021,21 @@ fn split_markdown(text: &str) -> Vec<MarkdownSegment> {
     segments
 }
 
-fn render_chat_table(ui: &mut Ui, rows: &[Vec<String>], width: f32, body: Color32) {
+fn render_chat_table(
+    ui: &mut Ui,
+    rows: &[Vec<String>],
+    width: f32,
+    body: Color32,
+    salt: &str,
+    artifacts: &[String],
+    actions: &mut Vec<AiAction>,
+) {
     if rows.is_empty() {
         return;
     }
     let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
     if columns != 2 || rows.len() < 2 {
-        render_artifact_table(ui, rows);
+        render_artifact_table(ui, rows, salt);
         ui.add_space(4.0);
         return;
     }
@@ -2665,7 +3059,12 @@ fn render_chat_table(ui: &mut Ui, rows: &[Vec<String>], width: f32, body: Color3
     }
     let label_width = label_width.clamp(54.0, 96.0);
     let gap = 10.0;
-    let value_width = (width - label_width - gap).max(80.0);
+    // The label column and value column sit in a `horizontal_top`; egui adds
+    // one `item_spacing.x` between them on top of the explicit gap. Subtract
+    // it, or every 2-column table row is 6px wider than the chat column and
+    // pushes the ScrollArea (and its scrollbar) into the panel divider.
+    let row_spacing = ui.spacing().item_spacing.x;
+    let value_width = (width - label_width - gap - row_spacing).max(80.0);
     // A two-column table gets cramped in a narrow chat column. Below a
     // readable threshold, stack each row as a label followed by its value so
     // long entries keep the full width instead of breaking identifiers apart.
@@ -2683,12 +3082,21 @@ fn render_chat_table(ui: &mut Ui, rows: &[Vec<String>], width: f32, body: Color3
             );
             ui.add_space(2.0);
             let indent = 10.0;
-            let value_width = (width - indent).max(80.0);
+            let value_width = (width - indent - row_spacing).max(80.0);
             ui.horizontal_top(|ui| {
                 ui.add_space(indent);
                 ui.vertical(|ui| {
                     ui.set_width(value_width);
-                    inline_label(ui, value, body, 11.9, value_width, false);
+                    inline_label_with_artifacts(
+                        ui,
+                        value,
+                        body,
+                        11.9,
+                        value_width,
+                        false,
+                        artifacts,
+                        actions,
+                    );
                 });
             });
             if row_index + 1 < body_rows.len() {
@@ -2733,19 +3141,46 @@ fn render_chat_table(ui: &mut Ui, rows: &[Vec<String>], width: f32, body: Color3
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(label_width);
-                inline_label(ui, label, theme::text(), 11.2, label_width, true);
+                inline_label_with_artifacts(
+                    ui,
+                    label,
+                    theme::text(),
+                    11.2,
+                    label_width,
+                    true,
+                    artifacts,
+                    actions,
+                );
             });
             ui.add_space(gap);
             ui.vertical(|ui| {
                 ui.set_width(value_width);
-                inline_label(ui, value, body, 11.9, value_width, false);
+                inline_label_with_artifacts(
+                    ui,
+                    value,
+                    body,
+                    11.9,
+                    value_width,
+                    false,
+                    artifacts,
+                    actions,
+                );
             });
         });
         ui.add_space(5.0);
     }
 }
 
-fn render_chat_prose(ui: &mut Ui, prose: &str, width: f32, base_color: Color32) {
+fn render_chat_prose(
+    ui: &mut Ui,
+    prose: &str,
+    width: f32,
+    base_color: Color32,
+    salt: &str,
+    table_index: &mut usize,
+    artifacts: &[String],
+    actions: &mut Vec<AiAction>,
+) {
     let lines: Vec<&str> = prose.lines().collect();
     let mut index = 0;
     let mut last_was_list = false;
@@ -2778,7 +3213,17 @@ fn render_chat_prose(ui: &mut Ui, prose: &str, width: f32, base_color: Color32) 
                 rows.push(cells);
                 index += 1;
             }
-            render_chat_table(ui, &rows, width, base_color);
+            let this_table = *table_index;
+            *table_index += 1;
+            render_chat_table(
+                ui,
+                &rows,
+                width,
+                base_color,
+                &format!("{salt}-t{this_table}"),
+                artifacts,
+                actions,
+            );
             last_was_list = false;
             continue;
         }
@@ -2822,6 +3267,8 @@ fn render_chat_prose(ui: &mut Ui, prose: &str, width: f32, base_color: Color32) 
                 12.0,
                 width,
                 theme::muted(),
+                artifacts,
+                actions,
             );
             last_was_list = false;
             index += 1;
@@ -2840,6 +3287,8 @@ fn render_chat_prose(ui: &mut Ui, prose: &str, width: f32, base_color: Color32) 
                 12.2,
                 width,
                 theme::muted(),
+                artifacts,
+                actions,
             );
             last_was_list = true;
             index += 1;
@@ -2849,20 +3298,52 @@ fn render_chat_prose(ui: &mut Ui, prose: &str, width: f32, base_color: Color32) 
             ui.add_space(2.0);
             last_was_list = false;
         }
-        inline_label(ui, trimmed, base_color, 12.3, width, false);
+        inline_label_with_artifacts(
+            ui,
+            trimmed,
+            base_color,
+            12.3,
+            width,
+            false,
+            artifacts,
+            actions,
+        );
         index += 1;
     }
 }
 
-fn render_markdown(ui: &mut Ui, text: &str, error: bool, width: f32, actions: &mut Vec<AiAction>) {
+fn render_markdown(
+    ui: &mut Ui,
+    text: &str,
+    error: bool,
+    width: f32,
+    actions: &mut Vec<AiAction>,
+    salt: &str,
+    artifacts: &[String],
+) {
     let base_color = if error {
         theme::danger()
     } else {
         theme::text_soft()
     };
+    // Table numbering must span all prose segments of this message: a fenced
+    // code block between two tables otherwise restarts the counter and gives
+    // both tables the same id.
+    let mut table_index = 0usize;
     for segment in split_markdown(text) {
         match segment {
-            MarkdownSegment::Prose(prose) => render_chat_prose(ui, &prose, width, base_color),
+            MarkdownSegment::Prose(prose) => {
+                render_chat_prose(
+                    ui,
+                    &prose,
+                    width,
+                    base_color,
+                    salt,
+                    &mut table_index,
+                    artifacts,
+                    actions,
+                )
+            }
             MarkdownSegment::Code { lang, content } => {
                 let is_shell = matches!(
                     lang.to_ascii_lowercase().as_str(),
@@ -2955,6 +3436,8 @@ fn render_markdown_list_item(
     size: f32,
     width: f32,
     marker_color: Color32,
+    artifacts: &[String],
+    actions: &mut Vec<AiAction>,
 ) {
     let indent = depth as f32 * 14.0;
     let font = theme::body_font(size);
@@ -2973,7 +3456,14 @@ fn render_markdown_list_item(
         .max(6.0);
     let gap = 6.0;
     let available = width.min(ui.available_width()).max(80.0);
-    let content_width = (available - indent - marker_width - gap).max(60.0);
+    // egui adds `item_spacing.x` after the marker allocation inside the
+    // horizontal row; not accounting for it made every bullet/quote row 6px
+    // wider than the chat column. That overflow accumulated per list message,
+    // pushed the chat ScrollArea wider than its outer rect, and parked the
+    // floating scrollbar on top of the Agent/artifacts divider where its
+    // hover area fought the panel's resize handle (visible as jitter).
+    let row_spacing = ui.spacing().item_spacing.x;
+    let content_width = (available - indent - marker_width - gap - row_spacing).max(60.0);
     ui.horizontal_top(|ui| {
         ui.add_space(indent);
         let line_height = ui.fonts(|fonts| fonts.row_height(&font));
@@ -2991,7 +3481,16 @@ fn render_markdown_list_item(
         ui.add_space(gap);
         ui.vertical(|ui| {
             ui.set_width(content_width);
-            inline_label(ui, content, color, size, content_width, false);
+            inline_label_with_artifacts(
+                ui,
+                content,
+                color,
+                size,
+                content_width,
+                false,
+                artifacts,
+                actions,
+            );
         });
     });
     ui.add_space(3.0);
@@ -3025,17 +3524,17 @@ fn is_markdown_table_separator(line: &str) -> bool {
         })
 }
 
-fn render_artifact_table(ui: &mut Ui, rows: &[Vec<String>]) {
+fn render_artifact_table(ui: &mut Ui, rows: &[Vec<String>], salt: &str) {
     if rows.is_empty() {
         return;
     }
     let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
-    let salt = rows
-        .first()
-        .map(|row| row.join("|"))
-        .unwrap_or_default();
+    // The salt must be unique per rendered table: markdown files commonly
+    // repeat the same header row (e.g. "步骤 | 结果"), and using the header as
+    // the id made egui's Grid/ScrollArea clash ("First use / Second use of …")
+    // with wrong column widths and flashing debug overlays.
     egui::ScrollArea::horizontal()
-        .id_salt(("artifact-md-table-scroll", salt.clone()))
+        .id_salt(("artifact-md-table-scroll", salt))
         .auto_shrink([false, true])
         .show(ui, |ui| {
             egui::Grid::new(("artifact-md-table", salt))
@@ -3070,7 +3569,14 @@ fn render_artifact_table(ui: &mut Ui, rows: &[Vec<String>]) {
         });
 }
 
-fn render_artifact_prose(ui: &mut Ui, prose: &str, width: f32, body: Color32) {
+fn render_artifact_prose(
+    ui: &mut Ui,
+    prose: &str,
+    width: f32,
+    body: Color32,
+    salt: &str,
+    table_index: &mut usize,
+) {
     let lines: Vec<&str> = prose.lines().collect();
     let mut index = 0;
     while index < lines.len() {
@@ -3100,7 +3606,9 @@ fn render_artifact_prose(ui: &mut Ui, prose: &str, width: f32, body: Color32) {
                 rows.push(cells);
                 index += 1;
             }
-            render_artifact_table(ui, &rows);
+            let this_table = *table_index;
+            *table_index += 1;
+            render_artifact_table(ui, &rows, &format!("{salt}-t{this_table}"));
             ui.add_space(4.0);
             continue;
         }
@@ -3156,6 +3664,8 @@ fn render_artifact_prose(ui: &mut Ui, prose: &str, width: f32, body: Color32) {
                 12.2,
                 width,
                 theme::muted(),
+                &[],
+                &mut Vec::new(),
             );
             index += 1;
             continue;
@@ -3170,12 +3680,17 @@ fn render_artifact_prose(ui: &mut Ui, prose: &str, width: f32, body: Color32) {
 /// code, with document-style heading sizes and simple table rendering. It
 /// never executes fenced shell blocks — artifacts are reference documents,
 /// not approvals.
-pub fn render_artifact_markdown(ui: &mut Ui, text: &str, width: f32) {
+pub fn render_artifact_markdown(ui: &mut Ui, text: &str, width: f32, salt: &str) {
     let width = width.max(80.0);
     let body = theme::text_soft();
+    // One counter for the whole document (not per prose segment): markdown
+    // tables separated by fenced code blocks must still get distinct ids.
+    let mut table_index = 0usize;
     for segment in split_markdown(text) {
         match segment {
-            MarkdownSegment::Prose(prose) => render_artifact_prose(ui, &prose, width, body),
+            MarkdownSegment::Prose(prose) => {
+                render_artifact_prose(ui, &prose, width, body, salt, &mut table_index)
+            }
             MarkdownSegment::Code { lang, content } => {
                 egui::Frame::none()
                     .fill(theme::input_bg())
@@ -3226,6 +3741,86 @@ fn breakable_plain(text: &str) -> String {
     out
 }
 
+/// Split text into plain spans and artifact-name links (longest match wins).
+fn split_artifact_links<'a>(
+    text: &'a str,
+    artifacts: &[String],
+) -> Vec<(&'a str, Option<String>)> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut best: Option<(usize, usize, &String)> = None;
+        for name in artifacts {
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(start) = rest.find(name.as_str()) {
+                let end = start + name.len();
+                let replace = match best {
+                    None => true,
+                    Some((best_start, best_end, _)) => {
+                        start < best_start || (start == best_start && end > best_end)
+                    }
+                };
+                if replace {
+                    best = Some((start, end, name));
+                }
+            }
+        }
+        let Some((start, end, name)) = best else {
+            parts.push((rest, None));
+            break;
+        };
+        if start > 0 {
+            parts.push((&rest[..start], None));
+        }
+        parts.push((&rest[start..end], Some(name.clone())));
+        rest = &rest[end..];
+    }
+    parts
+}
+
+fn append_inline_chunk(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    format: &egui::TextFormat,
+    artifacts: &[String],
+    links: &mut Vec<(usize, usize, String)>,
+    char_count: &mut usize,
+    plain_breaks: bool,
+) {
+    if artifacts.is_empty() {
+        let display = if plain_breaks {
+            breakable_plain(text)
+        } else {
+            text.to_string()
+        };
+        job.append(&display, 0.0, format.clone());
+        *char_count += display.chars().count();
+        return;
+    }
+    for (part, name) in split_artifact_links(text, artifacts) {
+        if let Some(name) = name {
+            let mut link_format = format.clone();
+            link_format.color = theme::accent_text();
+            link_format.underline = Stroke::new(1.0_f32, theme::accent_text());
+            let start = *char_count;
+            let len = part.chars().count();
+            job.append(part, 0.0, link_format);
+            *char_count += len;
+            links.push((start, start + len, name));
+        } else {
+            let display = if plain_breaks {
+                breakable_plain(part)
+            } else {
+                part.to_string()
+            };
+            job.append(&display, 0.0, format.clone());
+            *char_count += display.chars().count();
+        }
+    }
+}
+
 fn inline_label(
     ui: &mut Ui,
     text: &str,
@@ -3233,6 +3828,32 @@ fn inline_label(
     size: f32,
     wrap_width: f32,
     heading: bool,
+) {
+    let mut noop = Vec::new();
+    inline_label_with_artifacts(
+        ui,
+        text,
+        base_color,
+        size,
+        wrap_width,
+        heading,
+        &[],
+        &mut noop,
+    );
+}
+
+/// Like [`inline_label`], but occurrences of known artifact filenames render
+/// as underlined accent links; clicking one opens the artifact preview via
+/// [`AiAction::PreviewArtifact`].
+fn inline_label_with_artifacts(
+    ui: &mut Ui,
+    text: &str,
+    base_color: Color32,
+    size: f32,
+    wrap_width: f32,
+    heading: bool,
+    artifacts: &[String],
+    actions: &mut Vec<AiAction>,
 ) {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap_width.max(40.0);
@@ -3248,6 +3869,8 @@ fn inline_label(
     };
     let strong_font = theme::heading_font(size);
     let code_font = theme::mono_font(size - 0.5);
+    let mut links: Vec<(usize, usize, String)> = Vec::new();
+    let mut char_count = 0usize;
     let mut rest = text;
     while !rest.is_empty() {
         let code_pos = rest.find('`');
@@ -3259,28 +3882,34 @@ fn inline_label(
             (None, None) => None,
         };
         let Some((pos, is_code)) = next else {
-            let chunk = breakable_plain(rest);
-            job.append(
-                &chunk,
-                0.0,
-                egui::TextFormat {
+            append_inline_chunk(
+                &mut job,
+                rest,
+                &egui::TextFormat {
                     font_id: base_font.clone(),
                     color: base_color,
                     ..Default::default()
                 },
+                artifacts,
+                &mut links,
+                &mut char_count,
+                true,
             );
             break;
         };
         if pos > 0 {
-            let chunk = breakable_plain(&rest[..pos]);
-            job.append(
-                &chunk,
-                0.0,
-                egui::TextFormat {
+            append_inline_chunk(
+                &mut job,
+                &rest[..pos],
+                &egui::TextFormat {
                     font_id: base_font.clone(),
                     color: base_color,
                     ..Default::default()
                 },
+                artifacts,
+                &mut links,
+                &mut char_count,
+                true,
             );
         }
         rest = &rest[pos..];
@@ -3300,7 +3929,15 @@ fn inline_label(
                     ..Default::default()
                 }
             };
-            job.append(content, 0.0, format);
+            append_inline_chunk(
+                &mut job,
+                content,
+                &format,
+                artifacts,
+                &mut links,
+                &mut char_count,
+                false,
+            );
             rest = &rest[marker.len() + end + marker.len()..];
         } else {
             job.append(
@@ -3312,10 +3949,87 @@ fn inline_label(
                     ..Default::default()
                 },
             );
+            char_count += marker.chars().count();
             rest = &rest[marker.len()..];
         }
     }
-    ui.add(egui::Label::new(job));
+    if links.is_empty() {
+        ui.add(egui::Label::new(job));
+        return;
+    }
+    // Reserve and paint the galley without a click sense of its own; each
+    // artifact link gets its own focusable hit target below.
+    let (text_pos, galley, label_response) = egui::Label::new(job)
+        .sense(egui::Sense::hover())
+        .selectable(false)
+        .layout_in_ui(ui);
+    ui.painter().galley(text_pos, galley.clone(), base_color);
+    let enabled = ui.is_enabled();
+    for (index, (start, end, name)) in links.iter().enumerate() {
+        let Some(rect) = artifact_link_rect(&galley, text_pos, *start, *end) else {
+            continue;
+        };
+        let response = ui.interact(
+            rect,
+            label_response
+                .id
+                .with(("artifact-link", index, name.as_str())),
+            egui::Sense::click(),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Link, enabled, name.as_str())
+        });
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            let _ = response.clone().on_hover_text(if i18n::language() == UiLanguage::En {
+                format!("Click to preview artifact: {name}")
+            } else {
+                format!("点击预览产出：{name}")
+            });
+        }
+        if response.clicked() {
+            actions.push(AiAction::PreviewArtifact(name.clone()));
+        }
+        if enabled && response.has_focus() {
+            crate::ui::components::focus_ring(
+                ui.painter(),
+                rect,
+                Rounding::same(theme::radius::XS),
+            );
+        }
+    }
+}
+
+/// Screen rect covering the `[start, end)` char span of a laid-out artifact
+/// link. A link that wraps across rows gets the bounding rect of its row
+/// segments, so its hit target and focus ring stay contiguous.
+fn artifact_link_rect(
+    galley: &egui::Galley,
+    text_pos: Pos2,
+    start: usize,
+    end: usize,
+) -> Option<Rect> {
+    let mut cover: Option<Rect> = None;
+    let mut row_start = 0usize;
+    for row in &galley.rows {
+        let row_end = row_start + row.char_count_excluding_newline();
+        let lo = start.max(row_start);
+        let hi = end.min(row_end);
+        if lo < hi {
+            let local_lo = lo - row_start;
+            let local_hi = hi - row_start;
+            let rect = Rect::from_min_max(
+                text_pos + egui::vec2(row.x_offset(local_lo), row.rect.top()),
+                text_pos + egui::vec2(row.x_offset(local_hi), row.rect.bottom()),
+            );
+            cover = Some(match cover {
+                Some(previous) => previous.union(rect),
+                None => rect,
+            });
+        }
+        row_start += row.char_count_including_newline();
+    }
+    cover
 }
 
 fn draw_command_block(ui: &mut Ui, command: &str, risk: &Risk, actions: &mut Vec<AiAction>) {
@@ -3515,12 +4229,13 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
     else {
         return;
     };
-    let expand_state_id = ui.id().with(("ai-tool-expanded", id.as_str()));
-    let auto_expanded = *running || *is_error;
+    // Collapsed by default: the transcript stays a clean list of slim rows.
+    // Click the row (or 展开) to see the command / output; 收起 closes it.
+    let expand_state_id = egui::Id::new(("ai-tool-expanded", id.as_str()));
     let mut expanded = ui
         .ctx()
         .data(|data| data.get_temp::<bool>(expand_state_id))
-        .unwrap_or(auto_expanded);
+        .unwrap_or(false);
     let pending_approval = matches!(approval, Some(ToolApproval::Pending));
     let (status, status_color) = if pending_approval {
         (i18n::tr("等待审批"), theme::warn())
@@ -3548,180 +4263,198 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
         .first()
         .map(|line| truncate_chars(line, 96))
         .unwrap_or_default();
-    let border_color = if *is_error {
-        theme::danger()
-    } else if *running {
-        theme::warn()
-    } else {
-        theme::border()
-    };
 
-    egui::Frame::none()
-        .fill(theme::panel3())
-        .stroke(Stroke::new(1.0_f32, border_color))
-        .rounding(Rounding::same(theme::radius::MD))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let header = ui
-                .horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(
-                        RichText::new(if expanded { "▾" } else { "▸" })
-                            .font(theme::mono_font(10.0))
-                            .color(theme::muted()),
+    // At the minimum drawer width the full header (name + badges + status +
+    // duration + exit) doesn't fit; drop the secondary pieces (risk badge,
+    // duration) first so nothing clips or overlaps the right edge.
+    let tight = ui.available_width() < 300.0;
+    let header = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(
+                RichText::new(if expanded { "▾" } else { "▸" })
+                    .font(theme::mono_font(10.0))
+                    .color(theme::muted()),
+            );
+            let _ = widgets::dot(ui, status_color, 2.0);
+            ui.label(
+                RichText::new(name)
+                    .font(theme::mono_font(11.0))
+                    .color(theme::text()),
+            );
+            if !tight {
+                for (label, color) in tool_badges(item) {
+                    let _ = widgets::badge(
+                        ui,
+                        &label,
+                        color,
+                        theme::alpha(color, 16),
+                        theme::alpha(color, 70),
                     );
-                    let _ = widgets::dot(ui, status_color, 2.0);
-                    ui.label(
-                        RichText::new(name)
-                            .font(theme::mono_font(11.0))
-                            .color(theme::text()),
-                    );
-                    for (label, color) in tool_badges(item) {
-                        let _ = widgets::badge(
-                            ui,
-                            &label,
-                            color,
-                            theme::alpha(color, 16),
-                            theme::alpha(color, 70),
-                        );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(status)
-                                .size(10.2)
-                                .color(status_color),
-                        );
-                        if let Some(duration) = &duration {
-                            ui.label(
-                                RichText::new(duration)
-                                    .font(theme::mono_font(9.6))
-                                    .color(theme::muted()),
-                            );
-                        }
-                        if name == "terminal_execute" {
-                            if let Some(exit) = exit {
-                                ui.label(
-                                    RichText::new(format!("exit {exit}"))
-                                        .font(theme::mono_font(9.6))
-                                        .color(if exit == 0 {
-                                            theme::muted()
-                                        } else {
-                                            theme::danger()
-                                        }),
-                                );
-                            }
-                        }
-                    });
-                })
-                .response;
-            let toggle = ui
-                .interact(
-                    header.rect,
-                    ui.id().with(("ai-tool-toggle", id.as_str())),
-                    egui::Sense::click(),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(i18n::tr("点击展开 / 收起工具详情"));
-            if toggle.clicked() {
-                expanded = !expanded;
-                ui.ctx()
-                    .data_mut(|data| data.insert_temp(expand_state_id, expanded));
-            }
-
-            if !expanded && !summary.is_empty() {
-                ui.add_space(1.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&summary)
-                            .font(theme::mono_font(10.2))
-                            .color(theme::muted()),
-                    )
-                    .truncate(),
-                );
-            }
-
-            if expanded {
-                let (rect, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), 1.0),
-                    egui::Sense::hover(),
-                );
-                ui.painter().rect_filled(rect, 0.0, theme::soft());
-                let has_output = output.is_some();
-                if !arg_lines.is_empty() || has_output {
-                    egui::Frame::none()
-                        .fill(theme::input_bg())
-                        .inner_margin(Margin::symmetric(10.0, 7.0))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            if let Some(command) = args
-                                .get("command")
-                                .and_then(|value| value.as_str())
-                                .or_else(|| {
-                                    (name == "terminal_type")
-                                        .then(|| args.get("text").and_then(|v| v.as_str()))
-                                        .flatten()
-                                })
-                            {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(if name == "terminal_type" {
-                                            i18n::tr("写入输入行（不回车）")
-                                        } else {
-                                            i18n::tr("命令")
-                                        })
-                                        .size(10.0)
-                                        .color(theme::muted()),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if widgets::small_button(
-                                            ui,
-                                            i18n::tr("复制命令"),
-                                            Btn::Ghost,
-                                        )
-                                        .clicked()
-                                        {
-                                            actions.push(AiAction::Copy(command.to_string()));
-                                        }
-                                    });
-                                });
-                            }
-                            for (index, line) in arg_lines.iter().enumerate() {
-                                let color = if name == "terminal_execute" && index == 0 {
-                                    theme::text()
-                                } else {
-                                    theme::muted()
-                                };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(truncate_chars(line, 2000))
-                                            .font(theme::mono_font(11.5))
-                                            .color(color),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                            if let Some(output) = output {
-                                let preview = truncate_chars(output.trim_end(), 1800);
-                                if !preview.is_empty() {
-                                    ui.add_space(4.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(preview)
-                                                .font(theme::mono_font(11.0))
-                                                .color(if *is_error {
-                                                    theme::danger()
-                                                } else {
-                                                    theme::muted()
-                                                }),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                            }
-                        });
                 }
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(status)
+                        .size(10.2)
+                        .color(status_color),
+                );
+                if !tight {
+                    if let Some(duration) = &duration {
+                    ui.label(
+                        RichText::new(duration)
+                            .font(theme::mono_font(9.6))
+                            .color(theme::muted()),
+                    );
+                    }
+                }
+                if name == "terminal_execute" {
+                    if let Some(exit) = exit {
+                        ui.label(
+                            RichText::new(format!("exit {exit}"))
+                                .font(theme::mono_font(9.6))
+                                .color(if exit == 0 {
+                                    theme::muted()
+                                } else {
+                                    theme::danger()
+                                }),
+                        );
+                    }
+                }
+            });
+        })
+        .response;
+    let toggle = ui
+        .interact(
+            header.rect,
+            egui::Id::new(("ai-tool-toggle", id.as_str())),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(i18n::tr("点击展开 / 收起工具详情"));
+    if toggle.clicked() {
+        expanded = !expanded;
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(expand_state_id, expanded));
+    }
+    let enabled = ui.is_enabled();
+    toggle.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name.as_str())
+    });
+    if enabled && toggle.has_focus() {
+        crate::ui::components::focus_ring(
+            ui.painter(),
+            toggle.rect,
+            Rounding::same(theme::radius::XS),
+        );
+    }
+
+    if expanded {
+        ui.add_space(4.0);
+        // One soft inset for the details (instead of a box around every row);
+        // error output gets a faint red tint.
+        let fill = if *is_error {
+            theme::alpha(theme::danger(), 10)
+        } else {
+            theme::input_bg()
+        };
+        egui::Frame::none()
+            .fill(fill)
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::symmetric(10.0, 8.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let has_output = output.is_some();
+                if !arg_lines.is_empty() || has_output {
+                    if let Some(command) = args
+                        .get("command")
+                        .and_then(|value| value.as_str())
+                        .or_else(|| {
+                            (name == "terminal_type")
+                                .then(|| args.get("text").and_then(|v| v.as_str()))
+                                .flatten()
+                        })
+                    {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(if name == "terminal_type" {
+                                    i18n::tr("写入输入行（不回车）")
+                                } else {
+                                    i18n::tr("命令")
+                                })
+                                .size(10.0)
+                                .color(theme::muted()),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if widgets::small_button(
+                                    ui,
+                                    i18n::tr("复制命令"),
+                                    Btn::Ghost,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(AiAction::Copy(command.to_string()));
+                                }
+                            });
+                        });
+                    }
+                    for (index, line) in arg_lines.iter().enumerate() {
+                        let color = if name == "terminal_execute" && index == 0 {
+                            theme::text()
+                        } else {
+                            theme::muted()
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(truncate_chars(line, 2000))
+                                    .font(theme::mono_font(11.5))
+                                    .color(color),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    if let Some(output) = output {
+                        let preview = truncate_chars(output.trim_end(), 1800);
+                        if !preview.is_empty() {
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(preview)
+                                        .font(theme::mono_font(11.0))
+                                        .color(if *is_error {
+                                            theme::danger()
+                                        } else {
+                                            theme::muted()
+                                        }),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    }
+                }
+                ui.add_space(4.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::small_button(ui, i18n::tr("收起"), Btn::Subtle).clicked() {
+                        ui.ctx()
+                            .data_mut(|data| data.insert_temp(expand_state_id, false));
+                    }
+                });
+            });
+    } else if !summary.is_empty() {
+        // Collapsed: one muted command/argument line, no frame.
+        ui.add_space(1.0);
+        ui.horizontal(|ui| {
+            ui.add_space(14.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&summary)
+                        .font(theme::mono_font(10.2))
+                        .color(theme::muted()),
+                )
+                .truncate(),
+            );
         });
+    }
 }
 
 fn parse_exit_code(output: &str) -> Option<i32> {
@@ -3887,29 +4620,6 @@ fn reference_heading_label(index: usize, lines: usize, chars: usize) -> String {
     )
 }
 
-fn assistant_round_label(round: usize, tools_used: usize) -> String {
-    assistant_round_label_in(i18n::language(), round, tools_used)
-}
-
-fn assistant_round_label_in(lang: UiLanguage, round: usize, tools_used: usize) -> String {
-    match lang {
-        UiLanguage::En => {
-            if tools_used > 0 {
-                format!("AGENT · Round {round} · Tools used: {tools_used}")
-            } else {
-                format!("AGENT · Round {round}")
-            }
-        }
-        UiLanguage::ZhCn => {
-            if tools_used > 0 {
-                format!("AGENT · 第 {round} 轮 · 已用工具 {tools_used} 次")
-            } else {
-                format!("AGENT · 第 {round} 轮")
-            }
-        }
-    }
-}
-
 /// Human-readable target for `terminal_read` argument lines.
 fn read_active_terminal_lines(n: u64) -> String {
     read_active_terminal_lines_in(i18n::language(), n)
@@ -3972,10 +4682,16 @@ mod context_usage_tests {
             prompt_tokens: 300,
             completion_tokens: 50,
             total_tokens: 350,
+            cached_prompt_tokens: Some(120),
+            elapsed_ms: None,
         });
         let (used, reported) = panel.context_used_tokens();
         assert!(reported);
         assert_eq!(used, 350);
+        assert_eq!(
+            panel.last_usage.and_then(|u| u.cached_prompt_tokens),
+            Some(120)
+        );
 
         panel.push_user_with_references("hello".into(), Vec::new());
         let (used, reported) = panel.context_used_tokens();
@@ -3990,10 +4706,66 @@ mod context_usage_tests {
             prompt_tokens: 120,
             completion_tokens: 30,
             total_tokens: 0,
+            cached_prompt_tokens: None,
+            elapsed_ms: None,
         });
         let (used, reported) = panel.context_used_tokens();
         assert!(reported);
         assert_eq!(used, 150);
+    }
+
+    #[test]
+    fn context_tooltip_shows_exact_tokens_cache_hit_and_output_rate() {
+        let mut panel = AiPanel::new(AgentMode::ReadOnly);
+        panel.handle_event(AgentEvent::Usage {
+            prompt_tokens: 300,
+            completion_tokens: 50,
+            total_tokens: 350,
+            cached_prompt_tokens: Some(120),
+            elapsed_ms: Some(2_000),
+        });
+        assert_eq!(panel.last_output_rate.map(|rate| rate.tokens), Some(50));
+
+        let tooltip = context_usage_tooltip(
+            350,
+            32_768,
+            true,
+            panel.last_usage,
+            panel.last_output_rate,
+            UiLanguage::ZhCn,
+        );
+        assert!(tooltip.contains("350 / 32,768 tokens"), "{tooltip}");
+        assert!(
+            tooltip.contains("缓存命中率：40.0%（120 / 300 prompt tokens）"),
+            "{tooltip}"
+        );
+        assert!(
+            tooltip.contains("输出速率（上一轮）：25.0 tokens/s（50 tokens / 2.00 秒）"),
+            "{tooltip}"
+        );
+
+        let missing = context_usage_tooltip(
+            800,
+            32_768,
+            false,
+            None,
+            None,
+            UiLanguage::ZhCn,
+        );
+        assert!(missing.contains("缓存命中率：暂无"), "{missing}");
+        assert!(missing.contains("输出速率：暂无"), "{missing}");
+
+        panel.handle_event(AgentEvent::Usage {
+            prompt_tokens: 300,
+            completion_tokens: 50,
+            total_tokens: 350,
+            cached_prompt_tokens: Some(120),
+            elapsed_ms: None,
+        });
+        assert!(
+            panel.last_output_rate.is_none(),
+            "a usage event without timing must not keep a stale rate"
+        );
     }
 
     #[test]
@@ -4071,6 +4843,8 @@ mod context_usage_tests {
             prompt_tokens: 500,
             completion_tokens: 20,
             total_tokens: 520,
+            cached_prompt_tokens: None,
+            elapsed_ms: None,
         });
         assert_eq!(panel.context_used_tokens(), (520, true));
 
@@ -4104,22 +4878,6 @@ mod i18n_text_tests {
         assert_eq!(
             referenced_selections_in(UiLanguage::En, 2),
             "Referenced 2 terminal selections"
-        );
-        assert_eq!(
-            assistant_round_label_in(UiLanguage::ZhCn, 2, 0),
-            "AGENT · 第 2 轮"
-        );
-        assert_eq!(
-            assistant_round_label_in(UiLanguage::ZhCn, 2, 3),
-            "AGENT · 第 2 轮 · 已用工具 3 次"
-        );
-        assert_eq!(
-            assistant_round_label_in(UiLanguage::En, 2, 0),
-            "AGENT · Round 2"
-        );
-        assert_eq!(
-            assistant_round_label_in(UiLanguage::En, 2, 3),
-            "AGENT · Round 2 · Tools used: 3"
         );
         assert_eq!(
             read_active_terminal_lines_in(UiLanguage::ZhCn, 120),
@@ -4379,7 +5137,9 @@ mod english_render_audit {
     }
 
     #[test]
-    fn streaming_thinking_shows_tail_and_full_length() {
+    fn thinking_is_collapsed_by_default_and_expands_with_full_text() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, UiFont::System, TerminalFont::Consolas);
         let mut panel = AiPanel::new(AgentMode::ReadOnly);
         panel.status = AgentStatus::Ready;
         panel.model = "glm-5".into();
@@ -4389,11 +5149,668 @@ mod english_render_audit {
         let long_thinking = format!("开头内容{}结尾标记XYZ", "分析".repeat(200));
         panel.handle_event(AgentEvent::ThinkingDelta(long_thinking));
 
+        let mut frame = 0usize;
+        let mut paint = |panel: &mut AiPanel| -> String {
+            let mut input = RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(1200.0, 900.0),
+            ));
+            input.time = Some(frame as f64 / 60.0);
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(394.0);
+                    let _ = panel.draw(ui);
+                });
+            });
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_text(&clipped.shape, &mut texts);
+            }
+            frame += 1;
+            texts.join("\n")
+        };
+        let state_id = egui::Id::new(("ai-thinking-expanded", 1usize));
+        let _ = paint(&mut panel);
+        let collapsed = paint(&mut panel);
+        assert!(collapsed.contains("思考过程"), "{collapsed}");
+        assert!(collapsed.contains("AI 工作中"), "{collapsed}");
+        assert!(
+            collapsed.contains("▸"),
+            "the disclosure chevron is the expand affordance: {collapsed}"
+        );
+        assert!(
+            !collapsed.contains("展开"),
+            "the redundant right-side 展开 label must be gone: {collapsed}"
+        );
+        assert!(
+            !collapsed.contains("结尾标记XYZ"),
+            "thinking must be collapsed by default: {collapsed}"
+        );
+
+        ctx.data_mut(|data| data.insert_temp(state_id, true));
+        let expanded = paint(&mut panel);
+        assert!(
+            expanded.contains("结尾标记XYZ"),
+            "expanding the row must show the full thinking text: {expanded}"
+        );
+        assert!(expanded.contains("▾"), "expanded row points down: {expanded}");
+        assert!(
+            !expanded.contains("收起"),
+            "the redundant right-side 收起 label must be gone: {expanded}"
+        );
+
+        ctx.data_mut(|data| data.insert_temp(state_id, false));
+        let recollapsed = paint(&mut panel);
+        assert!(
+            !recollapsed.contains("结尾标记XYZ"),
+            "collapsing again must hide the thinking body: {recollapsed}"
+        );
+    }
+
+    /// Long reasoning used to be silently cut at 24,000 chars and shown inside
+    /// a 200–320 px nested ScrollArea that fought the chat for wheel input.
+    /// It must now be kept and, once expanded, rendered inline so the chat
+    /// scroll reaches the end of the reasoning.
+    #[test]
+    fn long_thinking_is_kept_and_can_be_read_to_the_end() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, UiFont::System, TerminalFont::Consolas);
+        let mut panel = AiPanel::new(AgentMode::ReadOnly);
+        panel.status = AgentStatus::Ready;
+        panel.model = "glm-5".into();
+        panel.deepseek = true;
+        panel.push_user_with_references("排查问题".into(), vec![]);
+        panel.handle_event(AgentEvent::AssistantStart);
+        let long_thinking = format!("思考开头START{}思考结尾END", "分析".repeat(15_000));
+        panel.handle_event(AgentEvent::ThinkingDelta(long_thinking.clone()));
+
+        let retained = panel
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                AgentItem::Assistant { thinking, .. } => Some(thinking.clone()),
+                _ => None,
+            })
+            .expect("assistant item");
+        assert!(
+            retained.contains("思考结尾END"),
+            "long thinking must not be cut off at 24,000 chars (retained {} chars)",
+            retained.chars().count()
+        );
+        assert!(retained.chars().count() >= long_thinking.chars().count());
+
+        let mut frame = 0usize;
+        let mut paint = |panel: &mut AiPanel| -> String {
+            let mut input = RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(1200.0, 900.0),
+            ));
+            input.time = Some(frame as f64 / 60.0);
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(394.0);
+                    let _ = panel.draw(ui);
+                });
+            });
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_text(&clipped.shape, &mut texts);
+            }
+            frame += 1;
+            texts.join("\n")
+        };
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new(("ai-thinking-expanded", 1usize)), true)
+        });
+        let _ = paint(&mut panel);
+        let bottom = paint(&mut panel);
+        assert!(
+            bottom.contains("思考结尾END"),
+            "expanded thinking is inline, so the chat scroll must reach its end ({} chars painted)",
+            bottom.chars().count()
+        );
+    }
+
+    #[test]
+    fn oversized_thinking_is_clipped_with_a_marker() {
+        let mut panel = AiPanel::new(AgentMode::ReadOnly);
+        panel.status = AgentStatus::Ready;
+        panel.model = "glm-5".into();
+        panel.deepseek = true;
+        panel.push_user_with_references("排查问题".into(), vec![]);
+        panel.handle_event(AgentEvent::AssistantStart);
+        panel.handle_event(AgentEvent::ThinkingDelta("思".repeat(250_000)));
+        let retained = panel
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                AgentItem::Assistant { thinking, .. } => Some(thinking.clone()),
+                _ => None,
+            })
+            .expect("assistant item");
+        assert!(
+            retained.contains("已截断显示"),
+            "pathologically long thinking must show a truncation marker"
+        );
+        assert!(
+            retained.len() < 700_000,
+            "the cap must bound memory, got {} bytes",
+            retained.len()
+        );
+    }
+
+    #[test]
+    fn composer_measurement_fills_the_drawer_without_a_bottom_gap() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, UiFont::System, TerminalFont::Consolas);
+        let mut panel = AiPanel::new(AgentMode::ReadOnly);
+        panel.status = AgentStatus::Ready;
+        panel.model = "deepseek-flash".into();
+        panel.push_user_with_references("你好".into(), vec![]);
+        panel.handle_event(AgentEvent::AssistantStart);
+        panel.handle_event(AgentEvent::TextDelta("你好，有什么可以帮你？".into()));
+
+        let mut frame = 0usize;
+        let mut paint = |panel: &mut AiPanel| -> (f32, f32) {
+            let mut input = RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(800.0, 760.0),
+            ));
+            input.time = Some(frame as f64 / 60.0);
+            const DRAWER_HEIGHT: f32 = 700.0;
+            let mut used_height = 0.0f32;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none())
+                    .show(ctx, |ui| {
+                        ui.set_width(394.0);
+                        used_height = ui
+                            .allocate_ui_with_layout(
+                                Vec2::new(394.0, DRAWER_HEIGHT),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    let _ = panel.draw(ui);
+                                    ui.min_rect().height()
+                                },
+                            )
+                            .inner;
+                    });
+            });
+            frame += 1;
+            (DRAWER_HEIGHT, used_height)
+        };
+        // The first frame has no measurement yet and uses a fallback estimate.
+        let _ = paint(&mut panel);
+        let (available_height, used_height) = paint(&mut panel);
+        assert!(
+            panel.composer_height.is_some(),
+            "the composer height must be measured while drawing"
+        );
+        assert!(
+            (available_height - used_height).abs() < 2.0,
+            "the chat card must reach the bottom of the drawer instead of leaving a dead strip: available_height={available_height} used_height={used_height}"
+        );
+    }
+
+    #[test]
+    fn repeated_markdown_tables_get_unique_ids() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, UiFont::System, TerminalFont::Consolas);
+        // Two tables with the same header row used to share one egui Grid /
+        // ScrollArea id, producing "First use / Second use of Grid ID …"
+        // overlays and wrong column state.
+        // A fenced code block between the two tables splits the markdown into
+        // two prose segments; table numbering must still be unique across the
+        // whole document (the real deployment artifacts hit exactly this).
+        let markdown = "| 步骤 | 结果 |\n| --- | --- |\n| 安装 | 已完成 |\n\n```bash\nsudo nginx -t\n```\n\n| 步骤 | 结果 |\n| --- | --- |\n| 验证 | 全部通过 |\n";
+        let mut frame = 0usize;
+        let mut paint = || -> String {
+            let mut input = RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(800.0, 900.0),
+            ));
+            input.time = Some(frame as f64 / 60.0);
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(394.0);
+                    render_artifact_markdown(ui, markdown, 350.0, "artifact-test.md");
+                });
+            });
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_text(&clipped.shape, &mut texts);
+            }
+            frame += 1;
+            texts.join("\n")
+        };
+        let _ = paint();
+        let painted = paint();
+        assert!(
+            painted.contains("安装") && painted.contains("验证"),
+            "both tables must be rendered: {painted}"
+        );
+        assert!(
+            !painted.contains("First use of") && !painted.contains("Second use of"),
+            "repeated table headers must not trigger egui ID-clash overlays: {painted}"
+        );
+
+        // The chat markdown renderer has the same segmenting, so cover it too.
+        let mut frame = 0usize;
+        let mut paint_chat = || -> String {
+            let mut input = RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(800.0, 900.0),
+            ));
+            input.time = Some(frame as f64 / 60.0);
+            let mut actions = Vec::new();
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(394.0);
+                    render_markdown(
+                        ui,
+                        markdown,
+                        false,
+                        350.0,
+                        &mut actions,
+                        "chat-test",
+                        &[],
+                    );
+                });
+            });
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_text(&clipped.shape, &mut texts);
+            }
+            frame += 1;
+            texts.join("\n")
+        };
+        let _ = paint_chat();
+        let painted_chat = paint_chat();
+        assert!(
+            !painted_chat.contains("First use of") && !painted_chat.contains("Second use of"),
+            "chat tables separated by a code block must not clash either: {painted_chat}"
+        );
+    }
+
+    #[test]
+    fn artifact_filenames_are_split_into_links() {
+        let names = vec![
+            "deploy-nginx.md".to_string(),
+            "deploy-nginx-web.md".to_string(),
+        ];
+        let parts = split_artifact_links(
+            "产出 `deploy-nginx.md` 与 deploy-nginx-web.md。",
+            &names,
+        );
+        let links: Vec<&str> = parts
+            .iter()
+            .filter_map(|(part, name)| name.as_ref().map(|_| *part))
+            .collect();
+        assert_eq!(
+            links,
+            vec!["deploy-nginx.md", "deploy-nginx-web.md"],
+            "both artifact names should become links: {parts:?}"
+        );
+        let plain: String = parts
+            .iter()
+            .filter(|(_, name)| name.is_none())
+            .map(|(part, _)| *part)
+            .collect();
+        assert!(plain.contains("产出"), "{plain}");
+        assert!(plain.contains("与 "), "{plain}");
+    }
+
+    #[test]
+    fn clicking_an_artifact_filename_requests_its_preview() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, UiFont::System, TerminalFont::Consolas);
+        let names = vec!["deploy-nginx.md".to_string()];
+        let mut actions: Vec<AiAction> = Vec::new();
+        let mut frame = 0usize;
+        let mut paint = |events: Vec<egui::Event>| -> Option<egui::Pos2> {
+            let mut input = RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(800.0, 600.0),
+            ));
+            input.time = Some(frame as f64 / 60.0);
+            input.events = events;
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none())
+                    .show(ctx, |ui| {
+                        ui.set_width(420.0);
+                        inline_label_with_artifacts(
+                            ui,
+                            "deploy-nginx.md",
+                            theme::text_soft(),
+                            12.3,
+                            400.0,
+                            false,
+                            &names,
+                            &mut actions,
+                        );
+                    });
+            });
+            let mut center = None;
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    if text.galley.text().contains("deploy-nginx.md") {
+                        center = Some(text.pos + text.galley.size() / 2.0);
+                    }
+                }
+            }
+            frame += 1;
+            center
+        };
+        let pos = paint(vec![]).expect("artifact link text should be painted");
+        paint(vec![egui::Event::PointerMoved(pos)]);
+        paint(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        paint(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                AiAction::PreviewArtifact(name) if name == "deploy-nginx.md"
+            )),
+            "clicking the artifact filename should request the preview"
+        );
+    }
+
+    #[test]
+    fn inline_label_artifact_links_activate_from_the_keyboard() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, UiFont::System, TerminalFont::Consolas);
+        let names = vec!["deploy-nginx.md".to_string(), "report.txt".to_string()];
+        let mut frame = 0usize;
+        let mut actions: Vec<AiAction> = Vec::new();
+        let mut paint = |events: Vec<egui::Event>, actions: &mut Vec<AiAction>| {
+            let mut input = RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(800.0, 600.0),
+            ));
+            input.time = Some(frame as f64 / 60.0);
+            input.events = events;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none())
+                    .show(ctx, |ui| {
+                        ui.set_width(420.0);
+                        inline_label_with_artifacts(
+                            ui,
+                            "see deploy-nginx.md and report.txt",
+                            theme::text_soft(),
+                            12.3,
+                            400.0,
+                            false,
+                            &names,
+                            actions,
+                        );
+                    });
+            });
+            frame += 1;
+        };
+        let key = |key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let previews = |actions: &[AiAction]| -> Vec<String> {
+            actions
+                .iter()
+                .filter_map(|action| match action {
+                    AiAction::PreviewArtifact(name) => Some(name.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        paint(vec![], &mut actions);
+        assert!(actions.is_empty(), "no link was activated yet");
+
+        // Tab focuses the first link; Enter activates it. Neither keyboard
+        // frame carries any pointer event or pointer position.
+        paint(vec![key(egui::Key::Tab)], &mut actions);
+        assert!(actions.is_empty(), "Tab should only move focus");
+        paint(vec![key(egui::Key::Enter)], &mut actions);
+        assert_eq!(previews(&actions), vec!["deploy-nginx.md"]);
+        actions.clear();
+
+        // Tab again lands on the second link, which Space activates.
+        paint(vec![key(egui::Key::Tab)], &mut actions);
+        assert!(actions.is_empty(), "Tab should only move focus");
+        paint(vec![key(egui::Key::Space)], &mut actions);
+        assert_eq!(previews(&actions), vec!["report.txt"]);
+        actions.clear();
+
+        // Enter also activates the second link.
+        paint(vec![key(egui::Key::Enter)], &mut actions);
+        assert_eq!(previews(&actions), vec!["report.txt"]);
+    }
+
+    /// List rows and two-column tables used to be 6px wider than the chat
+    /// column each (one unaccounted egui `item_spacing`). The overflow
+    /// accumulated over a long answer until the ScrollArea was wider than the
+    /// panel, parking the floating scrollbar on the Agent/artifacts divider
+    /// where its hover area fought the resize handle (hover/scrolling jitter).
+    #[test]
+    fn list_and_table_rows_stay_inside_the_chat_column() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, UiFont::System, TerminalFont::Consolas);
+        let mut frame = 0usize;
+        let mut run = |which: u8| -> f32 {
+            let mut input = RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(800.0, 900.0),
+            ));
+            input.time = Some(frame as f64 / 60.0);
+            let mut measured = 0.0f32;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none())
+                    .show(ctx, |ui| {
+                        measured = ui
+                            .allocate_ui_with_layout(
+                                Vec2::new(300.0, 600.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    if which == 0 {
+                                        render_markdown_list_item(
+                                            ui,
+                                            "•",
+                                            "列表项：`pgrep -a nginx`：master 269 + worker 270–281 全部在跑，确认状态正常。",
+                                            0,
+                                            theme::text_soft(),
+                                            11.9,
+                                            300.0,
+                                            theme::muted(),
+                                            &[],
+                                            &mut Vec::new(),
+                                        );
+                                    } else {
+                                        let rows = vec![
+                                            vec!["步骤".into(), "结果".into()],
+                                            vec![
+                                                "`sudo apk add nginx`".into(),
+                                                "✅ nginx **1.30.9-r0** + pcre2 依赖，OK: 30.9 MiB in 65 packages".into(),
+                                            ],
+                                        ];
+                                        render_chat_table(
+                                            ui,
+                                            &rows,
+                                            300.0,
+                                            theme::text_soft(),
+                                            "overflow-test",
+                                            &[],
+                                            &mut Vec::new(),
+                                        );
+                                    }
+                                    ui.min_rect().width()
+                                },
+                            )
+                            .inner;
+                    });
+            });
+            frame += 1;
+            measured
+        };
+        let list_width = run(0);
+        let table_width = run(1);
+        assert!(
+            list_width <= 300.5,
+            "a list row must not widen its 300px column (measured {list_width})"
+        );
+        assert!(
+            table_width <= 300.5,
+            "a two-column table row must not widen its 300px column (measured {table_width})"
+        );
+    }
+
+    #[test]
+    fn tool_rows_are_collapsed_by_default_and_expand_on_demand() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, UiFont::System, TerminalFont::Consolas);
+        let mut panel = AiPanel::new(AgentMode::ReadOnly);
+        panel.status = AgentStatus::Ready;
+        panel.model = "deepseek-flash".into();
+        panel.push_user_with_references("检查磁盘".into(), vec![]);
+        panel.handle_event(AgentEvent::AssistantStart);
+        panel.handle_event(AgentEvent::TextDelta("正在检查。".into()));
+        panel.handle_event(AgentEvent::ToolStart {
+            id: "t1".into(),
+            name: "terminal_execute".into(),
+            args: serde_json::json!({"command": "df -h", "reason": "check"}),
+        });
+        panel.handle_event(AgentEvent::ToolEnd {
+            id: "t1".into(),
+            name: "terminal_execute".into(),
+            output: "Filesystem Size Used\n/dev/sda1 10G 5G\n[exit code 0]".into(),
+            is_error: false,
+        });
+
+        let mut frame = 0usize;
+        let mut paint = |panel: &mut AiPanel| -> String {
+            let mut input = RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(1200.0, 900.0),
+            ));
+            input.time = Some(frame as f64 / 60.0);
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(394.0);
+                    let _ = panel.draw(ui);
+                });
+            });
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_text(&clipped.shape, &mut texts);
+            }
+            frame += 1;
+            texts.join("\n")
+        };
+        let _ = paint(&mut panel);
+        let collapsed = paint(&mut panel);
+        assert!(collapsed.contains("terminal_execute"), "{collapsed}");
+        assert!(collapsed.contains("▸"), "{collapsed}");
+        assert!(
+            !collapsed.contains("展开"),
+            "the redundant right-side 展开 label must be gone: {collapsed}"
+        );
+        assert!(
+            collapsed.contains("df -h"),
+            "the collapsed row keeps a one-line command summary: {collapsed}"
+        );
+        assert!(
+            !collapsed.contains("Filesystem"),
+            "command output must stay hidden while the row is collapsed: {collapsed}"
+        );
+
+        let state_id = egui::Id::new(("ai-tool-expanded", "t1"));
+        ctx.data_mut(|data| data.insert_temp(state_id, true));
+        let expanded = paint(&mut panel);
+        assert!(
+            expanded.contains("Filesystem"),
+            "expanding the row must reveal the command output: {expanded}"
+        );
+        assert!(expanded.contains("收起"), "{expanded}");
+
+        ctx.data_mut(|data| data.insert_temp(state_id, false));
+        let recollapsed = paint(&mut panel);
+        assert!(
+            !recollapsed.contains("Filesystem"),
+            "closing the row must hide the output again: {recollapsed}"
+        );
+    }
+
+    #[test]
+    fn one_agent_header_per_turn_and_copy_only_on_the_final_answer() {
+        let mut panel = AiPanel::new(AgentMode::ReadOnly);
+        panel.status = AgentStatus::Ready;
+        panel.model = "deepseek-flash".into();
+        panel.push_user_with_references("检查一下".into(), vec![]);
+        panel.handle_event(AgentEvent::AssistantStart);
+        panel.handle_event(AgentEvent::TextDelta("先看一下当前目录。".into()));
+        panel.handle_event(AgentEvent::ToolStart {
+            id: "t1".into(),
+            name: "terminal_list".into(),
+            args: serde_json::json!({}),
+        });
+        panel.handle_event(AgentEvent::ToolEnd {
+            id: "t1".into(),
+            name: "terminal_list".into(),
+            output: "total 4".into(),
+            is_error: false,
+        });
+        panel.handle_event(AgentEvent::AssistantStart);
+        panel.handle_event(AgentEvent::TextDelta("最终结论：一切正常。".into()));
+        panel.handle_event(AgentEvent::AgentSettled { aborted: false });
+
         let texts = render(&mut panel, 394.0);
         let joined = texts.join("\n");
-        assert!(joined.contains("思考过程"), "{joined}");
-        assert!(joined.contains("结尾标记XYZ"), "full thinking should be rendered: {joined}");
-        assert!(joined.contains("AI 工作中"), "{joined}");
+        let headers = texts.iter().filter(|text| text.trim() == "Agent").count();
+        // One "Agent" is the drawer title; the other is the single turn header.
+        assert_eq!(
+            headers, 2,
+            "one quiet Agent header per turn, not one per model round: {joined}"
+        );
+        let copies = texts.iter().filter(|text| text.trim() == "复制").count();
+        assert_eq!(
+            copies, 1,
+            "only the final answer of a turn carries the copy action: {joined}"
+        );
+        assert!(joined.contains("先看一下当前目录。"), "{joined}");
+        assert!(joined.contains("最终结论：一切正常。"), "{joined}");
+        assert!(
+            !joined.contains("已用工具") && !joined.contains("第 "),
+            "round/tool-count chrome must be gone: {joined}"
+        );
     }
 
     #[test]
@@ -4562,18 +5979,23 @@ mod english_render_audit {
                         .max_height(200.0)
                         .min_scrolled_height(200.0)
                         .auto_shrink([false, false]);
-                    if new_output {
-                        area = area.vertical_scroll_offset(1_000_000.0);
-                    }
                     let shown = area.show(ui, |ui| {
                         for row in 0..rows {
                             ui.label(format!("chat row {row} with enough text to take height"));
                         }
                     });
+                    let max = (shown.content_size.y - shown.inner_rect.height()).max(0.0);
                     seen = (
                         shown.state.offset.y,
-                        (shown.content_size.y - shown.inner_rect.height()).max(0.0),
+                        max,
                     );
+                    if new_output {
+                        // Same post-layout jump the chat uses: store the bottom
+                        // offset for the next frame so this frame stays painted.
+                        let mut state = shown.state;
+                        state.offset.y = max;
+                        egui::containers::scroll_area::State::store(state, ui.ctx(), shown.id);
+                    }
                 });
             });
             frame += 1;
@@ -4619,16 +6041,84 @@ mod english_render_audit {
 
         // New output arrives while the user is scrolled up.
         rows += 1;
-        let (new_offset, new_max) = render(&ctx, rows, true, false);
+        let (new_output_frame_offset, new_max) = render(&ctx, rows, true, false);
         assert!(new_max > max0, "content must grow: {new_max} vs {max0}");
         assert!(
-            (new_offset - new_max).abs() < 1.0,
-            "new output must force the viewport back to the newest row: offset={new_offset} max={new_max}"
+            (new_output_frame_offset - settled).abs() < 1.0,
+            "the new-output frame must keep painting the existing transcript at the reader's offset (no blank frame): offset={new_output_frame_offset} settled={settled}"
+        );
+        let (next_frame, _) = render(&ctx, rows, false, false);
+        assert!(
+            (next_frame - new_max).abs() < 1.0,
+            "the next frame must show the newest row: offset={next_frame} max={new_max}"
         );
         let (idle, _) = render(&ctx, rows, false, false);
         assert!(
             (idle - new_max).abs() < 1.0,
             "idle frames after new output stay at the end: idle={idle} max={new_max}"
+        );
+    }
+
+    /// Regression: forcing the scroll offset before layout made every
+    /// streaming frame paint an empty transcript (then the whole answer
+    /// "flashed" when the turn ended). New output must keep the transcript
+    /// visible on its own frame and show the newest text on the next frame.
+    #[test]
+    fn streaming_new_output_keeps_the_transcript_painted() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, UiFont::System, TerminalFont::Consolas);
+        let mut panel = AiPanel::new(AgentMode::ReadOnly);
+        panel.status = AgentStatus::Ready;
+        panel.model = "deepseek-flash".into();
+        for i in 0..26 {
+            panel.push_user_with_references(
+                format!("历史消息 {i}：这是一行用于撑高对话区以便滚动的内容。"),
+                vec![],
+            );
+        }
+        panel.handle_event(AgentEvent::AssistantStart);
+        panel.handle_event(AgentEvent::TextDelta("流式输出开始".into()));
+        let mut frame = 0usize;
+        let mut paint = |panel: &mut AiPanel| -> String {
+            let mut input = RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(1200.0, 900.0),
+            ));
+            input.time = Some(frame as f64 / 60.0);
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(394.0);
+                    let _ = panel.draw(ui);
+                });
+            });
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_text(&clipped.shape, &mut texts);
+            }
+            frame += 1;
+            texts.join("\n")
+        };
+
+        // The first paint of a fresh ScrollArea lays out at the top; the
+        // end-of-layout stick-to-bottom moves it on the next frame.
+        let _ = paint(&mut panel);
+        let first = paint(&mut panel);
+        assert!(
+            first.contains("流式输出开始"),
+            "the newest streamed text should be painted on the first frame: {first}"
+        );
+
+        panel.handle_event(AgentEvent::TextDelta("追加内容MARK".into()));
+        let second = paint(&mut panel);
+        assert!(
+            second.contains("流式输出开始"),
+            "the frame receiving new streamed output must keep the transcript painted (it used to go blank): {second}"
+        );
+        let third = paint(&mut panel);
+        assert!(
+            third.contains("追加内容MARK"),
+            "the next frame should show the newest streamed text: {third}"
         );
     }
 }

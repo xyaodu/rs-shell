@@ -7,13 +7,15 @@
 //! process to exit, swaps the executable and starts the new build.
 
 use std::io::{Cursor, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub const REPOSITORY: &str = "xyaodu/rs-shell";
+pub const RELEASES_PAGE_URL: &str = "https://github.com/xyaodu/rs-shell/releases/latest";
 const RELEASES_API: &str = "https://api.github.com/repos/xyaodu/rs-shell/releases/latest";
 const USER_AGENT: &str = concat!("rs-shell-updater/", env!("CARGO_PKG_VERSION"));
 
@@ -94,22 +96,68 @@ struct ReleasePayload {
     assets: Vec<ReleaseAsset>,
 }
 
+fn is_cloud_install_dir(dir: &Path) -> bool {
+    dir.join("opengl32.dll").is_file() && dir.join("libgallium_wgl.dll").is_file()
+}
+
+fn is_cloud_install() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(is_cloud_install_dir))
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn pick_asset_for<'a>(
+    version: &str,
+    assets: &'a [ReleaseAsset],
+    is_cloud: bool,
+) -> Option<&'a ReleaseAsset> {
+    let cloud_exact = format!("rs-shell-v{version}-windows-x64-portable-cloud.zip");
+    let exact = format!("rs-shell-v{version}-windows-x64-portable.zip");
+    if is_cloud {
+        assets
+            .iter()
+            .find(|asset| asset.name == cloud_exact)
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|asset| asset.name.ends_with("-windows-x64-portable-cloud.zip"))
+            })
+            .or_else(|| assets.iter().find(|asset| asset.name == exact))
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|asset| asset.name.ends_with("-windows-x64-portable.zip"))
+            })
+    } else {
+        assets
+            .iter()
+            .find(|asset| asset.name == exact)
+            .or_else(|| {
+                assets.iter().find(|asset| {
+                    asset.name.ends_with("-windows-x64-portable.zip")
+                        && !asset.name.ends_with("-cloud.zip")
+                })
+            })
+            .or_else(|| {
+                assets.iter().find(|asset| {
+                    asset.name.contains("windows")
+                        && asset.name.ends_with(".zip")
+                        && !asset.name.contains("cloud")
+                })
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|asset| asset.name.contains("windows") && asset.name.ends_with(".zip"))
+            })
+    }
+}
+
 #[cfg(windows)]
 fn pick_asset<'a>(version: &str, assets: &'a [ReleaseAsset]) -> Option<&'a ReleaseAsset> {
-    let exact = format!("rs-shell-v{version}-windows-x64-portable.zip");
-    assets
-        .iter()
-        .find(|asset| asset.name == exact)
-        .or_else(|| {
-            assets
-                .iter()
-                .find(|asset| asset.name.ends_with("-windows-x64-portable.zip"))
-        })
-        .or_else(|| {
-            assets
-                .iter()
-                .find(|asset| asset.name.contains("windows") && asset.name.ends_with(".zip"))
-        })
+    pick_asset_for(version, assets, is_cloud_install())
 }
 
 #[cfg(target_os = "macos")]
@@ -185,17 +233,59 @@ fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
         .map_err(|error| format!("无法创建网络客户端：{error}"))
 }
 
+async fn get_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    accept: Option<&str>,
+    api_version: Option<&str>,
+    attempts: usize,
+) -> Result<reqwest::Response, String> {
+    let mut last_err = String::new();
+    for attempt in 0..attempts {
+        let mut req = client.get(url);
+        if let Some(accept) = accept {
+            req = req.header(reqwest::header::ACCEPT, accept);
+        }
+        if let Some(ver) = api_version {
+            req = req.header("X-GitHub-Api-Version", ver);
+        }
+        match req.send().await {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if matches!(code, 500 | 502 | 503 | 504) && attempt + 1 < attempts {
+                    last_err = format!("HTTP {code}");
+                    tokio::time::sleep(Duration::from_millis(600 * (attempt as u64 + 1))).await;
+                    continue;
+                }
+                return Ok(resp);
+            }
+            Err(error) => {
+                last_err = error.to_string();
+                if attempt + 1 < attempts {
+                    tokio::time::sleep(Duration::from_millis(600 * (attempt as u64 + 1))).await;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 /// Ask GitHub Releases for the latest version and compare it with this build.
 pub fn check_for_update() -> Result<CheckResult, String> {
     let runtime = runtime()?;
     runtime.block_on(async {
-        let client = http_client(Duration::from_secs(25))?;
-        let response = client
-            .get(RELEASES_API)
-            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-            .send()
-            .await
-            .map_err(|error| format!("无法连接 GitHub：{error}"))?;
+        let client = http_client(Duration::from_secs(20))?;
+        let response = get_with_retry(
+            &client,
+            RELEASES_API,
+            Some("application/vnd.github+json"),
+            Some("2022-11-28"),
+            2,
+        )
+        .await
+        .map_err(|error| {
+            format!("无法连接 GitHub（{error}）；可检查网络/代理或前往 {RELEASES_PAGE_URL} 手动查看")
+        })?;
         let status = response.status();
         let body = response
             .text()
@@ -203,8 +293,10 @@ pub fn check_for_update() -> Result<CheckResult, String> {
             .map_err(|error| format!("读取发布信息失败：{error}"))?;
         if !status.is_success() {
             return Err(match status.as_u16() {
-                403 => "GitHub 暂时不可用或触发了访问限流（HTTP 403），请稍后再试".to_string(),
-                404 => "没有找到 GitHub 发布信息（HTTP 404）".to_string(),
+                403 => format!(
+                    "GitHub 接口触发访问限流或暂不可用（HTTP 403），请稍后再试或打开 {RELEASES_PAGE_URL}"
+                ),
+                404 => format!("没有找到 GitHub 发布信息（HTTP 404）：{RELEASES_PAGE_URL}"),
                 code => format!("GitHub 返回 HTTP {code}"),
             });
         }
@@ -259,9 +351,15 @@ fn extract_exe(zip_bytes: &[u8]) -> Result<Vec<u8>, String> {
     Err("更新包里没有找到 rs-shell.exe".into())
 }
 
-/// Download the portable zip, verify its SHA-256 and place the new executable
-/// next to the running one as `rs-shell.exe.new`.
-pub fn download_and_stage(release: &ReleaseInfo) -> Result<StagedUpdate, String> {
+/// Download the portable zip with streaming progress updates, verify SHA-256
+/// and place the new executable next to the running one as `rs-shell.exe.new`.
+pub fn download_and_stage_with_progress<F>(
+    release: &ReleaseInfo,
+    mut on_progress: F,
+) -> Result<StagedUpdate, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
     if !cfg!(windows) {
         return Err(format!(
             "当前平台暂不支持应用内自动更新，请前往 {} 手动下载安装包。",
@@ -271,19 +369,36 @@ pub fn download_and_stage(release: &ReleaseInfo) -> Result<StagedUpdate, String>
     let runtime = runtime()?;
     let zip_bytes = runtime.block_on(async {
         let client = http_client(Duration::from_secs(180))?;
-        let response = client
-            .get(&release.asset_url)
-            .send()
+        let response = get_with_retry(&client, &release.asset_url, None, None, 2)
             .await
-            .map_err(|error| format!("下载更新包失败：{error}"))?;
+            .map_err(|error| {
+                format!(
+                    "下载更新包失败（{error}）；可前往 {} 手动下载",
+                    release.page_url
+                )
+            })?;
         let status = response.status();
         if !status.is_success() {
             return Err(format!("下载更新包失败：HTTP {status}"));
         }
-        response
-            .bytes()
-            .await
-            .map_err(|error| format!("读取更新包失败：{error}"))
+        let total = response
+            .content_length()
+            .or_else(|| (release.asset_size > 0).then_some(release.asset_size));
+        let mut stream = response.bytes_stream();
+        let mut buffer = Vec::with_capacity(total.unwrap_or(0).min(64 * 1024 * 1024) as usize);
+        let mut last_reported = 0u64;
+        on_progress(0, total);
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| format!("读取更新包失败：{error}"))?;
+            buffer.extend_from_slice(&chunk);
+            let done = buffer.len() as u64;
+            if done.saturating_sub(last_reported) >= 256 * 1024 {
+                last_reported = done;
+                on_progress(done, total);
+            }
+        }
+        on_progress(buffer.len() as u64, total);
+        Ok::<Vec<u8>, String>(buffer)
     })?;
     if zip_bytes.len() < 1024 {
         return Err("下载到的更新包为空，已取消更新".into());
@@ -294,9 +409,7 @@ pub fn download_and_stage(release: &ReleaseInfo) -> Result<StagedUpdate, String>
     })?;
     let checksums = runtime.block_on(async {
         let client = http_client(Duration::from_secs(25))?;
-        let response = client
-            .get(checksums_url)
-            .send()
+        let response = get_with_retry(&client, checksums_url, None, None, 2)
             .await
             .map_err(|error| format!("下载校验文件失败：{error}"))?;
         if !response.status().is_success() {
@@ -323,9 +436,10 @@ pub fn download_and_stage(release: &ReleaseInfo) -> Result<StagedUpdate, String>
         .parent()
         .ok_or_else(|| "找不到当前程序所在目录".to_string())?;
     let staged_path = dir.join("rs-shell.exe.new");
+    let _ = std::fs::remove_file(&staged_path);
     std::fs::write(&staged_path, &exe).map_err(|error| {
         format!(
-            "写入更新文件失败（{}）：{error}。请确认 rs-shell 所在目录可写。",
+            "写入更新文件失败（{}）：{error}。请确认 rs-shell 所在目录可写（不要放在受保护的系统目录）。",
             staged_path.display()
         )
     })?;
@@ -335,9 +449,116 @@ pub fn download_and_stage(release: &ReleaseInfo) -> Result<StagedUpdate, String>
     })
 }
 
+/// Download the portable zip, verify its SHA-256 and place the new executable
+/// next to the running one as `rs-shell.exe.new`.
+#[allow(dead_code)]
+pub fn download_and_stage(release: &ReleaseInfo) -> Result<StagedUpdate, String> {
+    download_and_stage_with_progress(release, |_, _| {})
+}
+
+/// Remove stale `.old` / `.new` files left behind by a previous update.
+pub fn cleanup_stale_files() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else { return };
+    for name in ["rs-shell.exe.old", "rs-shell.exe.new"] {
+        let path = dir.join(name);
+        if path.is_file() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn consume_update_logs_in(dir: &Path) -> Option<String> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut latest_msg = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("rs-shell-update-") || !name.ends_with(".log") {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let trimmed = text.trim().trim_start_matches('\u{feff}').to_string();
+            if !trimmed.is_empty() {
+                latest_msg = Some(trimmed);
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    latest_msg
+}
+
+/// Read and clear any failure log written by a previous detached update helper
+/// so the user learns why the restart did not apply the new binary.
+pub fn consume_last_update_failure() -> Option<String> {
+    consume_update_logs_in(&std::env::temp_dir())
+}
+
 #[cfg(windows)]
 fn ps_quote(value: &str) -> String {
     value.replace('\'', "''")
+}
+
+/// Build the detached Windows PowerShell update script with a UTF-8 BOM so
+/// Windows PowerShell 5.1 preserves non-ASCII (e.g. Chinese) paths, and uses
+/// atomic move-swap retries with rollback if replacement fails.
+#[cfg(windows)]
+fn build_windows_update_script(
+    pid: u32,
+    log_path: &Path,
+    staged_path: &Path,
+    target_path: &Path,
+    dir_path: &Path,
+    script_path: &Path,
+) -> String {
+    let backup_path = target_path.with_file_name("rs-shell.exe.old");
+    format!(
+        "\u{FEFF}$ErrorActionPreference = 'Stop'\r\n\
+         $log = '{log}'\r\n\
+         $staged = '{staged}'\r\n\
+         $target = '{target}'\r\n\
+         $backup = '{backup}'\r\n\
+         $dir = '{dir}'\r\n\
+         $self = '{script}'\r\n\
+         try {{\r\n\
+           $deadline = (Get-Date).AddSeconds(40)\r\n\
+           while ((Get-Process -Id {pid} -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {{ Start-Sleep -Milliseconds 200 }}\r\n\
+           Start-Sleep -Milliseconds 400\r\n\
+           $swapped = $false\r\n\
+           $lastErr = ''\r\n\
+           for ($i = 0; $i -lt 15; $i++) {{\r\n\
+             try {{\r\n\
+               if (Test-Path -LiteralPath $backup) {{ Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }}\r\n\
+               if (Test-Path -LiteralPath $target) {{ Move-Item -LiteralPath $target -Destination $backup -Force }}\r\n\
+               Move-Item -LiteralPath $staged -Destination $target -Force\r\n\
+               $swapped = $true\r\n\
+               break\r\n\
+             }} catch {{\r\n\
+               $lastErr = $_.Exception.Message\r\n\
+               if ((-not (Test-Path -LiteralPath $target)) -and (Test-Path -LiteralPath $backup)) {{\r\n\
+                 Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue\r\n\
+               }}\r\n\
+               Start-Sleep -Milliseconds 400\r\n\
+             }}\r\n\
+           }}\r\n\
+           if (-not $swapped) {{ throw \"无法替换程序文件：$lastErr\" }}\r\n\
+           Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue\r\n\
+           Start-Process -FilePath $target -WorkingDirectory $dir\r\n\
+         }} catch {{\r\n\
+           try {{ ('rs-shell 更新失败：' + $_.Exception.Message) | Out-File -FilePath $log -Encoding utf8 }} catch {{}}\r\n\
+         }} finally {{\r\n\
+           Remove-Item -LiteralPath $self -Force -ErrorAction SilentlyContinue\r\n\
+         }}\r\n",
+        log = ps_quote(&log_path.to_string_lossy()),
+        staged = ps_quote(&staged_path.to_string_lossy()),
+        target = ps_quote(&target_path.to_string_lossy()),
+        backup = ps_quote(&backup_path.to_string_lossy()),
+        dir = ps_quote(&dir_path.to_string_lossy()),
+        script = ps_quote(&script_path.to_string_lossy()),
+        pid = pid,
+    )
 }
 
 /// Start a detached PowerShell helper that waits for this process to exit,
@@ -353,26 +574,15 @@ pub fn apply_update_and_restart(staged: &StagedUpdate) -> Result<(), String> {
     let pid = std::process::id();
     let script_path = temp.join(format!("rs-shell-update-{pid}.ps1"));
     let log_path = temp.join(format!("rs-shell-update-{pid}.log"));
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'\r\n\
-         $log = '{log}'\r\n\
-         try {{\r\n\
-           $deadline = (Get-Date).AddSeconds(40)\r\n\
-           while ((Get-Process -Id {pid} -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {{ Start-Sleep -Milliseconds 200 }}\r\n\
-           Start-Sleep -Milliseconds 500\r\n\
-           Copy-Item -LiteralPath '{staged}' -Destination '{target}' -Force\r\n\
-           Start-Process -FilePath '{target}' -WorkingDirectory '{dir}'\r\n\
-           Remove-Item -LiteralPath '{staged}' -Force -ErrorAction SilentlyContinue\r\n\
-         }} catch {{\r\n\
-           try {{ ('rs-shell update failed: ' + $_.Exception.Message) | Out-File -FilePath $log -Encoding utf8 }} catch {{}}\r\n\
-         }}\r\n",
-        log = ps_quote(&log_path.to_string_lossy()),
-        pid = pid,
-        staged = ps_quote(&staged.exe_path.to_string_lossy()),
-        target = ps_quote(&current_exe.to_string_lossy()),
-        dir = ps_quote(&dir.to_string_lossy()),
+    let script = build_windows_update_script(
+        pid,
+        &log_path,
+        &staged.exe_path,
+        &current_exe,
+        dir,
+        &script_path,
     );
-    std::fs::write(&script_path, script)
+    std::fs::write(&script_path, script.as_bytes())
         .map_err(|error| format!("无法写入更新脚本：{error}"))?;
     use std::os::windows::process::CommandExt;
     std::process::Command::new("powershell.exe")
@@ -443,6 +653,58 @@ mod tests {
             release.checksums_url.as_deref(),
             Some("https://example.test/SHA256SUMS.txt")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cloud_variant_selects_cloud_asset_and_script_uses_utf8_bom() {
+        let assets = vec![
+            ReleaseAsset {
+                name: "rs-shell-v1.4.0-windows-x64-portable.zip".into(),
+                browser_download_url: "https://example.test/std.zip".into(),
+                size: 1,
+            },
+            ReleaseAsset {
+                name: "rs-shell-v1.4.0-windows-x64-portable-cloud.zip".into(),
+                browser_download_url: "https://example.test/cloud.zip".into(),
+                size: 2,
+            },
+        ];
+        assert_eq!(
+            pick_asset_for("1.4.0", &assets, true).unwrap().name,
+            "rs-shell-v1.4.0-windows-x64-portable-cloud.zip"
+        );
+        assert_eq!(
+            pick_asset_for("1.4.0", &assets, false).unwrap().name,
+            "rs-shell-v1.4.0-windows-x64-portable.zip"
+        );
+        let script = build_windows_update_script(
+            123,
+            Path::new(r"C:\Temp\rs-shell-update-123.log"),
+            Path::new(r"D:\工具'目录\rs-shell.exe.new"),
+            Path::new(r"D:\工具'目录\rs-shell.exe"),
+            Path::new(r"D:\工具'目录"),
+            Path::new(r"C:\Temp\rs-shell-update-123.ps1"),
+        );
+        assert!(script.starts_with('\u{FEFF}'), "UTF-8 BOM required for PS 5.1");
+        assert!(script.contains(r"D:\工具''目录\rs-shell.exe"));
+        assert!(script.contains("Move-Item"));
+    }
+
+    #[test]
+    fn consume_update_logs_reads_and_deletes_failure_file() {
+        let dir = std::env::temp_dir().join(format!("rs-shell-upd-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("rs-shell-update-42.log");
+        std::fs::write(&log, "\u{FEFF}rs-shell 更新失败：拒绝访问").unwrap();
+        assert_eq!(
+            consume_update_logs_in(&dir).as_deref(),
+            Some("rs-shell 更新失败：拒绝访问")
+        );
+        assert!(!log.exists());
+        assert_eq!(consume_update_logs_in(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

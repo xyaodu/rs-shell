@@ -368,6 +368,101 @@ impl AiSettings {
     }
 }
 
+/// One saved model provider. The active provider is mirrored into [`AiSettings`]
+/// so the agent worker and composer keep using the single active endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiProvider {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub preset: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key_env: String,
+    /// Models offered for this provider in the chat model picker.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Model used when this provider becomes active.
+    #[serde(default)]
+    pub model: String,
+}
+
+/// Stable preset id derived from a base URL (used for migration and defaults).
+pub fn provider_preset_for_url(base_url: &str) -> &'static str {
+    let lower = base_url.trim().to_ascii_lowercase();
+    if lower.contains("api.deepseek.com") {
+        "deepseek"
+    } else if lower.contains("bigmodel.cn")
+        || lower.contains("api.z.ai")
+        || lower.contains("://z.ai")
+        || lower.contains("zhipu")
+    {
+        "glm"
+    } else if lower.contains("moonshot") {
+        "kimi"
+    } else if lower.contains("minimax") {
+        "minimax"
+    } else if lower.contains("api.openai.com") {
+        "openai"
+    } else if lower.contains("11434") || lower.contains("ollama") {
+        "ollama"
+    } else if lower.contains("dashscope") || lower.contains("aliyuncs") {
+        "dashscope"
+    } else {
+        "custom"
+    }
+}
+
+/// Human-readable default provider name for a preset id.
+pub fn provider_name_for_preset(preset: &str) -> &'static str {
+    match preset {
+        "deepseek" => "DeepSeek",
+        "glm" => "GLM / 智谱",
+        "kimi" => "Kimi",
+        "minimax" => "MiniMax",
+        "openai" => "OpenAI",
+        "ollama" => "Ollama",
+        "dashscope" => "阿里云百炼",
+        _ => "自定义供应商",
+    }
+}
+
+impl AiProvider {
+    pub fn from_ai_settings(ai: &AiSettings) -> Self {
+        let preset = provider_preset_for_url(&ai.base_url);
+        let mut models = ai.model_choices.clone().unwrap_or_default();
+        let current = ai.model.trim().to_string();
+        if !current.is_empty() && !models.iter().any(|model| model == &current) {
+            models.insert(0, current.clone());
+        }
+        Self {
+            id: "default".to_string(),
+            name: provider_name_for_preset(preset).to_string(),
+            preset: preset.to_string(),
+            base_url: ai.base_url.clone(),
+            api_key_env: ai.api_key_env.clone(),
+            models,
+            model: current,
+        }
+    }
+
+    /// Models offered by this provider, always including its current model.
+    pub fn effective_models(&self) -> Vec<String> {
+        let mut models = Vec::new();
+        for model in &self.models {
+            let model = model.trim();
+            if !model.is_empty() && !models.iter().any(|item| item == model) {
+                models.push(model.to_string());
+            }
+        }
+        let current = self.model.trim();
+        if !current.is_empty() && !models.iter().any(|item| item == current) {
+            models.insert(0, current.to_string());
+        }
+        models
+    }
+}
+
 /// UI language. Simplified Chinese is both the default and the fallback for
 /// any missing, unknown, or malformed value so that a single bad string can
 /// never make the whole [`AppConfig`] fail to deserialize (which would drop
@@ -518,6 +613,11 @@ pub struct UiSettings {
     /// artifact preview panel. Later user toggles are respected.
     #[serde(default)]
     pub ui_v2_artifacts_restored: bool,
+    /// One-time normalization of the persisted UI zoom. Older builds let
+    /// Ctrl+= push the whole UI to 132%, which made fixed-size chrome look
+    /// oversized; reset to 100% once. Later zoom choices persist normally.
+    #[serde(default)]
+    pub ui_zoom_normalized: bool,
     /// User-chosen virtual skill directory per skill name (skill center drag
     /// moves). This never changes files on disk; it only overrides the menu
     /// grouping. Keys are skill names, values are category names.
@@ -568,6 +668,7 @@ impl Default for UiSettings {
             calm_desk_layout_migrated: false,
             ui_v2_migrated: false,
             ui_v2_artifacts_restored: false,
+            ui_zoom_normalized: false,
             skill_category_overrides: BTreeMap::new(),
             hidden_skills: BTreeSet::new(),
             download_dir: String::new(),
@@ -790,6 +891,15 @@ pub struct AgentSettings {
     /// approval popup. Explicitly opted in by the user; off by default.
     #[serde(default)]
     pub terminal_full_access: bool,
+    /// Opt-in exit-code sentinel appended visibly to approved non-readonly
+    /// SSH commands (`; printf '\n__RS_RC=%s\n' $?`). Default off.
+    #[serde(default)]
+    pub exit_code_sentinel: bool,
+    /// Opt-in gate allowing the Agent to call `knowledge_search` against the
+    /// local lexical knowledge index. Default off so excerpts are only shared
+    /// after explicit user authorization.
+    #[serde(default)]
+    pub allow_knowledge_search: bool,
 }
 
 impl Default for AgentSettings {
@@ -801,6 +911,8 @@ impl Default for AgentSettings {
             read_terminal: true,
             directory_permission: DirectoryPermission::ReadOnly,
             terminal_full_access: false,
+            exit_code_sentinel: false,
+            allow_knowledge_search: false,
         }
     }
 }
@@ -851,6 +963,12 @@ pub struct AppConfig {
     pub profiles: Vec<ServerProfile>,
     #[serde(default)]
     pub ai: AiSettings,
+    /// Saved model providers. Each has its own endpoint, env-var name and
+    /// curated model list; the active one is mirrored into `ai`.
+    #[serde(default)]
+    pub ai_providers: Vec<AiProvider>,
+    #[serde(default)]
+    pub active_ai_provider: String,
     #[serde(default)]
     pub ui: UiSettings,
     #[serde(default)]
@@ -875,6 +993,8 @@ impl Default for AppConfig {
             version: 1,
             profiles: Vec::new(),
             ai: AiSettings::default(),
+            ai_providers: Vec::new(),
+            active_ai_provider: String::new(),
             ui: UiSettings::default(),
             agent: AgentSettings::default(),
             commands: Vec::new(),
@@ -908,6 +1028,7 @@ impl AppConfig {
     fn normalize(&mut self) {
         self.ai.context_window = self.ai.context_window.clamp(1024, MAX_CONTEXT_WINDOW);
         if !self.ai.is_deepseek() {
+            self.normalize_ai_providers();
             return;
         }
         let model = self.ai.model.trim().to_ascii_lowercase();
@@ -923,6 +1044,92 @@ impl AppConfig {
         {
             self.ai.base_url = "https://api.deepseek.com".to_string();
         }
+        self.normalize_ai_providers();
+    }
+
+    /// Migrate the legacy single-provider settings into the provider list and
+    /// keep `ai` in sync with the active provider. Idempotent.
+    fn normalize_ai_providers(&mut self) {
+        if self.ai_providers.is_empty() {
+            self.ai_providers.push(AiProvider::from_ai_settings(&self.ai));
+        }
+        for provider in &mut self.ai_providers {
+            provider.id = provider.id.trim().to_string();
+            provider.name = provider.name.trim().to_string();
+            provider.base_url = provider.base_url.trim().to_string();
+            provider.api_key_env = provider.api_key_env.trim().to_string();
+            provider.model = provider.model.trim().to_string();
+            if provider.name.is_empty() {
+                let preset = if provider.preset.trim().is_empty() {
+                    provider_preset_for_url(&provider.base_url).to_string()
+                } else {
+                    provider.preset.clone()
+                };
+                provider.name = provider_name_for_preset(&preset).to_string();
+            }
+            let mut models: Vec<String> = Vec::new();
+            for model in &provider.models {
+                let model = model.trim().to_string();
+                if !model.is_empty() && !models.contains(&model) {
+                    models.push(model);
+                }
+            }
+            if !provider.model.is_empty() && !models.contains(&provider.model) {
+                models.insert(0, provider.model.clone());
+            }
+            provider.models = models;
+        }
+        if self.active_ai_provider.trim().is_empty()
+            || !self
+                .ai_providers
+                .iter()
+                .any(|provider| provider.id == self.active_ai_provider)
+        {
+            self.active_ai_provider = self.ai_providers[0].id.clone();
+        }
+        // `ai` holds the authoritative live endpoint/model (settings save and
+        // chat switching write both); fold it back into the active provider so
+        // configs edited through the legacy single-provider fields also load.
+        if let Some(active) = self
+            .ai_providers
+            .iter_mut()
+            .find(|provider| provider.id == self.active_ai_provider)
+        {
+            active.base_url = self.ai.base_url.trim().to_string();
+            active.model = self.ai.model.trim().to_string();
+            active.api_key_env = self.ai.api_key_env.trim().to_string();
+            let mut models = active.models.clone();
+            if let Some(choices) = &self.ai.model_choices {
+                for choice in choices {
+                    let choice = choice.trim();
+                    if !choice.is_empty() && !models.iter().any(|item| item == choice) {
+                        models.push(choice.to_string());
+                    }
+                }
+            }
+            if !active.model.is_empty() && !models.iter().any(|item| item == &active.model) {
+                models.insert(0, active.model.clone());
+            }
+            active.models = models;
+        }
+        self.apply_active_ai_provider();
+    }
+
+    /// Copy the active provider's endpoint/model choices into `ai`.
+    pub fn apply_active_ai_provider(&mut self) {
+        let Some(provider) = self
+            .ai_providers
+            .iter()
+            .find(|provider| provider.id == self.active_ai_provider)
+            .cloned()
+        else {
+            return;
+        };
+        self.ai.base_url = provider.base_url.clone();
+        self.ai.api_key_env = provider.api_key_env.clone();
+        self.ai.model = provider.model.clone();
+        let models = provider.effective_models();
+        self.ai.model_choices = if models.is_empty() { None } else { Some(models) };
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -1153,6 +1360,60 @@ mod tests {
             loaded.ai.endpoint(),
             "https://api.deepseek.com/chat/completions"
         );
+    }
+
+    #[test]
+    fn ai_providers_migrate_from_legacy_and_switch_active() {
+        let mut cfg = AppConfig::default();
+        cfg.ai.base_url = "https://api.deepseek.com".into();
+        cfg.ai.model = "deepseek-flash".into();
+        cfg.ai.model_choices = Some(vec!["deepseek-flash".into(), "deepseek-v4-pro".into()]);
+        cfg.normalize();
+        assert_eq!(cfg.ai_providers.len(), 1);
+        assert_eq!(cfg.active_ai_provider, "default");
+        assert_eq!(cfg.ai_providers[0].name, "DeepSeek");
+        assert_eq!(cfg.ai_providers[0].preset, "deepseek");
+        assert_eq!(cfg.ai_providers[0].models, vec!["deepseek-flash", "deepseek-v4-pro"]);
+        assert_eq!(cfg.ai_providers[0].model, "deepseek-flash");
+
+        cfg.ai_providers.push(AiProvider {
+            id: "glm".into(),
+            name: "GLM / 智谱".into(),
+            preset: "glm".into(),
+            base_url: "https://open.bigmodel.cn/api/paas/v4".into(),
+            api_key_env: "ZHIPU_API_KEY".into(),
+            models: vec!["glm-4.6".into()],
+            model: "glm-4.6".into(),
+        });
+        cfg.active_ai_provider = "glm".into();
+        cfg.apply_active_ai_provider();
+        assert_eq!(cfg.ai.base_url, "https://open.bigmodel.cn/api/paas/v4");
+        assert_eq!(cfg.ai.model, "glm-4.6");
+        assert_eq!(cfg.ai.api_key_env, "ZHIPU_API_KEY");
+        assert_eq!(cfg.ai.model_choices.as_deref(), Some(&["glm-4.6".to_string()][..]));
+
+        // Round-trip keeps every provider, not only the active one.
+        let json = serde_json::to_string(&cfg).unwrap();
+        let loaded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.ai_providers.len(), 2);
+        assert_eq!(loaded.active_ai_provider, "glm");
+        assert_eq!(loaded.ai.model, "glm-4.6");
+        assert_eq!(loaded.ai_providers[0].base_url, "https://api.deepseek.com");
+    }
+
+    #[test]
+    fn provider_effective_models_include_current_model_once() {
+        let provider = AiProvider {
+            id: "p".into(),
+            name: "P".into(),
+            preset: "custom".into(),
+            base_url: "https://example.test/v1".into(),
+            api_key_env: "KEY".into(),
+            models: vec!["a".into(), "a".into(), "  ".into()],
+            model: "b".into(),
+        };
+        // The provider's current model comes first, then the rest once each.
+        assert_eq!(provider.effective_models(), vec!["b", "a"]);
     }
 
     #[test]

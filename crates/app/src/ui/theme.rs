@@ -372,6 +372,10 @@ pub mod control {
     pub const AI_COLLAPSED: f32 = 36.0;
     pub const TERMINAL_MIN_WIDTH: f32 = 520.0;
     pub const TERMINAL_MIN_HEIGHT: f32 = 260.0;
+    /// The artifact preview yields width to the Agent column at 1600px:
+    /// 416px Agent + 440px artifacts, instead of 348px + 508px.
+    pub const ARTIFACTS_MIN: f32 = 220.0;
+    pub const ARTIFACTS_MAX: f32 = 440.0;
     pub const SFTP_DOCK_DEFAULT: f32 = 240.0;
     pub const SFTP_DOCK_MIN: f32 = 160.0;
 }

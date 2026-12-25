@@ -162,6 +162,7 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "视图" => "View",
         "连接列表…" => "Connections…",
         "审批记录…" => "Approval log…",
+        "收起这组审批记录，无需滚回顶部" => "Collapse this group's approval records without scrolling back to the top",
         "性能侧栏" => "Performance sidebar",
         "AI 面板" => "AI panel",
         "产出文件预览" => "Artifacts preview",
@@ -202,6 +203,9 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "打开连接列表：文件夹筛选、新建文件夹 / 新建连接" => "Open Connections: filter by folder, new folder / new connection",
         "关闭" => "Close",
         "关闭全部" => "Close all",
+        "关闭窗口" => "Close window",
+        "最大化 / 还原窗口" => "Maximize / restore window",
+        "最小化窗口" => "Minimize window",
         "复制主机地址" => "Copy host address",
         "已复制主机地址" => "Host address copied",
         "＋" => "+",
@@ -511,6 +515,8 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "点击「检查更新」获取 GitHub Releases 上的最新版本。" => "Click “Check for updates” to fetch the latest release from GitHub Releases.",
         "正在检查最新版本…" => "Checking the latest version…",
         "发现新版本" => "Update available",
+        "下载更新并重启" => "Download and restart",
+        "暂不更新" => "Not now",
         "更新已就绪，正在重启应用…" => "Update ready, restarting the app…",
         "已取消更新" => "Update cancelled",
         "更新任务意外中断" => "The update task ended unexpectedly",
@@ -542,6 +548,7 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "仅测试 TCP 端口是否可达，不验证账号或密码" => "Only tests whether the TCP port is reachable; does not verify account or password",
         "没有可用的地址" => "No usable address",
         "正在测试 TCP 连通性…" => "Testing TCP connectivity…",
+        "请先填写主机与有效端口" => "Enter a host and a valid port first",
         "连接已保存" => "Connection saved",
         "连接已保存，凭据已加密保存" => "Connection saved; credentials stored encrypted",
         "SSH 终端" => "SSH terminal",
@@ -587,6 +594,43 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "模型服务" => "Model service",
         "OpenAI 兼容接口 · 需支持工具调用" => "OpenAI-compatible API · tool calling required",
         "服务商预设" => "Provider preset",
+        "模型设置" => "Model settings",
+        "管理多个模型供应商，配置后可在对话中随时切换使用" => {
+            "Manage multiple model providers; switch between them in chat after saving"
+        }
+        "添加供应商" => "Add provider",
+        "选择预设后可在右侧修改" => "Pick a preset, then edit it on the right",
+        "智谱 GLM / BigModel" => "Zhipu GLM / BigModel",
+        "阿里云百炼" => "Alibaba Cloud Bailian",
+        "自定义（OpenAI 兼容）" => "Custom (OpenAI-compatible)",
+        "供应商名称" => "Provider name",
+        "当前使用" => "In use",
+        "设为当前" => "Use this",
+        "删除此供应商（保存后生效）" => "Delete this provider (takes effect on save)",
+        "API 格式" => "API format",
+        "当前版本统一使用 OpenAI 兼容接口（/chat/completions）；Anthropic Messages 暂未接入。" => {
+            "This version uses the OpenAI-compatible Chat Completions API; Anthropic Messages is not supported yet."
+        }
+        "输入" => "Enter",
+        "的 API Key，或读取下方环境变量" => " API key, or read the environment variable below",
+        "加密保存在本机；每个供应商的 Key 互不影响，切换后会自动恢复。" => {
+            "Encrypted locally; each provider keeps its own key and switching restores it."
+        }
+        "模型名称，如 deepseek-flash" => "Model name, e.g. deepseek-flash",
+        "模型列表" => "Models",
+        "移除当前" => "Remove current",
+        "从列表移除当前模型" => "Remove the current model from the list",
+        "还没有模型：手动添加，或点「获取模型」拉取" => {
+            "No models yet: add one manually or click Fetch models"
+        }
+        "从列表移除" => "Remove from list",
+        "输入模型名称后回车或点添加" => "Type a model name, then press Enter or Add",
+        "添加" => "Add",
+        "全部添加" => "Add all",
+        "正在获取可用模型…" => "Fetching available models…",
+        "尚未测试。将发送一条最小请求验证地址、模型与 Key。" => {
+            "Not tested yet. A minimal request will verify the endpoint, model, and key."
+        }
         "填好服务商、模型与 API Key 后，点右下角「保存并应用」；当前对话会保留。" => "Fill in provider, model, and API key, then click \"Save & apply\" at the bottom right; the current conversation is kept.",
         "模型" => "Model",
         "手动输入模型名称，或点右侧获取模型" => "Enter a model name manually, or fetch models on the right",
@@ -594,6 +638,7 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "获取模型" => "Fetch models",
         "从当前 Base URL 的 /models 接口获取模型列表" => "Fetch the model list from the current Base URL's /models endpoint",
         "请先填写 Base URL" => "Enter a Base URL first",
+        "请先填写模型名称" => "Enter a model name first",
         "正在从模型服务获取可用模型…" => "Fetching available models from the model service…",
         "取消全选" => "Clear selection",
         "全部选择" => "Select all",

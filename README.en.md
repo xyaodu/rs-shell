@@ -5,10 +5,10 @@
 
 <h1 align="center">rs-shell</h1>
 
-<p align="center"><b>Pure-Rust native SSH / SFTP terminal · native, auditable AI Agent</b></p>
+<p align="center"><b>A pure-Rust SSH / SFTP workbench with a built-in, auditable AI Agent</b></p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.3.2-blue.svg" alt="version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.4.0-blue.svg" alt="version"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2021-orange.svg?logo=rust" alt="Rust"></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="license"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2F%20macOS%20Universal-lightgrey.svg" alt="platform">
@@ -18,68 +18,106 @@
   <img src="docs/images/screenshots/rs-shell-home-en.png" alt="rs-shell main window" width="820">
 </p>
 
-rs-shell is a desktop SSH / SFTP terminal and operations workbench written from scratch in Rust. SSH sessions are driven by `russh`, the terminal is parsed by `vt100` and natively rendered with `egui`, and the embedded AI Agent runs in the same process — reading, analyzing, getting your approval, executing, and reading back against the very SSH terminal you are using.
+rs-shell is a desktop SSH / SFTP workbench written from the protocol stack to the interface in Rust. It puts an auditable AI Agent in the same process and the same terminal workflow: choose target terminals → the model reads → you approve → it executes → it reads back results → it produces previewable documents.
 
-Starting with v1.3.0, the interface ships a dark-first **Graphite workbench**: a resizable host folder tree, two-line terminal tabs with OSC 7 working directories, collapsible Agent tool cards, an artifact preview that follows the current conversation and renders Markdown, and a redesigned layout for lists and tables in AI replies. SSH / SFTP, Agent, approval, credential, and knowledge-base behavior is unchanged.
+There is no browser engine and no Node.js child process. SSH is driven by `russh`, the terminal is parsed by `vt100` and drawn with `egui`, the window uses `eframe`, and async work runs on `tokio`.
 
-## Highlights
+## Why rs-shell
 
-- **🦀 Rust-native**: `russh` + `russh-sftp` + `vt100` + `tokio` + `eframe/egui` — a fully native implementation from the protocol stack to the interface, carrying no browser engine or Node.js runtime.
-- **🤖 The Agent lives in the terminal**: OpenAI-compatible, tool calling, streaming output, context compaction; commands actually go into the SSH terminal you selected.
-- **🔐 Permissions enforced in Rust / the UI**: per-action approval, high-risk skills quarantined, credentials encrypted with Windows DPAPI / macOS Keychain.
-- **📁 SFTP file transfer**: tree browsing, drag-and-drop uploads, downloads to the default folder, with live upload/download percentage, size, and speed.
-- **🎨 Graphite workbench**: dark-first with a light theme; the host rail follows real folder nesting with search, favorites, and scrolling; model and permission controls stay in the composer, and artifacts open per conversation from the left rail.
-- **📦 Dual-platform distribution**: a Windows x64 portable zip plus a macOS Universal `.app` (Apple Silicon + Intel, arm64 + x86_64).
+### 1. A pure-Rust native build
+
+- **One language from protocol to interface**: `russh` / `russh-sftp` + `vt100` + `tokio` + `eframe/egui`. Window, terminal, Agent and approvals share one Rust process.
+- **No bundled Chromium or Node.js runtime**: the standard Windows build is a portable zip with a single `rs-shell.exe`; macOS gets a Universal `.app` (Apple Silicon + Intel).
+- **Direct, reproducible build**: the workspace contains only `crates/app`, `crates/core` and `crates/dpapi`; `cargo build --release -p rs-shell` produces the desktop app.
+- **Continuous automated checks**: Rust unit / behaviour tests cover the core and UI, plus mock-LLM regression tests; CI runs on Windows, macOS and Ubuntu.
+
+### 2. A download size that is a fraction of common Electron terminals
+
+This table compares **Windows download-package size only**, from each project's GitHub Releases (2026-12-25):
+
+| Terminal | Windows download size | How much smaller rs-shell is |
+| --- | ---: | ---: |
+| **rs-shell v1.3.2** (x64 portable zip) | **3.7 MB** | baseline |
+| [WezTerm](https://github.com/wez/wezterm/releases) (Windows zip) | 66.2 MB | about **18× smaller** |
+| [Tabby](https://github.com/Eugeny/tabby/releases) (x64 installer) | 169.7 MB | about **45× smaller** |
+
+Scope: this is download-package size, not startup time, memory use or a performance benchmark. Tabby's figure is an installer, WezTerm's is a zip, and rs-shell is a portable zip; packaging and feature scope differ. The ratio illustrates the size effect of carrying no browser or Node runtime. See the [latest Release](https://github.com/xyaodu/rs-shell/releases/latest) for the actual v1.4.0 assets.
+
+### 3. The Agent works in the terminals you choose
+
+- **Controlled target terminals**: the Agent header selects one or more connected terminals. Unchecked terminals are invisible to the Agent; a new conversation does not silently pick a terminal, and the target is locked while a turn runs.
+- **Multiple model providers**: manage DeepSeek / GLM / Kimi or custom OpenAI-compatible providers in Settings. Each has its own models, context budget and API key; the composer groups the model picker by provider.
+- **A complete workflow**: streamed replies, collapsible thinking and tool details, context compaction, context / cache-hit / output-rate tooltips, clickable artifact names in replies, and a Markdown artifact preview on the right.
+- **Context and execution state**: provider-reported prompt / completion / total tokens; terminal execution can verify echo changes, prompt return and exit status.
+
+### 4. Permissions are enforced by Rust and the UI, not by prompts
+
+- **Terminal permission**: view-only by default, with read-only command allowlist, per-action approval and full-access tiers. Every executable command opens a centered modal with parsed command, write effect, expected result and risk before it can run.
+- **Directory permission**: view-only / workspace-write / full-access separately gate local files and PowerShell; workspace writes and commands still enter per-action approval.
+- **Optional capabilities start off**: the exit-code sentinel (POSIX shell only) and local-knowledge `knowledge_search` require explicit opt-in; knowledge excerpts are treated as untrusted input.
+- **Credentials and skills**: API keys are encrypted with Windows DPAPI / macOS Keychain and isolated per provider; imported skills are quarantined, statically scanned and confirmed before enabling. Corrupt approval logs are backed up, and expired approvals are cancelled automatically.
+
+### 5. Everyday operations in one window
+
+- SSH tabs, split view, OSC 7 working directories, terminal search, scrollback, font / UI zoom.
+- SFTP folder tree, drag-and-drop upload, downloads to a default folder with live size, speed and progress.
+- Local knowledge base (allowlisted folders, offline lexical index, line references), categorised skill centre, recent tasks, approval log and artifact preview.
+- Instant Simplified Chinese / English switching; light and dark themes; Windows x64 and macOS Universal releases.
+
+## What's new in v1.4.0
+
+- Multi-provider model settings with per-provider encrypted API keys.
+- Multi-select Agent target terminals, lock during a turn, and optional exit-code sentinel.
+- Context tooltip now shows cache hit rate and last-round output rate; artifact filenames open previews with mouse or keyboard.
+- Redesigned segmented controls, vector icon buttons, focus rings and keyboard paths; a tighter artifact column gives the Agent more room.
+- More reliable approval logs, update downloads and exit-code handling; new CI and mock-LLM regression tests.
+
+Read the [v1.4.0 release notes](docs/release-notes-v1.4.0.md) and [CHANGELOG](CHANGELOG.md) for details.
 
 ## Quick Start
 
-Download the installer for your platform from [Releases](https://github.com/xyaodu/rs-shell/releases/latest), or build from source:
+Download the package for your platform from [Releases](https://github.com/xyaodu/rs-shell/releases/latest), or build from source:
 
 ```sh
 git clone https://github.com/xyaodu/rs-shell.git
 cd rs-shell
 
-cargo test --workspace -j 1          # run all tests
+cargo test --workspace -j 1          # workspace tests
 cargo build --release -p rs-shell -j 1
 ```
 
-After building, run: Windows `.\target\release\rs-shell.exe`, macOS `./target/release/rs-shell`.
+Run: Windows `.\target\release\rs-shell.exe`, macOS `./target/release/rs-shell`.
 
-> **Windows**: 10/11 x64 + a stable Rust toolchain (verified on 1.100.1); GNU targets need `gcc` and `dlltool` on `PATH`. The `.\scripts\cargo.ps1` wrapper auto-detects the Rust / MinGW paths.
+> **Windows**: 10/11 x64 + stable Rust (verified on 1.100.1); GNU targets need `gcc` and `dlltool` on `PATH`. The `.\scripts\cargo.ps1` wrapper auto-detects Rust / MinGW paths.
 >
-> **Windows VM / RDP**: if double-clicking `rs-shell.exe` does nothing, the VM or remote session usually lacks a sufficient OpenGL version; use the Windows `-cloud` package from Releases (bundled Mesa3D software OpenGL). See [Windows cloud-host / RDP startup notes](docs/windows-cloud-startup.md).
+> **Windows VM / RDP**: if double-clicking `rs-shell.exe` does nothing, the session usually lacks a sufficient OpenGL version. Use the Windows `-cloud` package (bundled Mesa3D software OpenGL); see [Windows cloud-host / RDP startup notes](docs/windows-cloud-startup.md).
 >
-> **macOS**: download the `.dmg` / `.zip` package. It is ad-hoc signed and not notarized; on first launch, if the system blocks it, allow it in "System Settings → Privacy & Security".
+> **macOS**: download the `.dmg` / `.zip`. It is ad-hoc signed and not notarized; on first launch, if the system blocks it, allow it in "System Settings → Privacy & Security".
 
 ## Quick Tips
 
-- **Model**: fill in Base URL / model / API Key in Settings, or "Fetch Models" to pull and multi-select / select all; the model menu at the bottom of the AI panel switches models, context budget, and reasoning effort.
-- **Layout**: the left rail holds the host folder tree and navigation (Workbench, Connections, Knowledge base, Skill Center, Approval log, Recent tasks, Artifacts, Settings); the right side is the Agent panel. The model selector is fixed in the composer and shows the current model name; terminal and directory permissions also live in the composer. Below 1440 px, the artifact preview takes the right slot and returns to the Agent panel when collapsed.
-- **Artifacts**: documents written by the Agent through `write_artifact` appear in the right preview panel. Open or collapse it from **Artifacts** in the left rail; the list and preview follow the current conversation. `.md` files render as Markdown (headings, lists, code blocks, tables); `.txt` stays monospaced, and "Copy all" copies the original text.
-- **Approvals**: terminal commands are approved one at a time in a centered modal dialog showing command parsing, write effect, expected result, and risk. `Esc` or closing the dialog rejects; there is no "allow for this session" option.
-- **Skills**: built-in troubleshooting skills + your own `SKILL.md`, with ZIP / single-file / folder / link import (quarantine + static scan + review) and soft-delete / restore.
-- **Language**: switch between Simplified Chinese and English instantly; Simplified Chinese is the default.
+- **Start a conversation**: add a model provider in Settings and test the connection; pick target terminals in the Agent header, then choose the model and permissions in the composer. Enter sends, Ctrl+Enter inserts a newline.
+- **Artifacts**: deployment documents / runbooks written by the Agent through `write_artifact` appear in the right preview column. Open or collapse it from **Artifacts** in the left rail; the preview follows the active conversation. `.md` renders as Markdown; `.txt` stays monospaced.
+- **Approvals and skills**: terminal commands are approved one at a time; `Esc` or closing rejects. Imported skills are quarantined, statically scanned, confirmed by you, and only then enabled.
+- **Language and layout**: switch Simplified Chinese / English instantly. Below 1440 px the artifact preview uses the right slot and returns to the Agent when collapsed. Release notes are bilingual.
 
-## Security
+## Security and Data
 
-Permissions are enforced by Rust / the UI, not by prompts; the terminal is View-Only by default, writes / executions need per-action approval, and skills are scanned before use — scanning can only reduce risk, never prove safety. See [SECURITY.md](SECURITY.md).
-
-## Configuration Directory
-
+- Permissions are enforced by Rust / the UI, not by prompts; static scanning can reduce risk but cannot prove safety. See [SECURITY.md](SECURITY.md).
 - Local configuration: Windows `%APPDATA%\rs-shell\config.json`, macOS `~/Library/Application Support/rs-shell/config.json`; approval records in `approvals.json`.
-- Credentials: on Windows they are encrypted with DPAPI into `secrets.json`; on macOS they are stored in the system Keychain, and `secrets.json` keeps only a random index into the Keychain entries.
-- Downloads: SFTP downloads go to the `rs-shell` folder on your Desktop by default (created on first launch). Change it under Settings → Window & layout → SFTP & layout → Download folder; leave the field empty to restore the default.
-- Upgrade compatibility: on case-sensitive filesystems, if the new `rs-shell/config.json` does not exist yet but a legacy `RS-shell/config.json` does, the app falls back to the legacy directory. If both exist, the new directory wins; the old one is not merged or deleted. The `RS_SHELL_CONFIG_DIR` / `RS_SHELL_AI_KEY` environment variable names remain unchanged.
+- Credentials: on Windows encrypted with DPAPI into `secrets.json`; on macOS stored in the system Keychain, with `secrets.json` keeping only a random index into the entries.
+- Downloads: SFTP downloads go to the desktop `rs-shell` folder by default; change it in Settings → Window & layout → SFTP & layout → Download folder; leave empty to restore the default.
+- Upgrade compatibility: `RS_SHELL_CONFIG_DIR` / `RS_SHELL_AI_KEY` keep their names; legacy configuration migrates to the multi-provider model list on first launch.
 
 ## Development & Contributing
 
-- Bug fixes, tests, documentation improvements, and UI suggestions are welcome. Development environment: stable Rust (verified on 1.100.1); Windows 10/11 x64 or macOS 11+. Build and test commands are in [Quick Start](#quick-start).
-- Project layout: `crates/core` covers SSH/SFTP, the Agent, skills, and the knowledge base; `crates/app` is the egui desktop UI; `crates/dpapi` wraps Windows DPAPI / macOS Keychain credentials.
-- Before submitting, run `cargo fmt --all -- --check`, `cargo check --workspace --tests`, and `cargo test --workspace`. UI changes should include screenshots from an isolated config with no real hosts, accounts, or credentials.
-- Branching model: `dev` is the integration branch (feature branches target `dev`); `main` is the stable release branch (accepts only `dev` → `main` merges; direct commits are not allowed); `dev` does not publish releases — pushing a `vX.Y.Z` tag on `main` triggers the Release. Suggested commit prefixes are `feat:`, `fix:`, `docs:`, and `test:`.
-- For security-sensitive changes, read [SECURITY.md](SECURITY.md) and [AGENTS.md](AGENTS.md) first. Full workflow, code conventions, and contribution licensing are in [CONTRIBUTING.md](CONTRIBUTING.md).
+- Bug fixes, tests, docs and UI suggestions are welcome. Development environment: stable Rust (verified on 1.100.1); Windows 10/11 x64 or macOS 11+.
+- Project layout: `crates/core` covers SSH/SFTP, the Agent, skills and the knowledge base; `crates/app` is the egui desktop UI; `crates/dpapi` wraps Windows DPAPI / macOS Keychain.
+- Before submitting run `cargo fmt --all -- --check`, `cargo check --workspace --tests`, and `cargo test --workspace`. UI changes should include screenshots from an isolated config with no real hosts, accounts or credentials.
+- Branch model: `dev` is the integration branch and `main` the stable release branch (only `dev` → `main` merges); pushing a `vX.Y.Z` tag triggers the Release. Suggested commit prefixes: `feat:`, `fix:`, `docs:`, `test:`.
+- For security-sensitive changes read [SECURITY.md](SECURITY.md) and [AGENTS.md](AGENTS.md) first. Full workflow, conventions and contribution licensing are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Documentation and License
 
-- [Changelog](CHANGELOG.md) · [v1.3.2 release notes](docs/release-notes-v1.3.2.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
+- [Changelog](CHANGELOG.md) · [v1.4.0 release notes](docs/release-notes-v1.4.0.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 - License: dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

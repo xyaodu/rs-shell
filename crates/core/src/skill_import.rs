@@ -348,6 +348,7 @@ fn scan_candidate_files(files_dir: &Path) -> Result<Vec<SkillInfo>, String> {
         let content = fs::read_to_string(&skill_md)
             .map_err(|error| format!("读取 {} 失败：{error}", skill_md.display()))?;
         let (name, description, category) = skills::parse_frontmatter(&content);
+        let version = skills::parse_frontmatter_version(&content);
         let Some(name) = name else {
             return Err(format!("{} 的 frontmatter 缺少 name", skill_md.display()));
         };
@@ -376,6 +377,7 @@ fn scan_candidate_files(files_dir: &Path) -> Result<Vec<SkillInfo>, String> {
         out.push(SkillInfo {
             name,
             description,
+            version,
             category: category.unwrap_or_else(|| "未分类".to_string()),
             dir,
             builtin: false,

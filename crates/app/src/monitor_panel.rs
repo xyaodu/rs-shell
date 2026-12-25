@@ -137,6 +137,71 @@ impl MonitorPanel {
         self.net_out.iter().copied().collect()
     }
 
+    /// Compact read-only snapshot of latest server metrics and recent history
+    /// trend for the Agent `read_metrics` tool.
+    pub fn summary_json(&self) -> serde_json::Value {
+        let Some(metrics) = self.metrics.as_ref() else {
+            return serde_json::json!({
+                "available": false,
+                "error": self.error.clone().unwrap_or_else(|| "尚未采集到监控数据".to_string()),
+            });
+        };
+        let cpu_vals: Vec<f32> = self.history.iter().filter_map(|s| s.cpu).collect();
+        let mem_vals: Vec<f32> = self.history.iter().map(|s| s.mem).collect();
+        let stats = |vals: &[f32]| {
+            if vals.is_empty() {
+                serde_json::Value::Null
+            } else {
+                let min = vals.iter().copied().fold(f32::INFINITY, f32::min);
+                let max = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let avg = vals.iter().sum::<f32>() / vals.len() as f32;
+                serde_json::json!({
+                    "samples": vals.len(),
+                    "min": (min * 10.0).round() / 10.0,
+                    "max": (max * 10.0).round() / 10.0,
+                    "avg": (avg * 10.0).round() / 10.0,
+                })
+            }
+        };
+        let disks: Vec<serde_json::Value> = metrics
+            .disks
+            .iter()
+            .take(16)
+            .map(|d| {
+                let pct = if d.total > 0 {
+                    ((d.used as f64 / d.total as f64) * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                serde_json::json!({
+                    "mount": d.mount,
+                    "used": format_bytes(d.used),
+                    "total": format_bytes(d.total),
+                    "used_percent": pct,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "available": true,
+            "uptime_secs": metrics.uptime_secs,
+            "cores": metrics.cores,
+            "load": [metrics.load1, metrics.load5, metrics.load15],
+            "cpu_percent": metrics.cpu_percent,
+            "mem_used_percent": (metrics.mem_percent() * 10.0).round() / 10.0,
+            "mem_total": format_bytes(metrics.mem_total),
+            "mem_available": format_bytes(metrics.mem_available),
+            "net_iface": metrics.net_iface,
+            "net_rx_rate": metrics.net_rx_bps.map(format_rate),
+            "net_tx_rate": metrics.net_tx_bps.map(format_rate),
+            "disks": disks,
+            "recent_trend": {
+                "samples": self.history.len(),
+                "cpu_percent": stats(&cpu_vals),
+                "mem_used_percent": stats(&mem_vals),
+            },
+        })
+    }
+
     pub fn push(&mut self, metrics: Metrics) {
         Self::push_chart(&mut self.cpu, metrics.cpu_percent.unwrap_or(0.0));
         Self::push_chart(&mut self.mem, metrics.mem_percent());
