@@ -93,39 +93,13 @@ pub fn dot(ui: &mut Ui, color: Color32, radius: f32) -> Response {
     response
 }
 
-/// Primary/secondary button with hover and disabled states.
-fn button_sized_impl(
-    ui: &mut Ui,
-    label: &str,
-    kind: Btn,
-    height: f32,
-    font_size: f32,
-    full_width: bool,
-) -> Response {
-    let enabled = ui.is_enabled();
-    let font = FontId::proportional(font_size);
-    let pad_x = match kind {
-        Btn::Subtle => 7.0,
-        Btn::Accent | Btn::Danger => 9.0,
-        _ => 11.0,
-    };
-    let text_width = ui.fonts(|fonts| {
-        fonts
-            .layout_no_wrap(label.to_owned(), font.clone(), theme::text())
-            .size()
-            .x
-    });
-    let width = if full_width {
-        ui.available_width()
-    } else {
-        (text_width + pad_x * 2.0).max(24.0)
-    };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-    if !ui.is_rect_visible(rect) {
-        return response;
-    }
-    let hovered = enabled && response.hovered();
-    let pressed = enabled && response.is_pointer_button_down_on();
+struct ButtonPalette {
+    fill: Color32,
+    stroke: Stroke,
+    text: Color32,
+}
+
+fn button_palette(kind: Btn, enabled: bool, hovered: bool, pressed: bool) -> ButtonPalette {
     let (mut fill, mut stroke, mut text) = match kind {
         Btn::Primary => (
             theme::accent_bright(),
@@ -182,19 +156,126 @@ fn button_sized_impl(
             Btn::Accent | Btn::Danger => fill = mix(fill, theme::accent(), 0.10),
         }
     }
+    ButtonPalette { fill, stroke, text }
+}
+
+fn mix_premultiplied(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_premultiplied(
+        lerp(a.r(), b.r()),
+        lerp(a.g(), b.g()),
+        lerp(a.b(), b.b()),
+        lerp(a.a(), b.a()),
+    )
+}
+
+fn blend_button_palette(from: &ButtonPalette, to: &ButtonPalette, t: f32) -> ButtonPalette {
+    if t <= 0.0 {
+        return ButtonPalette {
+            fill: from.fill,
+            stroke: from.stroke,
+            text: from.text,
+        };
+    }
+    if t >= 1.0 {
+        return ButtonPalette {
+            fill: to.fill,
+            stroke: to.stroke,
+            text: to.text,
+        };
+    }
+    ButtonPalette {
+        fill: mix_premultiplied(from.fill, to.fill, t),
+        stroke: Stroke::new(
+            from.stroke.width + (to.stroke.width - from.stroke.width) * t,
+            mix_premultiplied(from.stroke.color, to.stroke.color, t),
+        ),
+        text: mix_premultiplied(from.text, to.text, t),
+    }
+}
+
+fn paint_button(
+    ui: &mut Ui,
+    rect: Rect,
+    response: &Response,
+    kind: Btn,
+    enabled: bool,
+    rounding: Rounding,
+) -> ButtonPalette {
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let animate = enabled && ui.ctx().style().animation_time > 0.0;
+    let hover_t = if animate {
+        ui.ctx().animate_bool_with_time(
+            response.id.with("button-hover"),
+            hovered,
+            theme::motion::HOVER,
+        )
+    } else if hovered {
+        1.0
+    } else {
+        0.0
+    };
+    let palette = if pressed || !animate {
+        button_palette(kind, enabled, hovered, pressed)
+    } else {
+        let idle = button_palette(kind, enabled, false, false);
+        let hot = button_palette(kind, enabled, true, false);
+        blend_button_palette(&idle, &hot, hover_t)
+    };
+    if palette.fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, rounding, palette.fill);
+    }
+    if palette.stroke != Stroke::NONE {
+        ui.painter().rect_stroke(rect, rounding, palette.stroke);
+    }
+    if enabled && response.has_focus() {
+        crate::ui::components::focus_ring(ui.painter(), rect, rounding);
+    }
+    palette
+}
+
+/// Primary/secondary button with hover and disabled states.
+fn button_sized_impl(
+    ui: &mut Ui,
+    label: &str,
+    kind: Btn,
+    height: f32,
+    font_size: f32,
+    full_width: bool,
+) -> Response {
+    let enabled = ui.is_enabled();
+    let font = FontId::proportional(font_size);
+    let pad_x = match kind {
+        Btn::Subtle => 7.0,
+        Btn::Accent | Btn::Danger => 9.0,
+        _ => 11.0,
+    };
+    let text_width = ui.fonts(|fonts| {
+        fonts
+            .layout_no_wrap(label.to_owned(), font.clone(), theme::text())
+            .size()
+            .x
+    });
+    let width = if full_width {
+        ui.available_width()
+    } else {
+        (text_width + pad_x * 2.0).max(24.0)
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
     let rounding = Rounding::same(6.0);
-    if fill != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, rounding, fill);
-    }
-    if stroke != Stroke::NONE {
-        ui.painter().rect_stroke(rect, rounding, stroke);
-    }
+    let palette = paint_button(ui, rect, &response, kind, enabled, rounding);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
         font,
-        if enabled { text } else { theme::faint() },
+        palette.text,
     );
     if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -214,6 +295,12 @@ pub enum ButtonIcon {
     Export,
     Import,
     Tunnel,
+    Close,
+    ChevronLeft,
+    ChevronRight,
+    Minimize,
+    Maximize,
+    Minus,
 }
 
 fn paint_button_icon(
@@ -345,6 +432,61 @@ fn paint_button_icon(
                 stroke,
             );
         }
+        ButtonIcon::Close => {
+            let stroke = Stroke::new(1.6_f32, color);
+            let half = size * 0.27;
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - half, center.y - half),
+                    Pos2::new(center.x + half, center.y + half),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x + half, center.y - half),
+                    Pos2::new(center.x - half, center.y + half),
+                ],
+                stroke,
+            );
+        }
+        ButtonIcon::Minimize | ButtonIcon::Minus => {
+            let half = size * 0.28;
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - half, center.y),
+                    Pos2::new(center.x + half, center.y),
+                ],
+                Stroke::new(1.6_f32, color),
+            );
+        }
+        ButtonIcon::Maximize => {
+            let half = size * 0.27;
+            painter.add(Shape::closed_line(
+                vec![
+                    Pos2::new(center.x - half, center.y - half),
+                    Pos2::new(center.x + half, center.y - half),
+                    Pos2::new(center.x + half, center.y + half),
+                    Pos2::new(center.x - half, center.y + half),
+                ],
+                Stroke::new(1.45_f32, color),
+            ));
+        }
+        ButtonIcon::ChevronLeft | ButtonIcon::ChevronRight => {
+            let direction = if matches!(icon, ButtonIcon::ChevronLeft) {
+                1.0
+            } else {
+                -1.0
+            };
+            painter.add(Shape::line(
+                vec![
+                    Pos2::new(center.x + direction * size * 0.14, center.y - size * 0.30),
+                    Pos2::new(center.x - direction * size * 0.16, center.y),
+                    Pos2::new(center.x + direction * size * 0.14, center.y + size * 0.30),
+                ],
+                Stroke::new(1.6_f32, color),
+            ));
+        }
     }
 }
 
@@ -371,75 +513,13 @@ pub fn icon_label_button(
     });
     let width = (text_width + icon_size + gap + pad_x * 2.0).max(24.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     if !ui.is_rect_visible(rect) {
         return response;
     }
-    let hovered = enabled && response.hovered();
-    let pressed = enabled && response.is_pointer_button_down_on();
-    let (mut fill, mut stroke, mut text) = match kind {
-        Btn::Primary => (
-            theme::accent_bright(),
-            Stroke::new(1.0_f32, theme::alpha(theme::accent(), 180)),
-            theme::on_accent(),
-        ),
-        Btn::Ghost => (
-            theme::input_bg(),
-            Stroke::new(1.0_f32, theme::border()),
-            theme::text_dim(),
-        ),
-        Btn::Outline => (
-            Color32::TRANSPARENT,
-            Stroke::new(1.0_f32, theme::border()),
-            theme::text_dim(),
-        ),
-        Btn::Subtle => (Color32::TRANSPARENT, Stroke::NONE, theme::muted()),
-        Btn::Accent => (
-            theme::alpha(theme::accent(), 26),
-            Stroke::new(1.0_f32, theme::alpha(theme::accent(), 86)),
-            theme::accent_text(),
-        ),
-        Btn::Danger => (
-            theme::alpha(theme::danger(), 26),
-            Stroke::new(1.0_f32, theme::alpha(theme::danger(), 95)),
-            theme::danger(),
-        ),
-    };
-    if !enabled {
-        fill = match kind {
-            Btn::Primary => theme::accent_dim(),
-            _ => fill,
-        };
-        text = theme::faint();
-        stroke.color = theme::soft();
-    } else if pressed {
-        match kind {
-            Btn::Primary => fill = theme::accent_dark(),
-            Btn::Subtle => fill = theme::selection(),
-            _ => fill = mix(fill, theme::accent(), 0.18),
-        }
-    } else if hovered {
-        match kind {
-            Btn::Primary => fill = mix(theme::accent_bright(), Color32::WHITE, 0.10),
-            Btn::Ghost | Btn::Outline => {
-                fill = theme::hover_bg();
-                stroke.color = theme::accent_dim();
-                text = theme::text();
-            }
-            Btn::Subtle => {
-                fill = theme::hover_bg();
-                text = theme::text();
-            }
-            Btn::Accent | Btn::Danger => fill = mix(fill, theme::accent(), 0.10),
-        }
-    }
     let rounding = Rounding::same(6.0);
-    if fill != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, rounding, fill);
-    }
-    if stroke != Stroke::NONE {
-        ui.painter().rect_stroke(rect, rounding, stroke);
-    }
-    let ink = if enabled { text } else { theme::faint() };
+    let palette = paint_button(ui, rect, &response, kind, enabled, rounding);
+    let ink = palette.text;
     let content_width = icon_size + gap + text_width;
     let left = rect.center().x - content_width * 0.5;
     paint_button_icon(
@@ -477,27 +557,26 @@ pub fn small_button(ui: &mut Ui, label: &str, kind: Btn) -> Response {
     button_sized(ui, label, kind, 23.0, 11.0)
 }
 
-pub fn icon_button(ui: &mut Ui, glyph: &str) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+pub fn icon_button(ui: &mut Ui, icon: ButtonIcon, label: &str) -> Response {
+    icon_button_sized(ui, icon, label, Btn::Subtle, 22.0, 16.0)
+}
+
+/// An icon-only button with a caller-chosen tone and square height. Used by
+/// the compact zoom controls in the status bar.
+pub fn icon_button_sized(
+    ui: &mut Ui,
+    icon: ButtonIcon,
+    label: &str,
+    kind: Btn,
+    height: f32,
+    icon_size: f32,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(height), Sense::click());
     let enabled = ui.is_enabled();
-    if enabled && response.hovered() {
-        ui.painter()
-            .rect_filled(rect, Rounding::same(5.0), theme::hover_bg());
-    }
-    let color = if !enabled {
-        theme::faint()
-    } else if response.hovered() {
-        theme::text()
-    } else {
-        theme::muted()
-    };
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        glyph,
-        FontId::proportional(20.0),
-        color,
-    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    let palette = paint_button(ui, rect, &response, kind, enabled, Rounding::same(5.0));
+    paint_button_icon(ui.painter(), icon, rect.center(), icon_size, palette.text);
+    let response = response.on_hover_text(label);
     if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
@@ -631,6 +710,9 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
     let width = label_width + 20.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
     let enabled = ui.is_enabled();
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *checked, label)
+    });
     let hovered = enabled && response.hovered();
     let box_rect = Rect::from_min_size(
         Pos2::new(rect.left(), rect.center().y - 6.0),
@@ -680,6 +762,9 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
             theme::text_dim()
         },
     );
+    if enabled && response.has_focus() {
+        crate::ui::components::focus_ring(ui.painter(), rect, Rounding::same(4.0));
+    }
     if response.clicked() && enabled {
         *checked = !*checked;
     }
@@ -706,7 +791,9 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T,
         .collect();
     let total_width: f32 = widths.iter().sum::<f32>() + 4.0;
     let height = 26.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(total_width, height), Sense::click());
+    let (rect, group_response) =
+        ui.allocate_exact_size(Vec2::new(total_width, height), Sense::hover());
+    let group_id = group_response.id;
     ui.painter()
         .rect_filled(rect, Rounding::same(7.0), theme::input_bg());
     ui.painter().rect_stroke(
@@ -714,16 +801,21 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T,
         Rounding::same(7.0),
         Stroke::new(1.0_f32, theme::soft()),
     );
-    let pointer = ui.ctx().pointer_interact_pos();
+    let enabled = ui.is_enabled();
     let mut offset = rect.left() + 2.0;
     let mut changed = false;
-    for ((option, label), width) in options.iter().zip(widths.iter()) {
+    for (index, ((option, label), width)) in options.iter().zip(widths.iter()).enumerate() {
         let item_rect = Rect::from_min_size(
             Pos2::new(offset, rect.top() + 2.0),
             Vec2::new(*width, height - 4.0),
         );
+        let mut response =
+            ui.interact(item_rect, group_id.with(("segment", index)), Sense::click());
         let active = *option == *value;
-        let hovered = response.hovered() && pointer.map(|p| item_rect.contains(p)).unwrap_or(false);
+        let hovered = response.hovered();
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::RadioButton, enabled, active, *label)
+        });
         if active {
             ui.painter()
                 .rect_filled(item_rect, Rounding::same(5.0), theme::panel_alt());
@@ -736,9 +828,7 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T,
             ui.painter()
                 .rect_filled(item_rect, Rounding::same(5.0), theme::hover_bg());
         }
-        let color = if active {
-            theme::text()
-        } else if hovered {
+        let color = if active || hovered {
             theme::text()
         } else {
             theme::muted()
@@ -750,29 +840,18 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T,
             font.clone(),
             color,
         );
-        offset += width;
-    }
-    if response.clicked() && ui.is_enabled() {
-        if let Some(pointer) = pointer {
-            let mut offset = rect.left() + 2.0;
-            for ((option, _), width) in options.iter().zip(widths.iter()) {
-                let item_rect = Rect::from_min_size(
-                    Pos2::new(offset, rect.top() + 2.0),
-                    Vec2::new(*width, height - 4.0),
-                );
-                if item_rect.contains(pointer) {
-                    if *value != *option {
-                        *value = *option;
-                        changed = true;
-                    }
-                    break;
-                }
-                offset += width;
-            }
+        if enabled && response.has_focus() {
+            crate::ui::components::focus_ring(ui.painter(), item_rect, Rounding::same(5.0));
         }
-    }
-    if response.hovered() && ui.is_enabled() {
-        response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if enabled && response.clicked() && !active {
+            *value = *option;
+            changed = true;
+            response.mark_changed();
+        }
+        if enabled {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        offset += width;
     }
     changed
 }
@@ -868,6 +947,13 @@ pub fn text_input(
 /// `revealed` boolean (false means the value stays masked with `*`).
 pub fn eye_toggle(ui: &mut Ui, revealed: &mut bool, size: f32) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let enabled = ui.is_enabled();
+    let label = i18n::tr(if *revealed {
+        "隐藏内容"
+    } else {
+        "显示内容"
+    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.hovered() {
         ui.painter().rect_filled(rect, Rounding::same(8.0), theme::hover_bg());
@@ -903,14 +989,13 @@ pub fn eye_toggle(ui: &mut Ui, revealed: &mut bool, size: f32) -> Response {
             Stroke::new(1.45_f32, color),
         );
     }
+    if enabled && response.has_focus() {
+        crate::ui::components::focus_ring(ui.painter(), rect, Rounding::same(8.0));
+    }
     if response.clicked() {
         *revealed = !*revealed;
     }
-    response.on_hover_text(if *revealed {
-        i18n::tr("隐藏内容")
-    } else {
-        i18n::tr("显示内容")
-    })
+    response.on_hover_text(label)
 }
 
 pub fn secret_input(
@@ -932,47 +1017,6 @@ pub fn multiline_input(
     height: f32,
 ) -> Response {
     input_impl(ui, value, hint, width, height, false, false, true)
-}
-
-/// Minimal flat toggle switch used for SFTP / panel visibility controls.
-#[allow(dead_code)]
-pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
-    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(30.0, 16.0), Sense::click());
-    if response.hovered() {
-        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    }
-    let t = ui.ctx().animate_bool(response.id, *on);
-    let radius = rect.height() * 0.5;
-    let track = mix(theme::soft(), theme::accent(), t);
-    ui.painter()
-        .rect_filled(rect, Rounding::same(radius), track);
-    ui.painter().rect_stroke(
-        rect,
-        Rounding::same(radius),
-        Stroke::new(
-            1.0_f32,
-            if *on {
-                theme::accent()
-            } else {
-                theme::border()
-            },
-        ),
-    );
-    let knob_x = rect.left() + radius + (rect.width() - rect.height()) * t;
-    ui.painter().circle_filled(
-        egui::pos2(knob_x, rect.center().y),
-        radius - 2.2,
-        if *on {
-            theme::canvas()
-        } else {
-            theme::text_dim()
-        },
-    );
-    if response.clicked() {
-        *on = !*on;
-        response.mark_changed();
-    }
-    response
 }
 
 pub fn paint_folder(painter: &egui::Painter, rect: Rect, color: Color32) {
@@ -1128,21 +1172,40 @@ pub fn studio_header(
         ui.id().with(("studio-close", title)),
         Sense::click(),
     );
-    if response.hovered() {
-        p.rect_filled(close_rect, Rounding::same(6.0), theme::hover_bg());
+    let enabled = ui.is_enabled();
+    let label = i18n::tr("关闭 (Esc)");
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if hovered || pressed {
+        let fill = if pressed {
+            theme::selection()
+        } else {
+            theme::hover_bg()
+        };
+        p.rect_filled(close_rect, Rounding::same(6.0), fill);
     }
-    p.text(
+    paint_button_icon(
+        &p,
+        ButtonIcon::Close,
         close_rect.center(),
-        Align2::CENTER_CENTER,
-        "×",
-        FontId::proportional(19.0),
-        if response.hovered() {
+        16.0,
+        if hovered || pressed {
             theme::text()
         } else {
             theme::muted()
         },
     );
-    response.on_hover_text(i18n::tr("关闭 (Esc)")).clicked()
+    if enabled && response.has_focus() {
+        crate::ui::components::focus_ring(&p, close_rect, Rounding::same(6.0));
+    }
+    let response = response.on_hover_text(label);
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    response.clicked()
 }
 
 /// Rounded search box used by the resource-center pages and workspace sidebar.
@@ -1298,30 +1361,283 @@ pub fn page_view<R>(
 }
 
 /// Draw the small window buttons used by the custom title bar.
-pub fn window_button(ui: &mut Ui, glyph: &str, close: bool) -> Response {
+pub fn window_button(ui: &mut Ui, icon: ButtonIcon, close: bool, label: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, 30.0), Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     let hovered = response.hovered();
-    if hovered {
-        let fill = if close {
+    let pressed = enabled && response.is_pointer_button_down_on();
+    if hovered || pressed {
+        let fill = if pressed && close {
+            theme::alpha(theme::danger(), 56)
+        } else if pressed {
+            theme::selection()
+        } else if close {
             theme::alpha(theme::danger(), 36)
         } else {
             theme::hover_bg()
         };
         ui.painter().rect_filled(rect, Rounding::same(4.0), fill);
     }
-    let color = if hovered && close {
+    let color = if (hovered || pressed) && close {
         theme::danger()
-    } else if hovered {
+    } else if hovered || pressed {
         theme::text()
     } else {
         theme::muted()
     };
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        glyph,
-        FontId::proportional(17.0),
-        color,
-    );
-    response
+    paint_button_icon(ui.painter(), icon, rect.center(), 13.0, color);
+    if enabled && response.has_focus() {
+        crate::ui::components::focus_ring(ui.painter(), rect, Rounding::same(4.0));
+    }
+    response.on_hover_text(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_button_frame_with_output(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> (Response, egui::FullOutput) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 200.0))),
+            events,
+            ..Default::default()
+        };
+        let mut response = None;
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                response = Some(button(ui, "测试按钮", Btn::Primary));
+            });
+        });
+        (response.expect("the button is laid out in the frame"), output)
+    }
+
+    fn run_button_frame(ctx: &egui::Context, events: Vec<egui::Event>) -> Response {
+        run_button_frame_with_output(ctx, events).0
+    }
+
+    fn paints_focus_ring(output: &egui::FullOutput) -> bool {
+        fn contains_ring(shape: &egui::epaint::Shape, color: Color32) -> bool {
+            match shape {
+                egui::epaint::Shape::Rect(rect) => {
+                    rect.stroke.width >= 2.0 && rect.stroke.color == color
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    shapes.iter().any(|shape| contains_ring(shape, color))
+                }
+                _ => false,
+            }
+        }
+        let color = theme::focus_ring();
+        output
+            .shapes
+            .iter()
+            .any(|shape| contains_ring(&shape.shape, color))
+    }
+
+    #[test]
+    fn button_palette_keeps_state_changes_distinct() {
+        for (index, kind) in [
+            Btn::Primary,
+            Btn::Ghost,
+            Btn::Outline,
+            Btn::Subtle,
+            Btn::Accent,
+            Btn::Danger,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let normal = button_palette(kind, true, false, false);
+            let disabled = button_palette(kind, false, false, false);
+            assert_eq!(
+                disabled.text,
+                theme::faint(),
+                "disabled text for kind {index}"
+            );
+            assert_ne!(
+                disabled.text, normal.text,
+                "disabled must lose normal text emphasis for kind {index}"
+            );
+
+            let hovered = button_palette(kind, true, true, false);
+            let pressed = button_palette(kind, true, false, true);
+            assert_ne!(hovered.fill, normal.fill, "hover fill for kind {index}");
+            assert_ne!(pressed.fill, normal.fill, "pressed fill for kind {index}");
+            assert_ne!(
+                hovered.fill, pressed.fill,
+                "hover and pressed fills for kind {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn hover_blend_keeps_palette_endpoints_exact() {
+        for kind in [
+            Btn::Primary,
+            Btn::Ghost,
+            Btn::Outline,
+            Btn::Subtle,
+            Btn::Accent,
+            Btn::Danger,
+        ] {
+            let idle = button_palette(kind, true, false, false);
+            let hot = button_palette(kind, true, true, false);
+            let start = blend_button_palette(&idle, &hot, 0.0);
+            let end = blend_button_palette(&idle, &hot, 1.0);
+            assert_eq!(start.fill, idle.fill);
+            assert_eq!(start.text, idle.text);
+            assert_eq!(start.stroke.color, idle.stroke.color);
+            assert_eq!(end.fill, hot.fill);
+            assert_eq!(end.text, hot.text);
+            assert_eq!(end.stroke.color, hot.stroke.color);
+        }
+    }
+
+    #[test]
+    fn focused_custom_button_activates_with_enter_and_space() {
+        for key in [egui::Key::Enter, egui::Key::Space] {
+            let ctx = egui::Context::default();
+            let first = run_button_frame(&ctx, vec![]);
+            ctx.memory_mut(|memory| memory.request_focus(first.id));
+            let second = run_button_frame(
+                &ctx,
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            assert!(
+                second.clicked(),
+                "a focused custom button should activate with {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn focused_button_paints_a_focus_ring() {
+        let ctx = egui::Context::default();
+        let (first, idle_output) = run_button_frame_with_output(&ctx, vec![]);
+        assert!(!paints_focus_ring(&idle_output));
+        ctx.memory_mut(|memory| memory.request_focus(first.id));
+        let (focused, focused_output) = run_button_frame_with_output(&ctx, vec![]);
+        assert!(focused.has_focus());
+        assert!(paints_focus_ring(&focused_output));
+    }
+
+    #[test]
+    fn every_button_icon_paints_vector_shapes() {
+        for icon in [
+            ButtonIcon::Plus,
+            ButtonIcon::Folder,
+            ButtonIcon::Export,
+            ButtonIcon::Import,
+            ButtonIcon::Tunnel,
+            ButtonIcon::Close,
+            ButtonIcon::ChevronLeft,
+            ButtonIcon::ChevronRight,
+            ButtonIcon::Minimize,
+            ButtonIcon::Maximize,
+            ButtonIcon::Minus,
+        ] {
+            let ctx = egui::Context::default();
+            let input = || egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 200.0))),
+                ..Default::default()
+            };
+            let empty = ctx.run(input(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |_| {});
+            });
+            let mut response = None;
+            let painted = ctx.run(input(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    response = Some(icon_button(ui, icon, "icon"));
+                });
+            });
+            assert!(response.is_some());
+            assert!(
+                painted.shapes.len() > empty.shapes.len(),
+                "icon_button should paint shapes for every ButtonIcon"
+            );
+        }
+    }
+
+    fn key_event(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn run_segmented_frame(
+        ctx: &egui::Context,
+        value: &mut u8,
+        events: Vec<egui::Event>,
+    ) -> (bool, egui::Id, egui::FullOutput) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 200.0))),
+            events,
+            ..Default::default()
+        };
+        let mut changed = false;
+        let mut group_id = None;
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                group_id = Some(ui.next_auto_id());
+                changed = segmented(ui, &mut *value, &[(0u8, "一"), (1, "二"), (2, "三")]);
+            });
+        });
+        (
+            changed,
+            group_id.expect("the segmented control is laid out in the frame"),
+            output,
+        )
+    }
+
+    #[test]
+    fn focused_segment_activates_with_enter_and_space() {
+        let ctx = egui::Context::default();
+        let mut value = 0u8;
+        let (changed, group_id, _) = run_segmented_frame(&ctx, &mut value, vec![]);
+        assert!(!changed);
+        assert_eq!(value, 0);
+
+        let second = group_id.with(("segment", 1usize));
+        ctx.memory_mut(|memory| memory.request_focus(second));
+        let (changed, _, _) =
+            run_segmented_frame(&ctx, &mut value, vec![key_event(egui::Key::Enter)]);
+        assert!(changed, "Enter on a focused segment should select it");
+        assert_eq!(value, 1);
+        assert!(ctx.memory(|memory| memory.has_focus(second)));
+
+        let third = group_id.with(("segment", 2usize));
+        ctx.memory_mut(|memory| memory.request_focus(third));
+        let (changed, _, _) =
+            run_segmented_frame(&ctx, &mut value, vec![key_event(egui::Key::Space)]);
+        assert!(changed, "Space on a focused segment should select it");
+        assert_eq!(value, 2);
+        assert!(ctx.memory(|memory| memory.has_focus(third)));
+    }
+
+    #[test]
+    fn focused_segment_paints_a_focus_ring() {
+        let ctx = egui::Context::default();
+        let mut value = 0u8;
+        let (_, group_id, idle) = run_segmented_frame(&ctx, &mut value, vec![]);
+        assert!(!paints_focus_ring(&idle));
+        let second = group_id.with(("segment", 1usize));
+        ctx.memory_mut(|memory| memory.request_focus(second));
+        let (_, _, focused) = run_segmented_frame(&ctx, &mut value, vec![]);
+        assert!(ctx.memory(|memory| memory.has_focus(second)));
+        assert!(paints_focus_ring(&focused));
+    }
 }

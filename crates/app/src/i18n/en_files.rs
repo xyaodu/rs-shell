@@ -44,6 +44,10 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "在根目录新建文件夹" => "New folder in root",
         "设为上传目标" => "Set as upload target",
         "SFTP 正在连接或尚未就绪…" => "SFTP is connecting or not ready yet…",
+        "请先连接 SFTP 并等待目录加载完成" => {
+            "Connect SFTP and wait for the directory to finish loading"
+        }
+        "请先选择一个要下载的文件" => "Select a file to download first",
         "正在读取…" => "Loading…",
         "展开 / 收起" => "Expand / collapse",
         "打开（查看 / 编辑）" => "Open (view / edit)",

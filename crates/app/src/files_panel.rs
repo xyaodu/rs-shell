@@ -994,6 +994,11 @@ impl FilesPanel {
                             })
                             .inner
                             .on_hover_text(i18n::tr("下载选中文件到默认下载文件夹"))
+                            .on_disabled_hover_text(if ready {
+                                i18n::tr("请先选择一个要下载的文件")
+                            } else {
+                                i18n::tr("请先连接 SFTP 并等待目录加载完成")
+                            })
                             .clicked()
                         {
                             download_clicked = true;
@@ -1004,6 +1009,7 @@ impl FilesPanel {
                             })
                             .inner
                             .on_hover_text(i18n::tr("把文件上传到当前目录 · 也可以直接拖入文件"))
+                            .on_disabled_hover_text(i18n::tr("请先连接 SFTP 并等待目录加载完成"))
                             .clicked()
                         {
                             upload_picker = true;
@@ -1491,7 +1497,17 @@ impl FilesPanel {
                         if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             apply = true;
                         }
-                        if widgets::small_button(ui, i18n::tr("确定"), Btn::Primary).clicked() {
+                        if widgets::small_button(
+                            ui,
+                            if edit.rename_from.is_some() {
+                                i18n::tr("重命名")
+                            } else {
+                                i18n::tr("新建文件夹")
+                            },
+                            Btn::Primary,
+                        )
+                        .clicked()
+                        {
                             apply = true;
                         }
                         if widgets::small_button(ui, i18n::tr("取消"), Btn::Ghost).clicked() {
@@ -2230,6 +2246,18 @@ fn tree_row(
             theme::faint()
         },
     );
+    let enabled = ui.is_enabled();
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            enabled,
+            selected,
+            name,
+        )
+    });
+    if enabled && response.has_focus() {
+        crate::ui::components::focus_ring(ui.painter(), rect, Rounding::ZERO);
+    }
     if hovered {
         response.on_hover_text(tooltip)
     } else {
@@ -2441,7 +2469,9 @@ fn modal_header(ui: &mut Ui, title: &str, badge: Option<(&str, Color32)>, width:
                     );
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::icon_button(ui, "×").clicked() {
+                    if widgets::icon_button(ui, widgets::ButtonIcon::Close, i18n::tr("关闭"))
+                        .clicked()
+                    {
                         close = true;
                     }
                 });

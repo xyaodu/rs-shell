@@ -202,9 +202,29 @@ impl ApprovalLog {
             }
             record.status = status;
             if let Some(detail) = detail {
-                record.detail = Some(detail.chars().take(600).collect());
+                record.detail = Some(detail.chars().take(2000).collect());
             }
         }
+    }
+
+    /// Convert any non-final record left over from a previous process into
+    /// `Cancelled` so the audit trail never claims an action is still waiting
+    /// or running after restart. Returns the number of records updated.
+    pub fn cancel_incomplete(&mut self, detail: &str) -> usize {
+        let now = now_secs();
+        let mut updated = 0usize;
+        for record in &mut self.records {
+            if record.status.is_active() {
+                if record.decided_at.is_none() {
+                    record.decided_at = Some(now);
+                }
+                record.finished_at = Some(now);
+                record.status = ApprovalStatus::Cancelled;
+                record.detail = Some(detail.chars().take(2000).collect());
+                updated += 1;
+            }
+        }
+        updated
     }
 
     pub fn count(&self, status: ApprovalStatus) -> usize {
@@ -222,13 +242,61 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn preserve_corrupt_file(path: &Path) -> Result<std::path::PathBuf, String> {
+    let base = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "approvals.json".to_string());
+    let ts = now_secs();
+    let mut backup = path.with_file_name(format!("{base}.corrupt-{ts}"));
+    let mut suffix = 1u32;
+    while backup.exists() && suffix < 1000 {
+        backup = path.with_file_name(format!("{base}.corrupt-{ts}-{suffix}"));
+        suffix += 1;
+    }
+    std::fs::rename(path, &backup).map_err(|error| error.to_string())?;
+    Ok(backup)
+}
+
+/// Load the approval log, preserving a corrupt file under a `.corrupt-<ts>`
+/// backup instead of silently wiping history.
+pub fn load_with_warning(path: &Path) -> (ApprovalLog, Option<String>) {
+    if !path.exists() {
+        return (ApprovalLog::default(), None);
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            return (
+                ApprovalLog::default(),
+                Some(format!("读取审批记录失败（{error}），已保留原文件未清空。")),
+            );
+        }
+    };
+    match serde_json::from_str::<ApprovalLog>(&text) {
+        Ok(mut log) => {
+            log.normalize();
+            (log, None)
+        }
+        Err(error) => {
+            let warning = match preserve_corrupt_file(path) {
+                Ok(backup) => format!(
+                    "审批记录损坏（{error}），原文件已备份至 {} 并重新开始记录。",
+                    backup.display()
+                ),
+                Err(rename_err) => format!(
+                    "审批记录损坏（{error}），且无法备份原文件（{rename_err}）。请手动检查 {}。",
+                    path.display()
+                ),
+            };
+            (ApprovalLog::default(), Some(warning))
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn load(path: &Path) -> ApprovalLog {
-    let mut log = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<ApprovalLog>(&text).ok())
-        .unwrap_or_default();
-    log.normalize();
-    log
+    load_with_warning(path).0
 }
 
 pub fn save(path: &Path, log: &ApprovalLog) -> Result<(), String> {
@@ -328,5 +396,91 @@ mod tests {
         for kind in [ApprovalRecordKind::Execute, ApprovalRecordKind::Type] {
             assert!(!kind.label().is_empty());
         }
+    }
+
+    #[test]
+    fn cancel_incomplete_marks_active_records_and_keeps_final_ones() {
+        let mut log = ApprovalLog::default();
+        let pending = log.record_request(
+            "t1",
+            "task",
+            "host",
+            ApprovalRecordKind::Execute,
+            "ls",
+            None,
+            None,
+            None,
+            None,
+            "c1",
+        );
+        let running = log.record_request(
+            "t1",
+            "task",
+            "host",
+            ApprovalRecordKind::Execute,
+            "sleep 10",
+            None,
+            None,
+            None,
+            None,
+            "c2",
+        );
+        log.mark(running, ApprovalStatus::Running, None);
+        let done = log.record_request(
+            "t1",
+            "task",
+            "host",
+            ApprovalRecordKind::Execute,
+            "id",
+            None,
+            None,
+            None,
+            None,
+            "c3",
+        );
+        log.mark(done, ApprovalStatus::Succeeded, Some("ok"));
+
+        let updated = log.cancel_incomplete("应用重启");
+        assert_eq!(updated, 2);
+        assert_eq!(log.records[0].id, pending);
+        assert_eq!(log.records[0].status, ApprovalStatus::Cancelled);
+        assert_eq!(log.records[0].detail.as_deref(), Some("应用重启"));
+        assert!(log.records[0].finished_at.is_some());
+        assert_eq!(log.records[1].status, ApprovalStatus::Cancelled);
+        assert_eq!(log.records[2].status, ApprovalStatus::Succeeded);
+        assert_eq!(log.records[2].detail.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn load_with_warning_preserves_corrupt_file_instead_of_erasing() {
+        let dir = std::env::temp_dir().join(format!(
+            "rs-shell-approval-corrupt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("approvals.json");
+        std::fs::write(&path, "{not valid json").unwrap();
+
+        let (log, warning) = load_with_warning(&path);
+        assert!(log.records.is_empty());
+        assert!(warning.is_some(), "corrupt file must emit a warning");
+        assert!(!path.exists(), "original corrupt file should be moved aside");
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("approvals.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(backups[0].path()).unwrap(),
+            "{not valid json"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -175,6 +175,10 @@ pub struct SecretStore {
     pub profiles: BTreeMap<String, StoredProfileSecret>,
     /// Platform-encrypted model provider API key (`<prefix>:<hex>`).
     pub api_key: Option<String>,
+    /// Per-provider encrypted API keys, keyed by provider id. `api_key` above
+    /// remains the legacy/active-key slot for older configs.
+    #[serde(default)]
+    pub provider_api_keys: BTreeMap<String, String>,
 }
 
 impl Default for SecretStore {
@@ -183,6 +187,7 @@ impl Default for SecretStore {
             version: 1,
             profiles: BTreeMap::new(),
             api_key: None,
+            provider_api_keys: BTreeMap::new(),
         }
     }
 }
@@ -354,6 +359,41 @@ impl SecretStore {
         };
         Ok(())
     }
+
+    pub fn provider_api_key(&self, provider_id: &str) -> Result<Option<String>, String> {
+        let Some(blob) = self.provider_api_keys.get(provider_id) else {
+            return Ok(None);
+        };
+        decrypt_secret(blob).map(Some)
+    }
+
+    pub fn store_provider_api_key(
+        &mut self,
+        provider_id: &str,
+        api_key: &str,
+    ) -> Result<(), String> {
+        if provider_id.trim().is_empty() {
+            return Ok(());
+        }
+        if let Some(old) = self.provider_api_keys.get(provider_id) {
+            cleanup_stored_secret(old);
+        }
+        if api_key.trim().is_empty() {
+            self.provider_api_keys.remove(provider_id);
+        } else {
+            self.provider_api_keys.insert(
+                provider_id.to_string(),
+                encrypt_secret(api_key.trim())?,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn remove_provider_api_key(&mut self, provider_id: &str) {
+        if let Some(old) = self.provider_api_keys.remove(provider_id) {
+            cleanup_stored_secret(&old);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -399,6 +439,45 @@ mod tests {
         assert!(!store.profiles.contains_key("profile-1"));
         store.store_api_key("").unwrap();
         assert!(store.api_key().unwrap().is_none());
+    }
+
+    #[test]
+    fn provider_api_keys_are_isolated_and_roundtrip() {
+        let mut store = SecretStore::default();
+        store.store_provider_api_key("deepseek", "sk-deepseek").unwrap();
+        store.store_provider_api_key("glm", "sk-glm").unwrap();
+        assert_eq!(
+            store.provider_api_key("deepseek").unwrap().as_deref(),
+            Some("sk-deepseek")
+        );
+        assert_eq!(
+            store.provider_api_key("glm").unwrap().as_deref(),
+            Some("sk-glm")
+        );
+        // Writing one provider's key never touches another or the legacy slot.
+        store.store_provider_api_key("deepseek", "sk-deepseek-2").unwrap();
+        assert_eq!(
+            store.provider_api_key("glm").unwrap().as_deref(),
+            Some("sk-glm")
+        );
+        assert!(store.api_key().unwrap().is_none());
+        let json = serde_json::to_string(&store).unwrap();
+        assert!(!json.contains("sk-deepseek-2"));
+        assert!(!json.contains("sk-glm"));
+        let loaded: SecretStore = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            loaded.provider_api_key("deepseek").unwrap().as_deref(),
+            Some("sk-deepseek-2")
+        );
+        assert_eq!(
+            loaded.provider_api_key("glm").unwrap().as_deref(),
+            Some("sk-glm")
+        );
+        store.store_provider_api_key("deepseek", "").unwrap();
+        assert!(store.provider_api_key("deepseek").unwrap().is_none());
+        assert!(!store.provider_api_keys.contains_key("deepseek"));
+        store.remove_provider_api_key("glm");
+        assert!(store.provider_api_key("glm").unwrap().is_none());
     }
 
     #[test]

@@ -49,20 +49,31 @@ impl SkillScanReport {
     pub fn trust_key(&self, name: &str) -> String {
         format!("{name}:{}", self.sha256)
     }
+
+    /// Trust binding that includes the declared skill version when present.
+    pub fn trust_key_with_version(&self, name: &str, version: Option<&str>) -> String {
+        let ver = version
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("0");
+        format!("{name}:{ver}:{}", self.sha256)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillInfo {
     pub name: String,
     pub description: String,
+    /// Optional declared version from frontmatter (`version:`).
+    pub version: Option<String>,
     /// Menu folder shown in Skill Center. Built-ins are grouped by the
     /// curated map below; user skills can set `category:` in frontmatter or
     /// be placed in `<extra_skills_dir>/<category>/<skill>/SKILL.md`.
     pub category: String,
     pub dir: PathBuf,
     pub builtin: bool,
-    /// Full `SKILL.md` text. Bundled skills keep it in memory even when the
-    /// agent directory cannot be written (the agent prompt embeds it).
+    /// Full `SKILL.md` text. Loaded on demand via `/skill:<name>` or `read`
+    /// rather than always inlined into the system prompt.
     pub content: String,
     /// Static scan result. UI/Rust enforcement uses this to decide whether
     /// the skill may enter the model prompt; the model cannot override it.
@@ -76,6 +87,10 @@ impl SkillInfo {
 
     pub fn command(&self) -> String {
         format!("/skill:{}", self.name)
+    }
+
+    pub fn trust_key(&self) -> String {
+        self.safety.trust_key_with_version(&self.name, self.version.as_deref())
     }
 }
 
@@ -317,9 +332,11 @@ pub fn builtin_skills(target: &Path) -> Vec<SkillInfo> {
     let mut out = Vec::new();
     for (name, body) in BUILTIN_SKILLS {
         let (parsed_name, description, _) = parse_frontmatter(body);
+        let version = parse_frontmatter_version(body);
         out.push(SkillInfo {
             name: parsed_name.unwrap_or_else(|| (*name).to_string()),
             description,
+            version,
             category: builtin_category(name).to_string(),
             dir: target.join(name),
             builtin: true,
@@ -329,6 +346,27 @@ pub fn builtin_skills(target: &Path) -> Vec<SkillInfo> {
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
+}
+
+/// Extract an optional `version:` field from YAML-ish frontmatter.
+pub fn parse_frontmatter_version(content: &str) -> Option<String> {
+    let mut lines = content.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return None;
+    }
+    for line in lines {
+        let line = line.trim();
+        if line == "---" {
+            break;
+        }
+        if let Some(value) = line.strip_prefix("version:") {
+            let value = value.trim().trim_matches('"');
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Parse `name`, `description` and optional `category` from YAML-ish
@@ -409,6 +447,7 @@ pub fn scan_skills(dirs: &[PathBuf]) -> Vec<SkillInfo> {
                 continue;
             };
             let (name, description, frontmatter_category) = parse_frontmatter(&content);
+            let version = parse_frontmatter_version(&content);
             let Some(name) = name.filter(|n| !n.trim().is_empty()) else {
                 continue;
             };
@@ -419,6 +458,7 @@ pub fn scan_skills(dirs: &[PathBuf]) -> Vec<SkillInfo> {
             out.push(SkillInfo {
                 name,
                 description,
+                version,
                 category: frontmatter_category
                     .or(dir_category)
                     .unwrap_or_else(|| "未分类".to_string()),
