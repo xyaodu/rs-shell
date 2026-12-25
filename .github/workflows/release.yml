@@ -288,5 +288,5 @@ jobs:
             dist/*.dmg \
             dist/SHA256SUMS.txt \
             --title "rs-shell ${TAG_NAME} — Windows x64 (portable + cloud) + macOS Universal" \
-            --notes-file docs/release-notes-v1.3.2.md \
+            --notes-file docs/release-notes-v1.4.0.md \
             --latest
