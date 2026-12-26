@@ -6147,7 +6147,7 @@ impl App {
         let mut pending_close_others: Option<usize> = None;
         let mut pending_close_right: Option<usize> = None;
         let mut pending_close_all = false;
-        let mut pending_new = false;
+        let mut pending_connect: Option<String> = None;
         let mut pending_manager = false;
         let mut pending_split_toggle = false;
         let mut pending_toast: Option<String> = None;
@@ -6320,15 +6320,71 @@ impl App {
                                             }
                                         });
                                     });
-                                if widgets::icon_button(
+                                let picker_id = egui::Id::new("tab-strip-connection-picker");
+                                let plus = widgets::icon_button(
                                     ui,
                                     widgets::ButtonIcon::Plus,
-                                    i18n::tr("新建连接 (Ctrl+Shift+T)"),
-                                )
-                                .clicked()
-                                {
-                                    pending_new = true;
+                                    i18n::tr("从已配置的连接打开新标签"),
+                                );
+                                if plus.clicked() {
+                                    ui.memory_mut(|memory| memory.toggle_popup(picker_id));
                                 }
+                                let _ = egui::popup::popup_below_widget(
+                                    ui,
+                                    picker_id,
+                                    &plus,
+                                    egui::popup::PopupCloseBehavior::CloseOnClickOutside,
+                                    |ui| {
+                                        ui.set_min_width(300.0);
+                                        ui.set_max_width(360.0);
+                                        ui.label(
+                                            RichText::new(i18n::tr("选择已配置的连接"))
+                                                .size(10.5)
+                                                .color(theme::muted()),
+                                        );
+                                        ui.add_space(2.0);
+                                        if self.cfg.profiles.is_empty() {
+                                            ui.label(
+                                                RichText::new(i18n::tr(
+                                                    "还没有已配置的连接；请先在左侧「新建连接」中保存一个连接。",
+                                                ))
+                                                .size(11.0)
+                                                .color(theme::text_dim()),
+                                            );
+                                            return;
+                                        }
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("tab-connection-picker-list")
+                                            .max_height(300.0)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                for profile in &self.cfg.profiles {
+                                                    let meta = format!(
+                                                        "{}@{}:{}",
+                                                        profile.username, profile.host, profile.port
+                                                    );
+                                                    let row =
+                                                        calm_recent_row(ui, &profile.name, &meta, false);
+                                                    let hover = if profile.group.trim().is_empty() {
+                                                        i18n::tr("打开新标签并连接这个已保存的连接")
+                                                            .to_string()
+                                                    } else {
+                                                        format!(
+                                                            "{}\n{}{}",
+                                                            i18n::tr("打开新标签并连接这个已保存的连接"),
+                                                            i18n::tr("分组："),
+                                                            profile.group
+                                                        )
+                                                    };
+                                                    if row.on_hover_text(hover).clicked() {
+                                                        pending_connect = Some(profile.id.clone());
+                                                        ui.memory_mut(|memory| memory.close_popup());
+                                                    }
+                                                }
+                                            });
+                                    },
+                                );
                             });
                         },
                     );
@@ -6435,8 +6491,17 @@ impl App {
         if pending_split_toggle {
             self.toggle_split_view();
         }
-        if pending_new {
-            self.editor = Some(ProfileEditor::blank());
+        if let Some(profile_id) = pending_connect {
+            let profile = self
+                .cfg
+                .profiles
+                .iter()
+                .find(|profile| profile.id == profile_id)
+                .cloned();
+            match profile {
+                Some(profile) => self.duplicate_connection_tab(profile, false),
+                None => self.toast(i18n::tr("连接不存在")),
+            }
         }
         if let Some(message) = pending_toast {
             self.toast(message);
