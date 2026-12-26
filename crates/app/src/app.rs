@@ -16331,8 +16331,12 @@ impl App {
             }
             self.cfg.agent.connectors = connectors;
             self.save_config();
-            self.settings = None;
-            self.reset_settings_transients();
+            // Keep the settings window open after "Save & apply". Rebuild the
+            // draft from the saved config so trimmed values, generated
+            // connector ids and encrypted provider keys are reflected in the
+            // still-visible page, and clear stale test/fetch transients.
+            let section = self.settings_section;
+            self.open_settings_at(section);
             // Reinitialise the worker only when a worker-relevant setting
             // actually changed; a pure language/appearance save must not
             // interrupt a running agent or its pending approvals.
