@@ -4032,6 +4032,29 @@ fn artifact_link_rect(
     cover
 }
 
+/// Shared dark terminal-style surface for commands and code in the chat.
+fn paint_dark_code_body(ui: &mut Ui, content: &str, rounding: Rounding, font_size: f32) {
+    egui::Frame::none()
+        .fill(theme::terminal_bg())
+        .stroke(Stroke::new(
+            1.0_f32,
+            theme::alpha(theme::terminal_fg(), 24),
+        ))
+        .rounding(rounding)
+        .inner_margin(Margin::symmetric(9.0, 7.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(content)
+                        .font(theme::mono_font(font_size))
+                        .color(theme::terminal_fg()),
+                )
+                .wrap(),
+            );
+        });
+}
+
 fn draw_command_block(ui: &mut Ui, command: &str, risk: &Risk, actions: &mut Vec<AiAction>) {
     egui::Frame::none()
         .fill(theme::input_bg())
@@ -4062,11 +4085,19 @@ fn draw_command_block(ui: &mut Ui, command: &str, risk: &Risk, actions: &mut Vec
                             theme::alpha(color, 20),
                             theme::alpha(color, 90),
                         );
+                        let action_space = ui.available_width();
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::small_button(ui, i18n::tr("填入输入框"), Btn::Accent).clicked() {
+                            if widgets::small_button(ui, i18n::tr("复制"), Btn::Subtle).clicked() {
+                                actions.push(AiAction::Copy(command.to_string()));
+                            }
+                            if action_space >= 105.0
+                                && widgets::small_button(ui, i18n::tr("填入输入框"), Btn::Accent)
+                                    .clicked()
+                            {
                                 actions.push(AiAction::InsertCompose(command.to_string()));
                             }
-                            if widgets::small_button(ui, i18n::tr("加入自定义"), Btn::Outline)
+                            if action_space >= 190.0
+                                && widgets::small_button(ui, i18n::tr("加入自定义"), Btn::Outline)
                                 .on_hover_text(i18n::tr("把这个 Agent 命令保存到终端工具栏的「命令」菜单"))
                                 .clicked()
                             {
@@ -4075,20 +4106,17 @@ fn draw_command_block(ui: &mut Ui, command: &str, risk: &Risk, actions: &mut Vec
                         });
                     });
                 });
-            egui::Frame::none()
-                .fill(theme::input_bg())
-                .inner_margin(Margin::symmetric(9.0, 7.0))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(command)
-                                .font(theme::mono_font(11.5))
-                                .color(theme::accent_text()),
-                        )
-                        .wrap(),
-                    );
-                });
+            paint_dark_code_body(
+                ui,
+                command,
+                Rounding {
+                    nw: 0.0,
+                    ne: 0.0,
+                    sw: 7.0,
+                    se: 7.0,
+                },
+                11.5,
+            );
         });
     ui.add_space(5.0);
 }
@@ -4118,20 +4146,17 @@ fn draw_code_block(ui: &mut Ui, lang: &str, content: &str, actions: &mut Vec<AiA
                         });
                     });
                 });
-            egui::Frame::none()
-                .fill(theme::input_bg())
-                .inner_margin(Margin::symmetric(9.0, 7.0))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(truncate_chars(content, 4000))
-                                .font(theme::mono_font(11.5))
-                                .color(theme::accent_text()),
-                        )
-                        .wrap(),
-                    );
-                });
+            paint_dark_code_body(
+                ui,
+                &truncate_chars(content, 4000),
+                Rounding {
+                    nw: 0.0,
+                    ne: 0.0,
+                    sw: 7.0,
+                    se: 7.0,
+                },
+                11.5,
+            );
         });
     ui.add_space(5.0);
 }
@@ -4366,15 +4391,15 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
                 ui.set_width(ui.available_width());
                 let has_output = output.is_some();
                 if !arg_lines.is_empty() || has_output {
-                    if let Some(command) = args
+                    let command = args
                         .get("command")
                         .and_then(|value| value.as_str())
                         .or_else(|| {
                             (name == "terminal_type")
                                 .then(|| args.get("text").and_then(|v| v.as_str()))
                                 .flatten()
-                        })
-                    {
+                        });
+                    if let Some(command) = command {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(if name == "terminal_type" {
@@ -4398,7 +4423,19 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
                             });
                         });
                     }
+                    if let Some(command) = command {
+                        let display = if args.get("command").is_some() {
+                            format!("$ {command}")
+                        } else {
+                            command.to_string()
+                        };
+                        paint_dark_code_body(ui, &display, Rounding::same(6.0), 11.0);
+                        ui.add_space(3.0);
+                    }
                     for (index, line) in arg_lines.iter().enumerate() {
+                        if command.is_some() && index == 0 {
+                            continue;
+                        }
                         let color = if name == "terminal_execute" && index == 0 {
                             theme::text()
                         } else {
@@ -4968,6 +5005,43 @@ mod english_render_audit {
             collect_text(&clipped.shape, &mut texts);
         }
         texts
+    }
+
+    #[test]
+    fn shell_command_blocks_use_a_dark_code_surface_and_offer_copy() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, UiFont::System, TerminalFont::Consolas);
+        let mut actions = Vec::new();
+        let output = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(360.0);
+                draw_command_block(ui, "df -h", &Risk::Safe, &mut actions);
+            });
+        });
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|text| text.trim() == "复制"),
+            "shell command blocks need a copy action: {texts:?}"
+        );
+        fn has_fill(shape: &egui::Shape, color: Color32) -> bool {
+            match shape {
+                egui::Shape::Rect(rect) => rect.fill == color,
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().any(|shape| has_fill(shape, color))
+                }
+                _ => false,
+            }
+        }
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|shape| has_fill(&shape.shape, theme::terminal_bg())),
+            "shell command blocks should sit on the dark terminal code surface"
+        );
     }
 
     #[test]
