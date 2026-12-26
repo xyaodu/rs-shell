@@ -6322,7 +6322,11 @@ impl App {
                         Vec2::new(tabs_width, theme::control::TABSTRIP),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            ui.add_space(4.0);
+                            let tab_gap = ((theme::control::TABSTRIP
+                                - theme::control::TAB)
+                                * 0.5)
+                                .max(0.0);
+                            ui.add_space(tab_gap);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 if connection_manager_button(ui, manager_open).clicked() {
@@ -12040,8 +12044,8 @@ impl App {
             .frame(egui::Frame::none().fill(theme::bg()).inner_margin(Margin {
                 left: 12.0,
                 right: 12.0,
-                top: 8.0,
-                bottom: 10.0,
+                top: 4.0,
+                bottom: 8.0,
             }))
             .show(ctx, |ui| {
                 if self.tabs.is_empty() {
@@ -12066,17 +12070,16 @@ impl App {
                                 _ => theme::faint(),
                             }
                         };
-                        ui.add_space(1.0);
                         ui.horizontal(|ui| {
                             ui.allocate_ui_with_layout(
-                                Vec2::new((ui.available_width() - 170.0).max(160.0), 32.0),
+                                Vec2::new((ui.available_width() - 170.0).max(160.0), 28.0),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     let _ = widgets::dot(ui, state_color, 2.0);
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(title)
-                                                .font(theme::heading_font(14.0))
+                                                .font(theme::heading_font(13.0))
                                                 .color(theme::text()),
                                         )
                                         .truncate(),
@@ -12084,7 +12087,7 @@ impl App {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(endpoint)
-                                                .font(theme::mono_font(9.8))
+                                                .font(theme::mono_font(9.4))
                                                 .color(theme::muted()),
                                         )
                                         .truncate(),
@@ -12097,7 +12100,7 @@ impl App {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(cwd)
-                                                .font(theme::mono_font(9.8))
+                                                .font(theme::mono_font(9.4))
                                                 .color(theme::muted()),
                                         )
                                         .truncate(),
@@ -12119,7 +12122,7 @@ impl App {
                                 }
                             });
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(2.0);
                     }
                 }
                 if self.split_view
@@ -23217,7 +23220,9 @@ fn paint_tab(ui: &mut Ui, tab: &Tab, active: bool) -> egui::Response {
             .size()
             .x
     });
-    let width = (name_width + 50.0).clamp(154.0, 240.0);
+    // Single-line compact tab: taller two-line tabs pushed the terminal
+    // content down. The full cwd / state stays available in the tooltip.
+    let width = (name_width + 40.0).clamp(112.0, 220.0);
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(width, theme::control::TAB),
         Sense::click(),
@@ -23243,74 +23248,47 @@ fn paint_tab(ui: &mut Ui, tab: &Tab, active: bool) -> egui::Response {
         ui.painter()
             .rect_filled(rect, rounding, theme::hover_bg());
     }
-    let state_color = match tab.state {
-        ConnState::Ready => theme::ok(),
-        ConnState::Connecting => theme::warn(),
-        ConnState::Closed => theme::faint(),
-        ConnState::Failed => theme::danger(),
+    let state_color = if tab.exit_status.is_some_and(|code| code != 0) {
+        theme::danger()
+    } else if tab.unread_output {
+        theme::accent()
+    } else {
+        match tab.state {
+            ConnState::Ready => theme::ok(),
+            ConnState::Connecting => theme::warn(),
+            ConnState::Closed => theme::faint(),
+            ConnState::Failed => theme::danger(),
+        }
     };
-    let dot_center = Pos2::new(rect.left() + 11.0, rect.top() + 13.0);
-    crate::ui::components::paint_status_dot(ui.painter(), dot_center, state_color, 2.3);
-    let name_left = rect.left() + 20.0;
-    let close_left = rect.right() - 23.0;
+    let dot_center = Pos2::new(rect.left() + 10.0, rect.center().y);
+    crate::ui::components::paint_status_dot(ui.painter(), dot_center, state_color, 2.1);
+    let name_left = rect.left() + 18.0;
+    let close_center = Pos2::new(rect.right() - 13.0, rect.center().y);
     let name_clip = Rect::from_min_max(
         Pos2::new(name_left, rect.top() + 1.0),
-        Pos2::new((close_left - 2.0).max(name_left), rect.top() + 23.0),
+        Pos2::new(
+            (close_center.x - 10.0).max(name_left),
+            rect.bottom() - 1.0,
+        ),
     );
     ui.painter().with_clip_rect(name_clip).text(
-        Pos2::new(name_left, rect.top() + 12.0),
+        Pos2::new(name_left, rect.center().y),
         Align2::LEFT_CENTER,
         &tab.title,
         font_name,
         if active { theme::text() } else { theme::text_dim() },
     );
-    let cwd = if tab.sftp_only {
-        i18n::tr("SFTP 文件").to_string()
-    } else {
-        tab.cwd_hint
-            .as_deref()
-            .map(|cwd| truncate_chars(cwd, 28))
-            .unwrap_or_else(|| "—".to_string())
-    };
-    let meta_clip = Rect::from_min_max(
-        Pos2::new(name_left, rect.top() + 19.0),
-        Pos2::new(rect.right() - 8.0, rect.bottom()),
-    );
-    ui.painter().with_clip_rect(meta_clip).text(
-        Pos2::new(name_left, rect.top() + 28.0),
-        Align2::LEFT_CENTER,
-        cwd,
-        theme::mono_font(9.5),
-        if active { theme::muted() } else { theme::faint() },
-    );
-    let (right_text, right_color) = if let Some(code) = tab.exit_status.filter(|code| *code != 0) {
-        (format!("退出 {code}"), theme::danger())
-    } else if tab.unread_output {
-        (i18n::tr("未读").to_string(), theme::accent_text())
-    } else {
-        match tab.state {
-            ConnState::Failed => (i18n::tr("连接失败").to_string(), theme::danger()),
-            ConnState::Connecting => (i18n::tr("连接中").to_string(), theme::warn()),
-            ConnState::Closed => (i18n::tr("已断开").to_string(), theme::muted()),
-            ConnState::Ready => (String::new(), theme::muted()),
-        }
-    };
-    if !right_text.is_empty() {
-        ui.painter().text(
-            Pos2::new(rect.right() - 30.0, rect.top() + 28.0),
-            Align2::RIGHT_CENTER,
-            right_text,
-            theme::body_font(9.6),
-            right_color,
-        );
-    }
     let pointer_near_close = ui
         .ctx()
         .pointer_interact_pos()
-        .map(|pos| pos.x >= close_left && pos.y >= rect.top() && pos.y <= rect.bottom())
+        .map(|pos| {
+            pos.x >= close_center.x - 9.0
+                && pos.y >= rect.top()
+                && pos.y <= rect.bottom()
+        })
         .unwrap_or(false);
     ui.painter().text(
-        Pos2::new(rect.right() - 12.0, rect.top() + 13.0),
+        close_center,
         Align2::CENTER_CENTER,
         "×",
         FontId::proportional(10.0),
@@ -23338,7 +23316,7 @@ fn paint_tab(ui: &mut Ui, tab: &Tab, active: bool) -> egui::Response {
             &tab.title,
         )
     });
-    let tooltip = format!(
+    let mut tooltip = format!(
         "{}\n{} · {}\n{}\n{}",
         tab.title,
         tab.host,
@@ -23350,6 +23328,20 @@ fn paint_tab(ui: &mut Ui, tab: &Tab, active: bool) -> egui::Response {
         },
         tab.status,
     );
+    if let Some(code) = tab.exit_status.filter(|code| *code != 0) {
+        tooltip.push_str(&if ui_en() {
+            format!("\nExit {code}")
+        } else {
+            format!("\n退出 {code}")
+        });
+    }
+    if tab.unread_output {
+        tooltip.push_str(if ui_en() {
+            "\nUnread output"
+        } else {
+            "\n未读输出"
+        });
+    }
     let response = response.on_hover_text(tooltip);
     if hovered {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -23471,7 +23463,7 @@ fn terminal_bar(
             sw: 0.0,
             se: 0.0,
         })
-        .inner_margin(Margin::symmetric(16.0, 0.0))
+        .inner_margin(Margin::symmetric(12.0, 0.0))
         .show(ui, |ui| {
             let inner_width = ui.available_width();
             ui.allocate_ui_with_layout(
@@ -23488,21 +23480,21 @@ fn terminal_bar(
                         }
                     };
                     let (glyph_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
                     ui.painter().rect_filled(
                         glyph_rect,
-                        Rounding::same(7.0),
+                        Rounding::same(6.0),
                         theme::alpha(
                             theme::accent(),
                             if theme::is_light() { 16 } else { 26 },
                         ),
                     );
                     calm_nav_icon(ui.painter(), glyph_rect.center(), 0, theme::accent_text());
-                    ui.add_space(3.0);
+                    ui.add_space(2.0);
                     widgets::dot(ui, state_color, 2.1);
                     ui.label(
                         RichText::new(format!("bash · {endpoint}"))
-                            .font(theme::mono_font(10.6))
+                            .font(theme::mono_font(10.2))
                             .color(theme::text_dim()),
                     );
                     if inner_width > 720.0 {
@@ -24614,6 +24606,68 @@ mod server_info_tests {
         assert!(
             connector_allows_skill(&[], "unbound-skill"),
             "without connectors the existing all-allowed-skills behavior stays"
+        );
+    }
+
+    #[test]
+    fn terminal_tab_is_compact_single_line_and_keeps_details_in_tooltip() {
+        use eframe::egui::{self, RawInput};
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(
+            &ctx,
+            config::UiFont::System,
+            config::TerminalFont::Consolas,
+        );
+        let mut tab = Tab::new(
+            1,
+            "linux-data".into(),
+            None,
+            "linux-data".into(),
+            "dev@127.0.0.1:2225".into(),
+            80,
+            24,
+            1000,
+            false,
+            false,
+        );
+        tab.state = ConnState::Ready;
+        tab.cwd_hint = Some("/srv/app".into());
+        let mut tab_rect = egui::Rect::NOTHING;
+        let output = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none())
+                .show(ctx, |ui| {
+                    tab_rect = paint_tab(ui, &tab, true).rect;
+                });
+        });
+        fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_string()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_text(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        assert_eq!(
+            tab_rect.height(),
+            theme::control::TAB,
+            "tab should use the compact single-line height"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("linux-data")),
+            "tab title must stay visible: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text.contains("/srv/app") || text.trim() == "—"),
+            "the old second cwd line must not add height to the tab: {texts:?}"
         );
     }
 }
