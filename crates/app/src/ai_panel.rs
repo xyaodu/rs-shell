@@ -124,6 +124,18 @@ pub struct TerminalTargetChoice {
     pub available: bool,
 }
 
+/// One item in the AI header's connector picker. A connector contributes its
+/// bound skills and, when configured, a local stdio MCP server.
+#[derive(Clone)]
+pub struct ConnectorChoice {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub skills: Vec<String>,
+    pub has_mcp: bool,
+    pub selected: bool,
+}
+
 /// One provider group shown in the chat model picker.
 #[derive(Clone, Default)]
 pub struct ModelProviderGroup {
@@ -168,6 +180,7 @@ pub enum AiAction {
     SetDirectoryPermission(DirectoryPermission),
     SetTerminalPermission(TerminalPermission),
     SetTerminalTargets(Vec<String>),
+    SetConnectors(Vec<String>),
     ContinueReadonlyReview,
     SelectModel(String),
     /// Pick a model from a specific saved provider (switches provider + model).
@@ -329,6 +342,7 @@ pub struct AiPanel {
     /// that open the artifact preview.
     pub artifact_names: Vec<String>,
     pub terminal_targets: Vec<TerminalTargetChoice>,
+    pub connector_choices: Vec<ConnectorChoice>,
     pub deepseek: bool,
     pub deepseek_thinking: ReasoningEffort,
     composer_menu: Option<ComposerMenu>,
@@ -380,6 +394,7 @@ impl Default for AiPanel {
             active_provider_id: String::new(),
             artifact_names: Vec::new(),
             terminal_targets: Vec::new(),
+            connector_choices: Vec::new(),
             deepseek: false,
         deepseek_thinking: ReasoningEffort::High,
             composer_menu: None,
@@ -862,6 +877,13 @@ impl AiPanel {
             selected.iter().map(|choice| choice.term_id.clone()).collect();
         let mut changed = false;
         let locked = self.busy;
+        let connectors = self.connector_choices.clone();
+        let mut connector_ids: Vec<String> = connectors
+            .iter()
+            .filter(|choice| choice.selected)
+            .map(|choice| choice.id.clone())
+            .collect();
+        let mut connectors_changed = false;
 
         // Whole drawer floats as one rounded paper card with a gentle border.
         // Subtract the 2px stroke (1px left + 1px right) so the card never
@@ -1019,6 +1041,15 @@ impl AiPanel {
                     if changed {
                         actions.push(AiAction::SetTerminalTargets(selected_ids.clone()));
                     }
+                    ui.menu_button(RichText::new(connector_menu_label()).size(11.2), |ui| {
+                        if connector_menu_contents(ui, &connectors, &mut connector_ids, locked) {
+                            connectors_changed = true;
+                        }
+                    })
+                    .response
+                    .on_hover_text(i18n::tr(
+                        "选择本对话启用的连接器（MCP + Skill）；只启用勾选连接器绑定的能力",
+                    ));
                     if !compact_actions {
                         if widgets::small_button(ui, i18n::tr("引用对话…"), Btn::Ghost)
                             .on_hover_text(
@@ -1110,6 +1141,9 @@ impl AiPanel {
                     })
                     .response
                     .on_hover_text(i18n::tr("对话 ID · 归档 · 复制"));
+                    if connectors_changed {
+                        actions.push(AiAction::SetConnectors(connector_ids.clone()));
+                    }
                 });
                 ui.add_space(5.0);
             });
@@ -4618,6 +4652,101 @@ fn target_terminal_hover_in(lang: UiLanguage, selected: &[TerminalTargetChoice])
     }
 }
 
+fn connector_menu_label() -> String {
+    i18n::tr("连接器").to_string()
+}
+
+fn connector_menu_contents(
+    ui: &mut Ui,
+    connectors: &[ConnectorChoice],
+    selected_ids: &mut Vec<String>,
+    locked: bool,
+) -> bool {
+    ui.set_min_width(320.0);
+    let title = ui.label(
+        RichText::new(i18n::tr("连接器"))
+            .font(theme::heading_font(12.5))
+            .color(theme::text()),
+    );
+    let _ = title.on_hover_text(i18n::tr(
+        "连接器决定当前对话可用的 Skill 与 MCP 工具。切换连接器会重启 Agent 内核并保留可见历史。",
+    ));
+    ui.label(
+        RichText::new(i18n::tr("MCP + Skill · 仅启用勾选连接器绑定的能力"))
+            .size(9.6)
+            .color(theme::faint()),
+    );
+    if locked {
+        ui.label(
+            RichText::new(i18n::tr("本轮运行中，连接器已锁定"))
+                .size(9.6)
+                .color(theme::warn()),
+        );
+    }
+    if connectors.is_empty() {
+        ui.label(
+            RichText::new(i18n::tr("尚未配置连接器，请到「设置 → 连接器」添加。"))
+                .size(10.0)
+                .color(theme::faint()),
+        );
+        return false;
+    }
+    let mut changed = false;
+    if !locked
+        && widgets::small_button(ui, i18n::tr("清空"), Btn::Ghost).clicked()
+        && !selected_ids.is_empty()
+    {
+        selected_ids.clear();
+        changed = true;
+    }
+    let list_height = (ui.ctx().screen_rect().height() - 180.0).clamp(120.0, 360.0);
+    egui::ScrollArea::vertical()
+        .id_salt("ai-connector-picker-list")
+        .max_height(list_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for choice in connectors {
+                let mut on = selected_ids.contains(&choice.id);
+                let capability = match (choice.skills.is_empty(), choice.has_mcp) {
+                    (false, true) => format!("{} Skill · MCP", choice.skills.len()),
+                    (false, false) => format!("{} Skill", choice.skills.len()),
+                    (true, true) => i18n::tr("仅 MCP").to_string(),
+                    (true, false) => i18n::tr("未绑定技能或 MCP").to_string(),
+                };
+                let text = format!("{} · {}", choice.name, capability);
+                let mut response = ui.add_enabled(
+                    !locked,
+                    egui::Checkbox::new(&mut on, RichText::new(text).size(11.2)),
+                );
+                let mut tooltip = choice.description.trim().to_string();
+                if !choice.skills.is_empty() {
+                    if !tooltip.is_empty() {
+                        tooltip.push('\n');
+                    }
+                    tooltip.push_str(&format!(
+                        "{}: {}",
+                        i18n::tr("技能"),
+                        choice.skills.join(", ")
+                    ));
+                }
+                if !tooltip.is_empty() {
+                    response = response.on_hover_text(tooltip);
+                }
+                if response.changed() {
+                    if on {
+                        if !selected_ids.contains(&choice.id) {
+                            selected_ids.push(choice.id.clone());
+                        }
+                    } else {
+                        selected_ids.retain(|id| id != &choice.id);
+                    }
+                    changed = true;
+                }
+            }
+        });
+    changed
+}
+
 fn referenced_selections(count: usize) -> String {
     referenced_selections_in(i18n::language(), count)
 }
@@ -5042,6 +5171,93 @@ mod english_render_audit {
                 .any(|shape| has_fill(&shape.shape, theme::terminal_bg())),
             "shell command blocks should sit on the dark terminal code surface"
         );
+    }
+
+    #[test]
+    fn connector_picker_lists_mcp_skills_and_toggles_a_choice() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, UiFont::System, TerminalFont::Consolas);
+        let choices = vec![
+            ConnectorChoice {
+                id: "files".into(),
+                name: "Files".into(),
+                description: "Read local files".into(),
+                skills: vec!["logs".into(), "release".into()],
+                has_mcp: true,
+                selected: false,
+            },
+            ConnectorChoice {
+                id: "empty".into(),
+                name: "Docs".into(),
+                description: "Description only".into(),
+                skills: Vec::new(),
+                has_mcp: false,
+                selected: false,
+            },
+        ];
+        let mut selected_ids: Vec<String> = Vec::new();
+        let mut frame = 0usize;
+        let mut paint = |events: Vec<egui::Event>| -> (Vec<String>, bool, Option<Pos2>) {
+            let mut input = RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0)));
+            input.time = Some(frame as f64 / 60.0);
+            input.events = events;
+            let mut changed = false;
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none())
+                    .show(ctx, |ui| {
+                        ui.set_width(360.0);
+                        changed =
+                            connector_menu_contents(ui, &choices, &mut selected_ids, false);
+                    });
+            });
+            let mut texts = Vec::new();
+            let mut hit = None;
+            for clipped in &output.shapes {
+                collect_text(&clipped.shape, &mut texts);
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    if text.galley.text().contains("Files ·") {
+                        hit = Some(text.pos + text.galley.size() / 2.0);
+                    }
+                }
+            }
+            frame += 1;
+            (texts, changed, hit)
+        };
+        let (texts, _, hit) = paint(vec![]);
+        assert!(
+            texts.iter().any(|text| text.contains("Files · 2 Skill · MCP")),
+            "connector rows should show bound skills and MCP: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Docs · 未绑定技能或 MCP")),
+            "empty connectors need an explicit empty-capability label: {texts:?}"
+        );
+        let pos = hit.expect("the Files connector row should be painted");
+        paint(vec![egui::Event::PointerMoved(pos)]);
+        paint(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (_, changed, _) = paint(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert!(changed, "clicking a connector checkbox should report a change");
+        assert_eq!(selected_ids, vec!["files".to_string()]);
     }
 
     #[test]

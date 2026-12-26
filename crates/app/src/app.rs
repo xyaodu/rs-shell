@@ -1,6 +1,7 @@
 use crate::ai_panel::{
-    AgentItem, AgentStatus, AiAction, AiPanel, AiReference, ModelProviderGroup, SelectionPopup,
-    TerminalPermission, TerminalTargetChoice, ToolApproval, CONTEXT_WINDOW_PRESETS,
+    AgentItem, AgentStatus, AiAction, AiPanel, AiReference, ConnectorChoice, ModelProviderGroup,
+    SelectionPopup, TerminalPermission, TerminalTargetChoice, ToolApproval,
+    CONTEXT_WINDOW_PRESETS,
 };
 use crate::approval_log;
 use crate::approval_log::{ApprovalRecordKind, ApprovalStatus};
@@ -428,6 +429,10 @@ struct SessionRecord {
     /// are never persisted/re-attached across app restarts.
     #[serde(skip)]
     terminal_targets: Vec<TerminalTarget>,
+    /// Connector ids explicitly chosen for this conversation. Persisted so
+    /// reopening the conversation restores its skill/MCP scope.
+    #[serde(default)]
+    connectors: Vec<String>,
     /// Artifact file names produced by this conversation. The files live under
     /// `work_dir/artifacts`; this list scopes a shared directory to the
     /// conversation that produced each document.
@@ -468,6 +473,7 @@ impl SessionRecord {
             items: Vec::new(),
             archived: false,
             terminal_targets: Vec::new(),
+            connectors: Vec::new(),
             artifact_names: Vec::new(),
             context_start: 0,
         }
@@ -1148,6 +1154,7 @@ fn select_all_fetched_models(ai: &mut AiSettings, models: &[String]) {
 enum SettingsSection {
     Model,
     Agent,
+    Connectors,
     Appearance,
     Background,
     Layout,
@@ -1156,9 +1163,10 @@ enum SettingsSection {
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 7] = [
+    const ALL: [SettingsSection; 8] = [
         SettingsSection::Model,
         SettingsSection::Agent,
+        SettingsSection::Connectors,
         SettingsSection::Appearance,
         SettingsSection::Background,
         SettingsSection::Layout,
@@ -1170,6 +1178,7 @@ impl SettingsSection {
         i18n::tr(match self {
             SettingsSection::Model => "模型与上下文",
             SettingsSection::Agent => "Agent 与技能",
+            SettingsSection::Connectors => "连接器",
             SettingsSection::Appearance => "外观与字体",
             SettingsSection::Background => "背景图",
             SettingsSection::Layout => "窗口与布局",
@@ -1203,6 +1212,8 @@ struct SettingsDraft {
     extra_prompt: String,
     exit_code_sentinel: bool,
     allow_knowledge_search: bool,
+    /// Unsaved connector edits; applied only when the settings are saved.
+    connectors: Vec<config::Connector>,
 }
 
 impl SettingsDraft {
@@ -1239,6 +1250,7 @@ impl SettingsDraft {
             extra_prompt: cfg.agent.extra_prompt.clone(),
             exit_code_sentinel: cfg.agent.exit_code_sentinel,
             allow_knowledge_search: cfg.agent.allow_knowledge_search,
+            connectors: cfg.agent.connectors.clone(),
         }
     }
 }
@@ -1360,6 +1372,16 @@ fn filter_hidden_skills(
 ) -> Vec<skills::SkillInfo> {
     skills.retain(|skill| !hidden.contains(&skill.name));
     skills
+}
+
+/// A conversation with no connectors keeps all globally allowed skills. Once
+/// one or more connectors are selected, only skills bound to those connectors
+/// may enter the Agent prompt.
+fn connector_allows_skill(connectors: &[config::Connector], skill_name: &str) -> bool {
+    connectors.is_empty()
+        || connectors
+            .iter()
+            .any(|connector| connector.skills.iter().any(|name| name == skill_name))
 }
 
 /// Drop every trust tombstone for a skill. Keys are `name:sha256`; the name is
@@ -2846,10 +2868,61 @@ impl App {
                 }
             }
         }
+        let connector_selection = self.selected_connectors();
         let allowed_skills: Vec<skills::SkillInfo> = all_skills
             .iter()
             .filter(|skill| self.skill_is_allowed(skill))
+            .filter(|skill| connector_allows_skill(&connector_selection, &skill.name))
             .cloned()
+            .collect();
+        let allowed_skill_names: HashSet<&str> = allowed_skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect();
+        let mut connector_prompt = String::new();
+        if !connector_selection.is_empty() {
+            connector_prompt.push_str("## 当前对话启用的连接器\n");
+            for connector in &connector_selection {
+                connector_prompt.push_str(&format!("\n### {}\n", connector.name));
+                if !connector.description.trim().is_empty() {
+                    connector_prompt.push_str(connector.description.trim());
+                    connector_prompt.push('\n');
+                }
+                let bound_skills: Vec<&str> = connector
+                    .skills
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|name| allowed_skill_names.contains(name))
+                    .collect();
+                if !bound_skills.is_empty() {
+                    connector_prompt.push_str(&format!(
+                        "绑定技能：{}\n",
+                        bound_skills.join("、")
+                    ));
+                }
+                if !connector.mcp_command.trim().is_empty() {
+                    connector_prompt.push_str("该连接器的 MCP 服务器工具已附加到本会话。\n");
+                }
+            }
+            connector_prompt.push_str(
+                "\n只使用以上连接器绑定的技能与 MCP 工具；未列出的技能和连接器在本轮不可用。\n",
+            );
+        }
+        let extra_prompt = if connector_prompt.is_empty() {
+            self.cfg.agent.extra_prompt.clone()
+        } else if self.cfg.agent.extra_prompt.trim().is_empty() {
+            connector_prompt
+        } else {
+            format!(
+                "{}\n\n{}",
+                self.cfg.agent.extra_prompt.trim(),
+                connector_prompt
+            )
+        };
+        let mcp_servers: Vec<(String, String)> = connector_selection
+            .iter()
+            .filter(|connector| !connector.mcp_command.trim().is_empty())
+            .map(|connector| (connector.name.clone(), connector.mcp_command.trim().to_string()))
             .collect();
         self.ai.skills = all_skills;
         self.ai.model = self.cfg.ai.model.clone();
@@ -2875,12 +2948,14 @@ impl App {
             context_window: self.cfg.ai.context_window.max(1024) as usize,
             directory_write: self.cfg.agent.directory_permission.is_workspace_write(),
             directory_full_access: self.cfg.agent.directory_permission.is_full_access(),
-            extra_prompt: self.cfg.agent.extra_prompt.clone(),
+            extra_prompt,
             deepseek_thinking: self.cfg.ai.deepseek_thinking,
             work_dir: self.active_work_dir(),
             skills: allowed_skills,
             extra_skills_dir: self.extra_skills_dir(),
             allow_knowledge_search: self.cfg.agent.allow_knowledge_search,
+            mcp_servers,
+            mcp_tools: Vec::new(),
             trajectory_path: Some(
                 self.config_path
                     .with_file_name("traces")
@@ -3293,6 +3368,58 @@ impl App {
             });
         }
         choices
+    }
+
+    fn selected_connector_ids(&self) -> Vec<String> {
+        let Some(session) = self
+            .sessions
+            .iter()
+            .find(|session| session.id == self.active_session)
+        else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        for id in &session.connectors {
+            if !ids.contains(id)
+                && self
+                    .cfg
+                    .agent
+                    .connectors
+                    .iter()
+                    .any(|connector| &connector.id == id)
+            {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    }
+
+    fn selected_connectors(&self) -> Vec<config::Connector> {
+        let selected = self.selected_connector_ids();
+        self.cfg
+            .agent
+            .connectors
+            .iter()
+            .filter(|connector| selected.contains(&connector.id))
+            .cloned()
+            .collect()
+    }
+
+    fn connector_choices(&self) -> Vec<ConnectorChoice> {
+        let selected = self.selected_connector_ids();
+        self.cfg
+            .agent
+            .connectors
+            .iter()
+            .map(|connector| ConnectorChoice {
+                id: connector.id.clone(),
+                name: connector.name.clone(),
+                description: connector.description.clone(),
+                skills: connector.skills.clone(),
+                has_mcp: !connector.mcp_command.trim().is_empty(),
+                selected: selected.contains(&connector.id),
+            })
+            .collect()
     }
 
     /// Drop Agent target references whose terminal tab is gone. Targets for a
@@ -10004,6 +10131,7 @@ impl App {
             .collect();
         self.ai.active_provider_id = self.cfg.active_ai_provider.clone();
         self.ai.terminal_targets = self.terminal_target_choices();
+        self.ai.connector_choices = self.connector_choices();
         self.ai.artifact_names = self
             .artifacts
             .iter()
@@ -11322,6 +11450,8 @@ impl App {
                     skills: Vec::new(),
                     extra_skills_dir: None,
                     allow_knowledge_search: false,
+                    mcp_servers: Vec::new(),
+                    mcp_tools: Vec::new(),
                     trajectory_path: None,
                 };
                 let (tx, rx) = mpsc::channel();
@@ -11334,6 +11464,57 @@ impl App {
                     i18n::tr("正在自主只读复核…（只读重读当前回显与已保存记录；不运行新命令、不改配置、不改变审批）"),
                 );
                 self.toast(i18n::tr("已开始只读复核；待审批命令保持原状"));
+            }
+            AiAction::SetConnectors(ids) => {
+                if self.ai.busy
+                    || !self.pending_approvals.is_empty()
+                    || !self.pending_exec.is_empty()
+                {
+                    self.toast(i18n::tr(
+                        "Agent 正在运行或等待命令完成，连接器已锁定；请等待完成或停止后再修改",
+                    ));
+                } else if let Some(index) = self.active_session_index() {
+                    let mut new_ids = Vec::new();
+                    for id in ids {
+                        if !new_ids.contains(&id)
+                            && self
+                                .cfg
+                                .agent
+                                .connectors
+                                .iter()
+                                .any(|connector| connector.id == id)
+                        {
+                            new_ids.push(id);
+                        }
+                    }
+                    if new_ids != self.sessions[index].connectors {
+                        self.sessions[index].connectors = new_ids;
+                        let names: Vec<String> = self
+                            .selected_connectors()
+                            .iter()
+                            .map(|connector| connector.name.clone())
+                            .collect();
+                        self.restart_agent_keeping_chat();
+                        let notice = if names.is_empty() {
+                            i18n::tr("已取消连接器：恢复默认可用技能，MCP 工具已移除。")
+                                .to_string()
+                        } else if ui_en() {
+                            format!(
+                                "Connectors enabled for this conversation: {}. Only their bound skills and MCP tools are available.",
+                                names.join(", ")
+                            )
+                        } else {
+                            format!(
+                                "本对话已启用连接器：{}。仅这些连接器绑定的 Skill 与 MCP 工具可用。",
+                                names.join("、")
+                            )
+                        };
+                        self.ai.push_notice(notice);
+                        self.sync_active_session_items();
+                        self.save_sessions();
+                        self.toast(i18n::tr("连接器已更新"));
+                    }
+                }
             }
             AiAction::SetTerminalTargets(term_ids) => {
                 if self.ai.busy
@@ -15276,6 +15457,164 @@ impl App {
                             ui.add_space(8.0);
 
                             }
+                            if self.settings_section == SettingsSection::Connectors {
+                                widgets::section_header(
+                                    ui,
+                                    "连接器",
+                                    "MCP + Skill · 在对话中选择后启用",
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(i18n::tr(
+                                        "连接器把一组已确认的技能和一个本地 stdio MCP 服务器打包；在对话顶部选择后，Agent 只能使用这些技能，并可调用该服务器的 MCP 工具。",
+                                    ))
+                                    .size(10.5)
+                                    .color(theme::muted()),
+                                );
+                                ui.add_space(10.0);
+                                let available_skills: Vec<(String, String)> = self
+                                    .ai
+                                    .skills
+                                    .iter()
+                                    .filter(|skill| self.skill_is_allowed(skill))
+                                    .map(|skill| (skill.name.clone(), skill.description.clone()))
+                                    .collect();
+                                let mut remove_connector: Option<usize> = None;
+                                if draft.connectors.is_empty() {
+                                    ui.label(
+                                        RichText::new(i18n::tr(
+                                            "还没有连接器。点击下方按钮添加第一个连接器。",
+                                        ))
+                                        .size(11.0)
+                                        .color(theme::faint()),
+                                    );
+                                    ui.add_space(8.0);
+                                }
+                                for (index, connector) in draft.connectors.iter_mut().enumerate() {
+                                    egui::Frame::none()
+                                        .fill(theme::panel_alt())
+                                        .stroke(Stroke::new(1.0, theme::border()))
+                                        .rounding(Rounding::same(8.0))
+                                        .inner_margin(Margin::symmetric(12.0, 10.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!("#{:02}", index + 1))
+                                                        .font(theme::mono_font(10.5))
+                                                        .color(theme::faint()),
+                                                );
+                                                ui.label(
+                                                    RichText::new(i18n::tr("连接器"))
+                                                        .size(11.0)
+                                                        .color(theme::muted()),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if widgets::small_button(
+                                                            ui,
+                                                            i18n::tr("删除"),
+                                                            Btn::Ghost,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            remove_connector = Some(index);
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(5.0);
+                                            form_row(ui, "名称", label_width, |ui| {
+                                                widgets::text_input(
+                                                    ui,
+                                                    &mut connector.name,
+                                                    i18n::tr("例如：文件系统助手"),
+                                                    input_width,
+                                                    29.0,
+                                                    false,
+                                                );
+                                            });
+                                            form_row(ui, "说明", label_width, |ui| {
+                                                widgets::multiline_input(
+                                                    ui,
+                                                    &mut connector.description,
+                                                    i18n::tr("告诉 Agent 这个连接器负责什么、什么时候使用"),
+                                                    input_width,
+                                                    52.0,
+                                                );
+                                            });
+                                            form_row(ui, "绑定技能", label_width, |ui| {
+                                                if available_skills.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(i18n::tr(
+                                                            "没有可用技能；请先在技能中心导入并确认技能。",
+                                                        ))
+                                                        .size(10.5)
+                                                        .color(theme::faint()),
+                                                    );
+                                                } else {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        for (skill_name, description) in
+                                                            &available_skills
+                                                        {
+                                                            let mut bound = connector
+                                                                .skills
+                                                                .iter()
+                                                                .any(|name| name == skill_name);
+                                                            if ui
+                                                                .checkbox(&mut bound, skill_name)
+                                                                .on_hover_text(description)
+                                                                .changed()
+                                                            {
+                                                                if bound {
+                                                                    connector
+                                                                        .skills
+                                                                        .push(skill_name.clone());
+                                                                } else {
+                                                                    connector.skills.retain(
+                                                                        |name| name != skill_name,
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                            form_row(ui, "MCP 命令（stdio）", label_width, |ui| {
+                                                widgets::text_input(
+                                                    ui,
+                                                    &mut connector.mcp_command,
+                                                    i18n::tr("例如：npx -y @modelcontextprotocol/server-filesystem C:\\data（留空只用技能）"),
+                                                    input_width,
+                                                    29.0,
+                                                    false,
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(8.0);
+                                }
+                                if let Some(index) = remove_connector {
+                                    if index < draft.connectors.len() {
+                                        draft.connectors.remove(index);
+                                    }
+                                }
+                                if widgets::small_button(ui, i18n::tr("添加连接器"), Btn::Outline)
+                                    .clicked()
+                                {
+                                    draft
+                                        .connectors
+                                        .push(config::Connector::new(i18n::tr("新连接器")));
+                                }
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(i18n::tr(
+                                        "提示：MCP 命令在本机运行。只添加你信任的服务器；绑定技能仍受技能中心的风险门禁约束。",
+                                    ))
+                                    .size(10.0)
+                                    .color(theme::faint()),
+                                );
+                            }
                             if self.settings_section == SettingsSection::Appearance {
                             widgets::section_header(ui, "外观", "主题 · 字体 · 背景图");
                             ui.add_space(9.0);
@@ -15971,6 +16310,26 @@ impl App {
             self.cfg.agent.extra_prompt = draft.extra_prompt.trim().to_string();
             self.cfg.agent.exit_code_sentinel = draft.exit_code_sentinel;
             self.cfg.agent.allow_knowledge_search = draft.allow_knowledge_search;
+            let mut connectors = draft.connectors.clone();
+            for connector in &mut connectors {
+                connector.id = connector.id.trim().to_string();
+                if connector.id.is_empty() {
+                    connector.id = config::Connector::new_id();
+                }
+                connector.name = connector.name.trim().to_string();
+                connector.description = connector.description.trim().to_string();
+                connector.mcp_command = connector.mcp_command.trim().to_string();
+                connector.skills.retain(|name| !name.trim().is_empty());
+                connector.skills.dedup();
+            }
+            let valid_connector_ids: HashSet<String> =
+                connectors.iter().map(|connector| connector.id.clone()).collect();
+            for session in &mut self.sessions {
+                session
+                    .connectors
+                    .retain(|id| valid_connector_ids.contains(id));
+            }
+            self.cfg.agent.connectors = connectors;
             self.save_config();
             self.settings = None;
             self.reset_settings_transients();
@@ -24222,5 +24581,35 @@ mod server_info_tests {
         pending.start("c", "write_artifact", &json!({"name": "three.md"}));
         assert_eq!(pending.end("c", "write_artifact", true), None);
         assert_eq!(pending.end("missing", "write_artifact", false), None);
+    }
+
+    #[test]
+    fn connector_selection_scopes_skills_and_empty_selection_keeps_defaults() {
+        let connectors = vec![
+            config::Connector {
+                id: "files".into(),
+                name: "Files".into(),
+                skills: vec!["logs".into(), "release".into()],
+                mcp_command: "npx server-filesystem".into(),
+                ..Default::default()
+            },
+            config::Connector {
+                id: "deploy".into(),
+                name: "Deploy".into(),
+                skills: vec!["release".into(), "nginx".into()],
+                ..Default::default()
+            },
+        ];
+        assert!(connector_allows_skill(&connectors, "logs"));
+        assert!(connector_allows_skill(&connectors, "nginx"));
+        assert!(connector_allows_skill(&connectors, "release"));
+        assert!(
+            !connector_allows_skill(&connectors, "unbound-skill"),
+            "a selected connector set must not expose unrelated skills"
+        );
+        assert!(
+            connector_allows_skill(&[], "unbound-skill"),
+            "without connectors the existing all-allowed-skills behavior stays"
+        );
     }
 }

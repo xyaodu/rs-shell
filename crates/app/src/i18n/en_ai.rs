@@ -322,6 +322,15 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "全选屏幕" => "Select entire screen",
         "回到底部" => "Scroll to bottom",
 
+        // ---- Connectors (MCP + Skill) ----
+        "选择本对话启用的连接器（MCP + Skill）；只启用勾选连接器绑定的能力" => "Choose connectors for this chat (MCP + Skill); only their bound capabilities are enabled",
+        "连接器决定当前对话可用的 Skill 与 MCP 工具。切换连接器会重启 Agent 内核并保留可见历史。" => "Connectors decide which skills and MCP tools this conversation can use. Switching restarts the Agent engine while keeping the visible history.",
+        "MCP + Skill · 仅启用勾选连接器绑定的能力" => "MCP + Skill · only bound capabilities of checked connectors are enabled",
+        "本轮运行中，连接器已锁定" => "Connectors are locked while this turn is running",
+        "尚未配置连接器，请到「设置 → 连接器」添加。" => "No connectors configured yet. Add one in Settings → Connectors.",
+        "仅 MCP" => "MCP only",
+        "未绑定技能或 MCP" => "No bound skills or MCP",
+
         // ---- Shared widgets ----
         "隐藏内容" => "Hide content",
         "显示内容" => "Show content",

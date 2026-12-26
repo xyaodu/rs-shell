@@ -900,6 +900,11 @@ pub struct AgentSettings {
     /// after explicit user authorization.
     #[serde(default)]
     pub allow_knowledge_search: bool,
+    /// Named capability bundles. A connector combines local skills with an
+    /// optional local stdio MCP server command; selected connectors are
+    /// persisted per conversation and applied when the Agent starts.
+    #[serde(default)]
+    pub connectors: Vec<Connector>,
 }
 
 impl Default for AgentSettings {
@@ -913,6 +918,37 @@ impl Default for AgentSettings {
             terminal_full_access: false,
             exit_code_sentinel: false,
             allow_knowledge_search: false,
+            connectors: Vec::new(),
+        }
+    }
+}
+
+/// A user-defined connector: a set of confirmed skills plus an optional local
+/// stdio MCP server command (for example `npx -y <server-package> ...`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct Connector {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub mcp_command: String,
+}
+
+impl Connector {
+    pub fn new_id() -> String {
+        uuid::Uuid::new_v4().to_string()
+    }
+
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            id: Self::new_id(),
+            name: name.into(),
+            ..Self::default()
         }
     }
 }
@@ -1649,5 +1685,25 @@ mod tests {
             assert!(resolved.exists());
             assert_eq!(resolved, dir.join("rs-shell").join("config.json"));
         }
+    }
+
+    #[test]
+    fn connectors_roundtrip_and_old_configs_default_to_none() {
+        let legacy: AgentSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.connectors.is_empty());
+
+        let mut agent = AgentSettings::default();
+        agent.connectors.push(Connector {
+            id: "files".into(),
+            name: "文件系统".into(),
+            description: "读取工作区文件".into(),
+            skills: vec!["logs".into(), "release".into()],
+            mcp_command: "npx -y @modelcontextprotocol/server-filesystem C:\\data".into(),
+        });
+        let encoded = serde_json::to_string(&agent).unwrap();
+        let decoded: AgentSettings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.connectors, agent.connectors);
+        assert_eq!(decoded.connectors[0].skills, ["logs", "release"]);
+        assert_eq!(decoded.connectors[0].mcp_command, agent.connectors[0].mcp_command);
     }
 }
