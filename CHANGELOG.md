@@ -2,6 +2,31 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.4.1] - 2026-12-29
+
+### 新增
+
+- **连接器（MCP + Skill）与重写的配置体验**：
+  - 设置页新增「连接器」分组，并在对话头部提供连接器多选器（按会话持久化）；选中的连接器限定 Agent 可用的技能与 MCP 工具。
+  - 绑定技能改为支持搜索、`全选` / `清空` 与滚动列表的多选下拉框，避免技能增多时表单拥挤；支持不绑定技能、仅使用 MCP 工具（标签显示 `仅 MCP`）。
+  - MCP 配置改为大尺寸多行可滚动等宽输入框，同时支持三种格式：标准 `mcpServers` JSON（`url` / `serverUrl` / `httpUrl` + `headers`，以及 `command` + `args` + `env`）、远程 Streamable HTTP URL（`http://` / `https://`）、本地 `stdio` 启动命令；粘贴时统一规范化为 LF 换行，避免方框乱码。
+  - 新增 `粘贴`、`复制` 与异步 `测试连接` 按钮：执行 `initialize` → `notifications/initialized` → `tools/list`，显示耗时、服务端信息与发现的工具数，并可展开查看工具列表。
+  - MCP HTTP 客户端在独立工作线程与 `tokio` 运行时中运行，支持 `Mcp-Session-Id`、普通 JSON 与 `text/event-stream` SSE 响应；报错信息不回显 `headers` / `env` 敏感值。
+  - MCP 工具输出按不可信外部数据包裹后交回 Agent。
+- AI 回复中的命令以深色代码块展示并提供一键复制。
+
+### 界面与交互
+
+- 终端标签栏与顶部 chrome 进一步紧凑化。
+- 新标签 `+` 按钮改为直接弹出已保存连接列表，方便快速新建会话。
+- 设置页点击「保存并应用」后保持停留在当前设置页，不再强制关闭窗口；保留命令未变更连接器的 MCP 测试结果。
+
+### 修复
+
+- 修复 Windows 中文环境下 `cmd.exe /C` 启动 MCP 失败时 `stderr` 为 GBK/CP936 导致错误提示出现乱码的问题：改为缓存原始字节，非 UTF-8 时按系统默认代码页解码为 UTF-8，单行提示折叠换行、悬停显示完整内容。
+- Windows 下启动 MCP 子进程时设置 `CREATE_NO_WINDOW`，避免测试或调用时闪烁控制台窗口。
+- 修复在单行输入框粘贴多行 MCP JSON 时换行符显示为方框 `□` 的问题。
+
 ## [1.4.0] - 2026-12-25
 
 ### 新增
