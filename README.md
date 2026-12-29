@@ -8,7 +8,7 @@
 <p align="center"><b>纯 Rust 原生 SSH / SFTP 工作台 · 内嵌可审计 AI Agent</b></p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.4.0-blue.svg" alt="version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.4.1-blue.svg" alt="version"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2021-orange.svg?logo=rust" alt="Rust"></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="license"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2F%20macOS%20Universal-lightgrey.svg" alt="platform">
@@ -64,15 +64,14 @@ rs-shell 是一个从协议栈到界面都用 Rust 原生编写的桌面 SSH / S
 - 本地知识库（白名单目录、离线词法索引、行号引用），以及可分类的技能中心、最近任务、审批记录和产出预览。
 - 简体中文 / English 即时切换；浅色、深色主题；Windows x64 与 macOS Universal 双平台发布。
 
-## v1.4.0 重点更新
+## v1.4.1 重点更新
 
-- 多供应商模型设置与按供应商隔离的 API Key。
-- Agent 目标终端多选、运行中锁定；终端权限 / 目录权限菜单与可选退出码哨兵。
-- 上下文用量提示新增缓存命中率与上一轮输出速率；产出文件名支持鼠标与键盘打开预览。
-- 重新设计的分段控件、矢量图标按钮、焦点环与键盘操作；产出预览栏让出宽度，多栏布局更均衡。
-- 审批记录、更新下载与退出码处理更可靠；新增 CI 与 mock LLM 回归测试。
+- **连接器（MCP + Skill）**：重写设置页连接器编辑体验，绑定技能改为可搜索多选下拉框，支持不绑定技能的纯 MCP 模式。
+- **MCP 多格式客户端**：配置框改为大尺寸多行等宽编辑器，支持标准 `mcpServers` JSON（`url` + `headers` 或 `command` + `args` + `env`）、远程 Streamable HTTP URL 与本地 `stdio` 命令；新增 `粘贴`、`复制` 与异步 `测试连接` / 工具列表预览。
+- **终端与交互细节**：紧凑终端标签栏与顶部栏；`+` 新标签按钮直接选择已保存连接；AI 回复命令深色代码块支持复制；设置「保存并应用」后停留在当前页。
+- **Windows 稳定性**：修复 MCP `stderr` 中文 GBK 乱码与多行 JSON 方框问题，子进程隐藏控制台窗口。
 
-完整说明见 [v1.4.0 发版说明](docs/release-notes-v1.4.0.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+完整说明见 [v1.4.1 发版说明](docs/release-notes-v1.4.1.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 快速开始
 
@@ -119,5 +118,5 @@ cargo build --release -p rs-shell -j 1
 
 ## 文档与许可证
 
-- [更新日志](CHANGELOG.md) · [v1.4.0 发版说明](docs/release-notes-v1.4.0.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
+- [更新日志](CHANGELOG.md) · [v1.4.1 发版说明](docs/release-notes-v1.4.1.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
 - 许可证：[MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可，任选其一。

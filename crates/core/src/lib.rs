@@ -15,6 +15,7 @@ pub mod ai;
 pub mod analysis;
 pub mod config;
 pub mod knowledge;
+pub mod mcp;
 pub mod monitor;
 pub mod safety;
 pub mod sftp;
@@ -25,8 +26,8 @@ pub mod terminal;
 pub mod update;
 
 pub use config::{
-    AgentMode, AgentSettings, AiSettings, AppConfig, AuthMethod, ServerProfile, TunnelKind,
-    TunnelRule, UiSettings,
+    AgentMode, AgentSettings, AiSettings, AppConfig, AuthMethod, Connector, ServerProfile,
+    TunnelKind, TunnelRule, UiSettings,
 };
 pub use monitor::{format_bytes, format_rate, Metrics};
 pub use safety::{CommandProposal, InsertError, Risk};

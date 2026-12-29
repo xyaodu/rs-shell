@@ -354,10 +354,10 @@ pub mod control {
     pub const ICON: f32 = 28.0;
     pub const ROW: f32 = 32.0;
     pub const HOST_ROW: f32 = 44.0;
-    pub const TAB: f32 = 36.0;
-    pub const TABSTRIP: f32 = 44.0;
+    pub const TAB: f32 = 28.0;
+    pub const TABSTRIP: f32 = 34.0;
     pub const TOPBAR: f32 = 44.0;
-    pub const TERMINAL_HEADER: f32 = 40.0;
+    pub const TERMINAL_HEADER: f32 = 32.0;
     pub const STATUSBAR: f32 = 26.0;
     pub const LEFT_RAIL_DEFAULT: f32 = 264.0;
     pub const LEFT_RAIL_MIN: f32 = 224.0;
