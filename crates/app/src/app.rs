@@ -1188,6 +1188,41 @@ impl SettingsSection {
     }
 }
 
+struct McpTestState {
+    command: String,
+    testing: bool,
+    result: Option<Result<rs_shell_core::mcp::McpTestReport, String>>,
+    rx: Option<mpsc::Receiver<Result<rs_shell_core::mcp::McpTestReport, String>>>,
+    tools_expanded: bool,
+}
+
+fn connector_state_key(connector: &config::Connector, index: usize) -> String {
+    let trimmed = connector.id.trim();
+    if trimmed.is_empty() {
+        format!("idx-{index}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn connector_skills_summary(selected: &[String], has_available: bool) -> String {
+    if !has_available && selected.is_empty() {
+        return i18n::tr("无可用技能").to_string();
+    }
+    if selected.is_empty() {
+        return i18n::tr("选择技能（留空 = 不绑定技能）").to_string();
+    }
+    if selected.len() <= 2 {
+        return truncate_chars(&selected.join(", "), 42);
+    }
+    let head = truncate_chars(&selected[..2].join(", "), 28);
+    if ui_en() {
+        format!("{} skills · {}…", selected.len(), head)
+    } else {
+        format!("已选 {} 个技能 · {}…", selected.len(), head)
+    }
+}
+
 struct SettingsDraft {
     ai: AiSettings,
     /// Editable text buffer for the context budget. Keeping it separate from
@@ -1678,6 +1713,8 @@ pub struct App {
     settings_models_rx: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
     settings_models_identity: Option<SettingsRequestIdentity>,
     settings_test_identity: Option<SettingsRequestIdentity>,
+    connector_mcp_tests: BTreeMap<String, McpTestState>,
+    connector_skill_filters: BTreeMap<String, String>,
     command_manager: Option<CommandManagerDraft>,
     about: bool,
     help: bool,
@@ -2086,6 +2123,8 @@ impl App {
             settings_models_rx: None,
             settings_models_identity: None,
             settings_test_identity: None,
+            connector_mcp_tests: BTreeMap::new(),
+            connector_skill_filters: BTreeMap::new(),
             command_manager: None,
             about: false,
             help: false,
@@ -2602,6 +2641,8 @@ impl App {
     fn reset_settings_transients(&mut self) {
         self.reset_settings_test_result();
         self.reset_settings_models();
+        self.connector_mcp_tests.clear();
+        self.connector_skill_filters.clear();
     }
 
     fn open_tunnels(&mut self, profile_hint: Option<String>) {
@@ -2899,14 +2940,22 @@ impl App {
                         "绑定技能：{}\n",
                         bound_skills.join("、")
                     ));
+                } else if !connector.mcp_command.trim().is_empty() {
+                    connector_prompt.push_str("绑定技能：无（仅使用 MCP 工具）\n");
                 }
                 if !connector.mcp_command.trim().is_empty() {
                     connector_prompt.push_str("该连接器的 MCP 服务器工具已附加到本会话。\n");
                 }
             }
-            connector_prompt.push_str(
-                "\n只使用以上连接器绑定的技能与 MCP 工具；未列出的技能和连接器在本轮不可用。\n",
-            );
+            if allowed_skills.is_empty() {
+                connector_prompt.push_str(
+                    "\n当前连接器未绑定技能；仅使用以上连接器的 MCP 工具。\n",
+                );
+            } else {
+                connector_prompt.push_str(
+                    "\n只使用以上连接器绑定的技能与 MCP 工具；未列出的技能和连接器在本轮不可用。\n",
+                );
+            }
         }
         let extra_prompt = if connector_prompt.is_empty() {
             self.cfg.agent.extra_prompt.clone()
@@ -5541,6 +5590,43 @@ impl App {
             };
         }
 
+        let mut finished_mcp_keys = Vec::new();
+        for (key, state) in &self.connector_mcp_tests {
+            if let Some(rx) = &state.rx {
+                match rx.try_recv() {
+                    Ok(result) => finished_mcp_keys.push((key.clone(), Some(result))),
+                    Err(TryRecvError::Disconnected) => finished_mcp_keys.push((key.clone(), None)),
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
+        }
+        for (key, result) in finished_mcp_keys {
+            if let Some(state) = self.connector_mcp_tests.get_mut(&key) {
+                state.rx = None;
+                state.testing = false;
+                let current_cmd = self.settings.as_ref().and_then(|draft| {
+                    draft
+                        .connectors
+                        .iter()
+                        .enumerate()
+                        .find(|(idx, c)| connector_state_key(c, *idx) == key)
+                        .map(|(_, c)| c.mcp_command.trim().to_string())
+                });
+                let stale = current_cmd
+                    .as_deref()
+                    .map(|cmd| cmd != state.command)
+                    .unwrap_or(true);
+                state.result = if stale {
+                    None
+                } else {
+                    Some(match result {
+                        Some(result) => result,
+                        None => Err(i18n::tr("MCP 测试线程异常退出").into()),
+                    })
+                };
+            }
+        }
+
         let skill_import_result =
             match self.skill_import_rx.as_ref().map(|rx| rx.try_recv()) {
                 Some(Ok(result)) => Some(Some(result)),
@@ -5580,6 +5666,51 @@ impl App {
         self.settings_testing = true;
         self.settings_test_result = None;
         self.settings_test_identity = Some(SettingsRequestIdentity::from_draft(draft));
+    }
+
+    fn spawn_connector_mcp_test(&mut self, key: String, name: String, command: String) {
+        let trimmed = command.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let server_name = if name.trim().is_empty() {
+            i18n::tr("连接器").to_string()
+        } else {
+            name.trim().to_string()
+        };
+        let (tx, rx) = mpsc::channel();
+        let worker_cmd = trimmed.clone();
+        match std::thread::Builder::new()
+            .name("rs-shell-mcp-test".into())
+            .spawn(move || {
+                let result = rs_shell_core::mcp::test_connection(&server_name, &worker_cmd);
+                let _ = tx.send(result);
+            }) {
+            Ok(_) => {
+                self.connector_mcp_tests.insert(
+                    key,
+                    McpTestState {
+                        command: trimmed,
+                        testing: true,
+                        result: None,
+                        rx: Some(rx),
+                        tools_expanded: false,
+                    },
+                );
+            }
+            Err(error) => {
+                self.connector_mcp_tests.insert(
+                    key,
+                    McpTestState {
+                        command: trimmed,
+                        testing: false,
+                        result: Some(Err(format!("无法启动测试线程：{error}"))),
+                        rx: None,
+                        tools_expanded: false,
+                    },
+                );
+            }
+        }
     }
 
     fn spawn_settings_models(&mut self, draft: &SettingsDraft) {
@@ -15303,6 +15434,8 @@ impl App {
         let mut save = false;
         let mut test = false;
         let mut fetch_models = false;
+        let mut test_mcp: Option<(String, String, String)> = None;
+        let mut pending_toasts: Vec<String> = Vec::new();
         let before = SettingsRequestIdentity::from_draft(&draft);
         // Prototype inline settings view: 1140px page shell, 190px vertical
         // tab rail + 20px gutter, white panel on the right. The existing
@@ -15464,12 +15597,12 @@ impl App {
                                 widgets::section_header(
                                     ui,
                                     "连接器",
-                                    "MCP + Skill · 在对话中选择后启用",
+                                    "MCP + Skill · 客户端接入",
                                 );
                                 ui.add_space(6.0);
                                 ui.label(
                                     RichText::new(i18n::tr(
-                                        "连接器把一组已确认的技能和一个本地 stdio MCP 服务器打包；在对话顶部选择后，Agent 只能使用这些技能，并可调用该服务器的 MCP 工具。",
+                                        "连接器将已确认的技能与本地 stdio MCP 服务器组合。rs-shell 作为 MCP 客户端运行，直接粘贴启动命令即可接入；在对话顶部选择后生效。",
                                     ))
                                     .size(10.5)
                                     .color(theme::muted()),
@@ -15482,7 +15615,12 @@ impl App {
                                     .filter(|skill| self.skill_is_allowed(skill))
                                     .map(|skill| (skill.name.clone(), skill.description.clone()))
                                     .collect();
-                                let mut remove_connector: Option<usize> = None;
+                                let available_names: HashSet<&str> = available_skills
+                                    .iter()
+                                    .map(|(name, _)| name.as_str())
+                                    .collect();
+                                let mut remove_connector: Option<(usize, String)> = None;
+                                let mut any_mcp_testing = false;
                                 if draft.connectors.is_empty() {
                                     ui.label(
                                         RichText::new(i18n::tr(
@@ -15494,9 +15632,103 @@ impl App {
                                     ui.add_space(8.0);
                                 }
                                 for (index, connector) in draft.connectors.iter_mut().enumerate() {
+                                    let state_key = connector_state_key(connector, index);
+                                    let trimmed_cmd = connector.mcp_command.trim().to_string();
+                                    // Invalidate cached test results when the command changes.
+                                    if let Some(state) = self.connector_mcp_tests.get(&state_key) {
+                                        if state.command != trimmed_cmd {
+                                            self.connector_mcp_tests.remove(&state_key);
+                                        }
+                                    }
+                                    let mcp_testing = self
+                                        .connector_mcp_tests
+                                        .get(&state_key)
+                                        .is_some_and(|s| s.testing);
+                                    if mcp_testing {
+                                        any_mcp_testing = true;
+                                    }
+                                    let (mcp_pill_text, mcp_pill_fg, mcp_pill_bg, mcp_pill_border) =
+                                        if trimmed_cmd.is_empty() {
+                                            (
+                                                i18n::tr("仅技能").to_string(),
+                                                theme::muted(),
+                                                theme::input_bg(),
+                                                theme::soft(),
+                                            )
+                                        } else if mcp_testing {
+                                            (
+                                                i18n::tr("MCP 测试中").to_string(),
+                                                theme::warn(),
+                                                theme::alpha(theme::warn(), 24),
+                                                theme::alpha(theme::warn(), 70),
+                                            )
+                                        } else {
+                                            match self
+                                                .connector_mcp_tests
+                                                .get(&state_key)
+                                                .and_then(|s| s.result.as_ref())
+                                            {
+                                                Some(Ok(report)) => (
+                                                    if ui_en() {
+                                                        format!(
+                                                            "MCP OK · {} tools",
+                                                            report.tools.len()
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "MCP 正常 · {} 工具",
+                                                            report.tools.len()
+                                                        )
+                                                    },
+                                                    theme::ok(),
+                                                    theme::alpha(theme::ok(), 24),
+                                                    theme::alpha(theme::ok(), 70),
+                                                ),
+                                                Some(Err(_)) => (
+                                                    i18n::tr("MCP 异常").to_string(),
+                                                    theme::danger(),
+                                                    theme::alpha(theme::danger(), 24),
+                                                    theme::alpha(theme::danger(), 70),
+                                                ),
+                                                None => (
+                                                    i18n::tr("MCP 未测试").to_string(),
+                                                    theme::muted(),
+                                                    theme::input_bg(),
+                                                    theme::soft(),
+                                                ),
+                                            }
+                                        };
+                                    let bound_count = connector.skills.len();
+                                    let skill_pill_text = if bound_count == 0 {
+                                        if trimmed_cmd.is_empty() {
+                                            i18n::tr("未绑定技能").to_string()
+                                        } else {
+                                            i18n::tr("仅 MCP").to_string()
+                                        }
+                                    } else if ui_en() {
+                                        format!("{bound_count} skills")
+                                    } else {
+                                        format!("{bound_count} 个技能")
+                                    };
+                                    let (skill_pill_fg, skill_pill_bg, skill_pill_border) =
+                                        if bound_count == 0 {
+                                            (theme::muted(), theme::input_bg(), theme::soft())
+                                        } else {
+                                            (
+                                                theme::accent_text(),
+                                                theme::alpha(theme::accent(), 22),
+                                                theme::alpha(theme::accent(), 60),
+                                            )
+                                        };
+                                    let card_title = if connector.name.trim().is_empty() {
+                                        i18n::tr("未命名连接器").to_string()
+                                    } else {
+                                        connector.name.trim().to_string()
+                                    };
+
                                     egui::Frame::none()
                                         .fill(theme::panel_alt())
-                                        .stroke(Stroke::new(1.0, theme::border()))
+                                        .stroke(Stroke::new(1.0_f32, theme::border()))
                                         .rounding(Rounding::same(8.0))
                                         .inner_margin(Margin::symmetric(12.0, 10.0))
                                         .show(ui, |ui| {
@@ -15508,9 +15740,23 @@ impl App {
                                                         .color(theme::faint()),
                                                 );
                                                 ui.label(
-                                                    RichText::new(i18n::tr("连接器"))
-                                                        .size(11.0)
-                                                        .color(theme::muted()),
+                                                    RichText::new(truncate_chars(&card_title, 32))
+                                                        .font(theme::heading_font(12.0))
+                                                        .color(theme::text()),
+                                                );
+                                                let _ = widgets::pill(
+                                                    ui,
+                                                    &skill_pill_text,
+                                                    skill_pill_fg,
+                                                    skill_pill_bg,
+                                                    Some(skill_pill_border),
+                                                );
+                                                let _ = widgets::pill(
+                                                    ui,
+                                                    &mcp_pill_text,
+                                                    mcp_pill_fg,
+                                                    mcp_pill_bg,
+                                                    Some(mcp_pill_border),
                                                 );
                                                 ui.with_layout(
                                                     Layout::right_to_left(Align::Center),
@@ -15522,13 +15768,14 @@ impl App {
                                                         )
                                                         .clicked()
                                                         {
-                                                            remove_connector = Some(index);
+                                                            remove_connector =
+                                                                Some((index, state_key.clone()));
                                                         }
                                                     },
                                                 );
                                             });
-                                            ui.add_space(5.0);
-                                            form_row(ui, "名称", label_width, |ui| {
+                                            ui.add_space(6.0);
+                                            form_row(ui, i18n::tr("名称"), label_width, |ui| {
                                                 widgets::text_input(
                                                     ui,
                                                     &mut connector.name,
@@ -15538,69 +15785,745 @@ impl App {
                                                     false,
                                                 );
                                             });
-                                            form_row(ui, "说明", label_width, |ui| {
+                                            form_row(ui, i18n::tr("说明"), label_width, |ui| {
                                                 widgets::multiline_input(
                                                     ui,
                                                     &mut connector.description,
                                                     i18n::tr("告诉 Agent 这个连接器负责什么、什么时候使用"),
                                                     input_width,
-                                                    52.0,
+                                                    44.0,
                                                 );
                                             });
-                                            form_row(ui, "绑定技能", label_width, |ui| {
-                                                if available_skills.is_empty() {
+                                            form_row(ui, i18n::tr("绑定技能"), label_width, |ui| {
+                                                if available_skills.is_empty()
+                                                    && connector.skills.is_empty()
+                                                {
                                                     ui.label(
                                                         RichText::new(i18n::tr(
-                                                            "没有可用技能；请先在技能中心导入并确认技能。",
+                                                            "暂无可用技能；可留空，直接使用 MCP 工具。",
                                                         ))
                                                         .size(10.5)
                                                         .color(theme::faint()),
                                                     );
                                                 } else {
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        for (skill_name, description) in
-                                                            &available_skills
+                                                    let summary = connector_skills_summary(
+                                                        &connector.skills,
+                                                        !available_skills.is_empty(),
+                                                    );
+                                                    let tooltip = if connector.skills.is_empty() {
+                                                        String::new()
+                                                    } else {
+                                                        connector.skills.join("\n")
+                                                    };
+                                                    let filter = self
+                                                        .connector_skill_filters
+                                                        .entry(state_key.clone())
+                                                        .or_default();
+                                                    let popup_id = ui.make_persistent_id((
+                                                        "connector-skills-popup",
+                                                        state_key.as_str(),
+                                                    ));
+                                                    let popup_open =
+                                                        ui.memory(|mem| mem.is_popup_open(popup_id));
+                                                    let (trigger_rect, trigger_resp) = ui
+                                                        .allocate_exact_size(
+                                                            Vec2::new(input_width, 29.0),
+                                                            Sense::click(),
+                                                        );
+                                                    let bg = if popup_open || trigger_resp.hovered()
+                                                    {
+                                                        theme::hover_bg()
+                                                    } else {
+                                                        theme::input_bg()
+                                                    };
+                                                    let border_color = if popup_open {
+                                                        theme::accent()
+                                                    } else if trigger_resp.hovered() {
+                                                        theme::soft()
+                                                    } else {
+                                                        theme::border()
+                                                    };
+                                                    ui.painter().rect(
+                                                        trigger_rect,
+                                                        Rounding::same(6.0),
+                                                        bg,
+                                                        Stroke::new(1.0_f32, border_color),
+                                                    );
+                                                    let text_color = if connector.skills.is_empty()
+                                                    {
+                                                        theme::faint()
+                                                    } else {
+                                                        theme::text()
+                                                    };
+                                                    let text_rect = trigger_rect.shrink2(Vec2::new(
+                                                        10.0, 0.0,
+                                                    ));
+                                                    let text_max_w =
+                                                        (text_rect.width() - 18.0).max(40.0);
+                                                    let galley = ui.painter().layout(
+                                                        summary,
+                                                        egui::FontId::proportional(11.5),
+                                                        text_color,
+                                                        f32::INFINITY,
+                                                    );
+                                                    let clip_rect = Rect::from_min_max(
+                                                        text_rect.min,
+                                                        Pos2::new(
+                                                            (text_rect.left() + text_max_w)
+                                                                .min(text_rect.right()),
+                                                            text_rect.bottom(),
+                                                        ),
+                                                    );
+                                                    ui.painter().with_clip_rect(clip_rect).galley(
+                                                        Pos2::new(
+                                                            text_rect.left(),
+                                                            trigger_rect.center().y
+                                                                - galley.size().y * 0.5,
+                                                        ),
+                                                        galley,
+                                                        text_color,
+                                                    );
+                                                    let caret_center = Pos2::new(
+                                                        trigger_rect.right() - 12.0,
+                                                        trigger_rect.center().y,
+                                                    );
+                                                    widgets::paint_triangle(
+                                                        ui.painter(),
+                                                        caret_center,
+                                                        4.0,
+                                                        true,
+                                                        if popup_open {
+                                                            theme::accent_text()
+                                                        } else {
+                                                            theme::muted()
+                                                        },
+                                                    );
+                                                    let trigger_resp = trigger_resp
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                    let trigger_resp = if !tooltip.is_empty() {
+                                                        trigger_resp.on_hover_text(tooltip)
+                                                    } else {
+                                                        trigger_resp
+                                                    };
+                                                    if trigger_resp.clicked() {
+                                                        ui.memory_mut(|mem| {
+                                                            mem.toggle_popup(popup_id)
+                                                        });
+                                                    }
+                                                    egui::popup::popup_below_widget(
+                                                        ui,
+                                                        popup_id,
+                                                        &trigger_resp,
+                                                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                                                        |ui| {
+                                                            let popup_w =
+                                                                input_width.clamp(260.0, 460.0);
+                                                            ui.set_min_width(popup_w);
+                                                            ui.set_max_width(popup_w);
+                                                            widgets::search_box(
+                                                                ui,
+                                                                filter,
+                                                                i18n::tr("搜索技能…"),
+                                                            );
+                                                            ui.add_space(4.0);
+                                                            let query =
+                                                                filter.trim().to_lowercase();
+                                                            let filtered: Vec<&(String, String)> =
+                                                                available_skills
+                                                                    .iter()
+                                                                    .filter(|(name, desc)| {
+                                                                        query.is_empty()
+                                                                            || name
+                                                                                .to_lowercase()
+                                                                                .contains(&query)
+                                                                            || desc
+                                                                                .to_lowercase()
+                                                                                .contains(&query)
+                                                                    })
+                                                                    .collect();
+                                                            ui.horizontal(|ui| {
+                                                                ui.label(
+                                                                    RichText::new(if ui_en() {
+                                                                        format!(
+                                                                            "Selected {} / {}",
+                                                                            connector.skills.len(),
+                                                                            available_skills.len()
+                                                                        )
+                                                                    } else {
+                                                                        format!(
+                                                                            "已选 {} / {}",
+                                                                            connector.skills.len(),
+                                                                            available_skills.len()
+                                                                        )
+                                                                    })
+                                                                    .size(9.8)
+                                                                    .color(theme::faint()),
+                                                                );
+                                                                ui.with_layout(
+                                                                    Layout::right_to_left(
+                                                                        Align::Center,
+                                                                    ),
+                                                                    |ui| {
+                                                                        if widgets::small_button(
+                                                                            ui,
+                                                                            i18n::tr("清空"),
+                                                                            Btn::Ghost,
+                                                                        )
+                                                                        .clicked()
+                                                                        {
+                                                                            connector
+                                                                                .skills
+                                                                                .clear();
+                                                                        }
+                                                                        if !filtered.is_empty()
+                                                                            && widgets::small_button(
+                                                                                ui,
+                                                                                i18n::tr("全选"),
+                                                                                Btn::Ghost,
+                                                                            )
+                                                                            .clicked()
+                                                                        {
+                                                                            for (skill_name, _) in
+                                                                                &filtered
+                                                                            {
+                                                                                if !connector
+                                                                                    .skills
+                                                                                    .contains(
+                                                                                        skill_name,
+                                                                                    )
+                                                                                {
+                                                                                    connector
+                                                                                        .skills
+                                                                                        .push(
+                                                                                            skill_name
+                                                                                                .clone(),
+                                                                                        );
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    },
+                                                                );
+                                                            });
+                                                            ui.separator();
+                                                            let max_h = (ui
+                                                                .ctx()
+                                                                .screen_rect()
+                                                                .height()
+                                                                - 260.0)
+                                                                .clamp(120.0, 240.0);
+                                                            egui::ScrollArea::vertical()
+                                                                .id_salt((
+                                                                    "connector-skills-scroll",
+                                                                    state_key.as_str(),
+                                                                ))
+                                                                .max_height(max_h)
+                                                                .auto_shrink([false, true])
+                                                                .show(ui, |ui| {
+                                                                    if filtered.is_empty() {
+                                                                        ui.label(
+                                                                            RichText::new(i18n::tr(
+                                                                                "没有匹配的技能",
+                                                                            ))
+                                                                            .size(10.0)
+                                                                            .color(theme::faint()),
+                                                                        );
+                                                                    }
+                                                                    for (skill_name, desc) in
+                                                                        filtered
+                                                                    {
+                                                                        let mut bound = connector
+                                                                            .skills
+                                                                            .contains(skill_name);
+                                                                        let label = if desc
+                                                                            .trim()
+                                                                            .is_empty()
+                                                                        {
+                                                                            skill_name.clone()
+                                                                        } else {
+                                                                            format!(
+                                                                                "{skill_name} · {}",
+                                                                                truncate_chars(
+                                                                                    desc.trim(),
+                                                                                    30
+                                                                                )
+                                                                            )
+                                                                        };
+                                                                        let mut cb = ui.checkbox(
+                                                                            &mut bound,
+                                                                            label,
+                                                                        );
+                                                                        if !desc.trim().is_empty() {
+                                                                            cb = cb.on_hover_text(
+                                                                                desc,
+                                                                            );
+                                                                        }
+                                                                        if cb.changed() {
+                                                                            if bound {
+                                                                                if !connector
+                                                                                    .skills
+                                                                                    .contains(
+                                                                                        skill_name,
+                                                                                    )
+                                                                                {
+                                                                                    connector
+                                                                                        .skills
+                                                                                        .push(
+                                                                                            skill_name
+                                                                                                .clone(),
+                                                                                        );
+                                                                                }
+                                                                            } else {
+                                                                                connector
+                                                                                    .skills
+                                                                                    .retain(|n| {
+                                                                                        n != skill_name
+                                                                                    });
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    let missing: Vec<String> =
+                                                                        connector
+                                                                            .skills
+                                                                            .iter()
+                                                                            .filter(|n| {
+                                                                                !available_names
+                                                                                    .contains(
+                                                                                        n.as_str(),
+                                                                                    )
+                                                                            })
+                                                                            .cloned()
+                                                                            .collect();
+                                                                    if !missing.is_empty() {
+                                                                        ui.add_space(4.0);
+                                                                        ui.separator();
+                                                                        for name in missing {
+                                                                            let mut keep = true;
+                                                                            if ui
+                                                                                .checkbox(
+                                                                                    &mut keep,
+                                                                                    RichText::new(
+                                                                                        if ui_en() {
+                                                                                            format!("{name} (unavailable)")
+                                                                                        } else {
+                                                                                            format!("{name}（当前不可用）")
+                                                                                        },
+                                                                                    )
+                                                                                    .color(theme::warn()),
+                                                                                )
+                                                                                .changed()
+                                                                                && !keep
+                                                                            {
+                                                                                connector
+                                                                                    .skills
+                                                                                    .retain(|n| {
+                                                                                        n != &name
+                                                                                    });
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                });
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                            form_row(
+                                                ui,
+                                                i18n::tr("MCP 配置"),
+                                                label_width,
+                                                |ui| {
+                                                    let editor_height = 136.0_f32;
+                                                    let frame = egui::Frame::none()
+                                                        .fill(theme::input_bg())
+                                                        .stroke(Stroke::new(
+                                                            1.0_f32,
+                                                            theme::border(),
+                                                        ))
+                                                        .rounding(Rounding::same(8.0))
+                                                        .inner_margin(Margin::symmetric(9.0, 6.0));
+                                                    let inner_w =
+                                                        (input_width - 20.0).max(120.0);
+                                                    let inner_h =
+                                                        (editor_height - 14.0).max(60.0);
+                                                    let mut focused = false;
+                                                    let frame_out = ui
+                                                        .allocate_ui_with_layout(
+                                                            Vec2::new(
+                                                                input_width,
+                                                                editor_height,
+                                                            ),
+                                                            Layout::top_down(Align::Min),
+                                                            |ui| {
+                                                                frame.show(ui, |ui| {
+                                                                    ui.set_width(inner_w);
+                                                                    egui::ScrollArea::vertical()
+                                                                        .id_salt((
+                                                                            "connector-mcp-editor",
+                                                                            state_key.as_str(),
+                                                                        ))
+                                                                        .max_height(inner_h)
+                                                                        .min_scrolled_height(
+                                                                            inner_h,
+                                                                        )
+                                                                        .auto_shrink([false, false])
+                                                                        .show(ui, |ui| {
+                                                                            let edit = egui::TextEdit::multiline(
+                                                                                &mut connector.mcp_command,
+                                                                            )
+                                                                            .frame(false)
+                                                                            .font(egui::FontId::monospace(11.5))
+                                                                            .desired_width(f32::INFINITY)
+                                                                            .desired_rows(6)
+                                                                            .code_editor()
+                                                                            .hint_text(
+                                                                                RichText::new(i18n::tr(
+                                                                                    "支持三种格式（留空则仅使用已绑定技能）：\n1. 标准 mcpServers JSON（支持 url/headers 与 command/args/env）\n2. 远程 Streamable HTTP 地址，如：https://example.com/mcp\n3. 本地 stdio 命令，如：npx -y @modelcontextprotocol/server-filesystem C:\\data",
+                                                                                ))
+                                                                                .color(theme::faint()),
+                                                                            );
+                                                                            let resp = ui.add_sized(
+                                                                                [inner_w - 8.0, inner_h],
+                                                                                edit,
+                                                                            );
+                                                                            focused = resp.has_focus();
+                                                                        });
+                                                                })
+                                                            },
+                                                        )
+                                                        .inner;
+                                                    if focused {
+                                                        ui.painter().rect_stroke(
+                                                            frame_out.response.rect,
+                                                            Rounding::same(8.0),
+                                                            Stroke::new(
+                                                                1.0_f32,
+                                                                theme::accent(),
+                                                            ),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                            let current_cmd =
+                                                connector.mcp_command.trim().to_string();
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(label_width + 8.0);
+                                                let (dot_color, status_text, full_error, tool_count) =
+                                                    if current_cmd.is_empty() {
+                                                        (
+                                                            theme::faint(),
+                                                            i18n::tr("留空则仅使用已绑定技能，不连接 MCP 服务器。").to_string(),
+                                                            None,
+                                                            0usize,
+                                                        )
+                                                    } else if mcp_testing {
+                                                        (
+                                                            theme::warn(),
+                                                            i18n::tr("正在连接 MCP 服务器并拉取工具列表…").to_string(),
+                                                            None,
+                                                            0usize,
+                                                        )
+                                                    } else {
+                                                        match self
+                                                            .connector_mcp_tests
+                                                            .get(&state_key)
+                                                            .and_then(|s| s.result.as_ref())
                                                         {
-                                                            let mut bound = connector
-                                                                .skills
-                                                                .iter()
-                                                                .any(|name| name == skill_name);
-                                                            if ui
-                                                                .checkbox(&mut bound, skill_name)
-                                                                .on_hover_text(description)
-                                                                .changed()
-                                                            {
-                                                                if bound {
-                                                                    connector
-                                                                        .skills
-                                                                        .push(skill_name.clone());
+                                                            Some(Ok(report)) => {
+                                                                let meta = if report
+                                                                    .server_version
+                                                                    .trim()
+                                                                    .is_empty()
+                                                                {
+                                                                    report.server_name.clone()
                                                                 } else {
-                                                                    connector.skills.retain(
-                                                                        |name| name != skill_name,
+                                                                    format!(
+                                                                        "{} v{}",
+                                                                        report.server_name,
+                                                                        report.server_version
+                                                                    )
+                                                                };
+                                                                let text = if ui_en() {
+                                                                    format!(
+                                                                        "Connected · {} ms · {} · {} tools",
+                                                                        report.elapsed.as_millis(),
+                                                                        meta,
+                                                                        report.tools.len()
+                                                                    )
+                                                                } else {
+                                                                    format!(
+                                                                        "连接正常 · {} ms · {} · 已发现 {} 个工具",
+                                                                        report.elapsed.as_millis(),
+                                                                        meta,
+                                                                        report.tools.len()
+                                                                    )
+                                                                };
+                                                                (
+                                                                    theme::ok(),
+                                                                    text,
+                                                                    None,
+                                                                    report.tools.len(),
+                                                                )
+                                                            }
+                                                            Some(Err(err)) => {
+                                                                let one_line = err
+                                                                    .replace('\r', "")
+                                                                    .replace('\n', " ");
+                                                                (
+                                                                    theme::danger(),
+                                                                    if ui_en() {
+                                                                        format!(
+                                                                            "Connection failed: {}",
+                                                                            truncate_chars(&one_line, 84)
+                                                                        )
+                                                                    } else {
+                                                                        format!(
+                                                                            "连接失败：{}",
+                                                                            truncate_chars(&one_line, 84)
+                                                                        )
+                                                                    },
+                                                                    Some(err.clone()),
+                                                                    0usize,
+                                                                )
+                                                            }
+                                                            None => (
+                                                                theme::faint(),
+                                                                i18n::tr("尚未测试。点击「测试连接」验证配置并获取工具列表。").to_string(),
+                                                                None,
+                                                                0usize,
+                                                            ),
+                                                        }
+                                                    };
+                                                let _ = widgets::dot(ui, dot_color, 2.4);
+                                                let status_label = ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(status_text)
+                                                            .size(9.8)
+                                                            .color(dot_color),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                if let Some(err) = full_error {
+                                                    status_label.on_hover_text(err);
+                                                }
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        let test_label = if mcp_testing {
+                                                            i18n::tr("测试中…")
+                                                        } else {
+                                                            i18n::tr("测试连接")
+                                                        };
+                                                        if ui
+                                                            .add_enabled_ui(
+                                                                !current_cmd.is_empty()
+                                                                    && !mcp_testing,
+                                                                |ui| {
+                                                                    widgets::small_button(
+                                                                        ui,
+                                                                        test_label,
+                                                                        Btn::Outline,
+                                                                    )
+                                                                },
+                                                            )
+                                                            .inner
+                                                            .on_disabled_hover_text(if mcp_testing {
+                                                                i18n::tr("正在连接 MCP 服务器并拉取工具列表…")
+                                                            } else {
+                                                                i18n::tr("请先填写 MCP 配置")
+                                                            })
+                                                            .clicked()
+                                                        {
+                                                            test_mcp = Some((
+                                                                state_key.clone(),
+                                                                connector.name.clone(),
+                                                                current_cmd.clone(),
+                                                            ));
+                                                        }
+                                                        if ui
+                                                            .add_enabled_ui(
+                                                                !current_cmd.is_empty(),
+                                                                |ui| {
+                                                                    widgets::small_button(
+                                                                        ui,
+                                                                        i18n::tr("复制"),
+                                                                        Btn::Ghost,
+                                                                    )
+                                                                },
+                                                            )
+                                                            .inner
+                                                            .on_disabled_hover_text(i18n::tr(
+                                                                "请先填写 MCP 配置",
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            ui.ctx().copy_text(current_cmd.clone());
+                                                            pending_toasts.push(
+                                                                i18n::tr("已复制 MCP 配置").into(),
+                                                            );
+                                                        }
+                                                        if widgets::small_button(
+                                                            ui,
+                                                            i18n::tr("粘贴"),
+                                                            Btn::Ghost,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            match terminal_view::clipboard_text() {
+                                                                Some(text)
+                                                                    if !text.trim().is_empty() =>
+                                                                {
+                                                                    // Normalize CRLF -> LF so multi-line JSON renders cleanly.
+                                                                    connector.mcp_command = text
+                                                                        .replace("\r\n", "\n")
+                                                                        .replace('\r', "\n")
+                                                                        .trim()
+                                                                        .to_string();
+                                                                    self.connector_mcp_tests
+                                                                        .remove(&state_key);
+                                                                    pending_toasts.push(
+                                                                        i18n::tr("已粘贴 MCP 配置")
+                                                                            .into(),
+                                                                    );
+                                                                }
+                                                                _ => {
+                                                                    pending_toasts.push(
+                                                                        i18n::tr(
+                                                                            "剪贴板为空或不可用",
+                                                                        )
+                                                                        .into(),
                                                                     );
                                                                 }
                                                             }
                                                         }
-                                                    });
-                                                }
-                                            });
-                                            form_row(ui, "MCP 命令（stdio）", label_width, |ui| {
-                                                widgets::text_input(
-                                                    ui,
-                                                    &mut connector.mcp_command,
-                                                    i18n::tr("例如：npx -y @modelcontextprotocol/server-filesystem C:\\data（留空只用技能）"),
-                                                    input_width,
-                                                    29.0,
-                                                    false,
+                                                        if tool_count > 0 {
+                                                            if let Some(state) = self
+                                                                .connector_mcp_tests
+                                                                .get_mut(&state_key)
+                                                            {
+                                                                let toggle_text =
+                                                                    if state.tools_expanded {
+                                                                        i18n::tr("收起工具")
+                                                                    } else {
+                                                                        i18n::tr("查看工具")
+                                                                    };
+                                                                if widgets::small_button(
+                                                                    ui,
+                                                                    toggle_text,
+                                                                    Btn::Ghost,
+                                                                )
+                                                                .clicked()
+                                                                {
+                                                                    state.tools_expanded =
+                                                                        !state.tools_expanded;
+                                                                }
+                                                            }
+                                                        }
+                                                    },
                                                 );
                                             });
+                                            if let Some(state) =
+                                                self.connector_mcp_tests.get(&state_key)
+                                            {
+                                                if state.tools_expanded {
+                                                    if let Some(Ok(report)) = &state.result {
+                                                        ui.add_space(4.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.add_space(label_width + 8.0);
+                                                            egui::Frame::none()
+                                                                .fill(theme::input_bg())
+                                                                .stroke(Stroke::new(
+                                                                    1.0_f32,
+                                                                    theme::border(),
+                                                                ))
+                                                                .rounding(Rounding::same(6.0))
+                                                                .inner_margin(Margin::symmetric(
+                                                                    10.0, 6.0,
+                                                                ))
+                                                                .show(ui, |ui| {
+                                                                    ui.set_width(
+                                                                        (input_width - 22.0)
+                                                                            .max(120.0),
+                                                                    );
+                                                                    if report.tools.is_empty() {
+                                                                        ui.label(
+                                                                            RichText::new(i18n::tr(
+                                                                                "该服务器连接成功，但未返回任何工具。",
+                                                                            ))
+                                                                            .size(9.8)
+                                                                            .color(theme::faint()),
+                                                                        );
+                                                                    } else {
+                                                                        egui::ScrollArea::vertical()
+                                                                            .id_salt((
+                                                                                "connector-mcp-tools",
+                                                                                state_key.as_str(),
+                                                                            ))
+                                                                            .max_height(140.0)
+                                                                            .auto_shrink([
+                                                                                false, true,
+                                                                            ])
+                                                                            .show(ui, |ui| {
+                                                                                for tool in
+                                                                                    &report.tools
+                                                                                {
+                                                                                    ui.horizontal(
+                                                                                        |ui| {
+                                                                                            ui.label(
+                                                                                                RichText::new(
+                                                                                                    &tool
+                                                                                                        .original_name,
+                                                                                                )
+                                                                                                .font(
+                                                                                                    theme::mono_font(
+                                                                                                        10.0,
+                                                                                                    ),
+                                                                                                )
+                                                                                                .color(
+                                                                                                    theme::text(),
+                                                                                                ),
+                                                                                            );
+                                                                                            ui.label(
+                                                                                                RichText::new(
+                                                                                                    truncate_chars(
+                                                                                                        tool.description
+                                                                                                            .trim(),
+                                                                                                        72,
+                                                                                                    ),
+                                                                                                )
+                                                                                                .size(
+                                                                                                    9.6,
+                                                                                                )
+                                                                                                .color(
+                                                                                                    theme::muted(),
+                                                                                                ),
+                                                                                            )
+                                                                                            .on_hover_text(
+                                                                                                &tool
+                                                                                                    .description,
+                                                                                            );
+                                                                                        },
+                                                                                    );
+                                                                                }
+                                                                            });
+                                                                    }
+                                                                });
+                                                        });
+                                                    }
+                                                }
+                                            }
                                         });
                                     ui.add_space(8.0);
                                 }
-                                if let Some(index) = remove_connector {
+                                if any_mcp_testing {
+                                    ctx.request_repaint_after(Duration::from_millis(120));
+                                }
+                                if let Some((index, state_key)) = remove_connector {
                                     if index < draft.connectors.len() {
                                         draft.connectors.remove(index);
                                     }
+                                    self.connector_mcp_tests.remove(&state_key);
+                                    self.connector_skill_filters.remove(&state_key);
                                 }
                                 if widgets::small_button(ui, i18n::tr("添加连接器"), Btn::Outline)
                                     .clicked()
@@ -16218,7 +17141,21 @@ impl App {
                 self.spawn_settings_test(&current);
                 self.settings = Some(current);
             }
+            for message in pending_toasts {
+                self.toast(message);
+            }
             return;
+        }
+        if let Some((key, name, command)) = test_mcp {
+            self.settings = Some(draft);
+            self.spawn_connector_mcp_test(key, name, command);
+            for message in pending_toasts {
+                self.toast(message);
+            }
+            return;
+        }
+        for message in pending_toasts {
+            self.toast(message);
         }
         if save {
             // Fold the provider editor back into the active provider and mirror
@@ -16338,8 +17275,18 @@ impl App {
             // draft from the saved config so trimmed values, generated
             // connector ids and encrypted provider keys are reflected in the
             // still-visible page, and clear stale test/fetch transients.
+            let kept_mcp_tests: BTreeMap<String, McpTestState> =
+                std::mem::take(&mut self.connector_mcp_tests)
+                    .into_iter()
+                    .filter(|(key, state)| {
+                        self.cfg.agent.connectors.iter().any(|c| {
+                            c.id == *key && c.mcp_command.trim() == state.command
+                        })
+                    })
+                    .collect();
             let section = self.settings_section;
             self.open_settings_at(section);
+            self.connector_mcp_tests = kept_mcp_tests;
             // Reinitialise the worker only when a worker-relevant setting
             // actually changed; a pure language/appearance save must not
             // interrupt a running agent or its pending approvals.
@@ -24606,6 +25553,26 @@ mod server_info_tests {
         assert!(
             connector_allows_skill(&[], "unbound-skill"),
             "without connectors the existing all-allowed-skills behavior stays"
+        );
+
+        let mcp_only = vec![config::Connector {
+            id: "mcp-only".into(),
+            name: "纯 MCP".into(),
+            description: String::new(),
+            skills: Vec::new(),
+            mcp_command: "npx -y @modelcontextprotocol/server-filesystem C:\\data".into(),
+        }];
+        assert!(
+            !connector_allows_skill(&mcp_only, "logs"),
+            "an MCP-only connector should not pull in unbound skills"
+        );
+        assert_eq!(
+            connector_skills_summary(&[], true),
+            i18n::tr("选择技能（留空 = 不绑定技能）")
+        );
+        assert_eq!(
+            connector_skills_summary(&["a".into(), "b".into(), "c".into()], true),
+            "已选 3 个技能 · a, b…"
         );
     }
 
