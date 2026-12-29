@@ -1075,15 +1075,39 @@ mod tests {
         assert_eq!(decode_stderr_bytes("连接失败".as_bytes()), "连接失败");
         #[cfg(windows)]
         {
+            // GBK bytes for "不是内部或外部命令". On CP936 Windows this must
+            // decode to exact Chinese text; on other Windows code pages (e.g.
+            // CP1252 CI runners) it must still return clean non-empty UTF-8
+            // without replacement characters.
             let gbk = [
                 0xB2, 0xBB, 0xCA, 0xC7, 0xC4, 0xDA, 0xB2, 0xBF, 0xBB, 0xF2, 0xCD, 0xE2, 0xB2,
                 0xBF, 0xC3, 0xFC, 0xC1, 0xEE,
             ];
             let decoded = decode_stderr_bytes(&gbk);
+            assert!(!decoded.trim().is_empty(), "decoded text should be non-empty");
             assert!(
-                decoded.contains("不是内部或外部命令"),
-                "expected decoded GBK text, got: {decoded:?}"
+                !decoded.contains('\u{FFFD}'),
+                "expected no replacement chars from ACP decode, got: {decoded:?}"
             );
+            let is_cp936 = Command::new("powershell.exe")
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[System.Text.Encoding]::Default.CodePage",
+                ])
+                .output()
+                .ok()
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .map(|s| s.trim() == "936")
+                .unwrap_or(false);
+            if is_cp936 {
+                assert!(
+                    decoded.contains("不是内部或外部命令"),
+                    "expected decoded GBK text on CP936, got: {decoded:?}"
+                );
+            }
         }
     }
 }
