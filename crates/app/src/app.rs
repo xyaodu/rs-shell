@@ -1205,6 +1205,56 @@ fn connector_state_key(connector: &config::Connector, index: usize) -> String {
     }
 }
 
+/// Responsive metrics for one connector card.
+///
+/// The card lives inside the settings panel *and* its own frame margin, so
+/// its form controls must be sized from the card's inner width rather than
+/// the panel width. Sizing them from the panel (as before) pushed every
+/// input past the card's right edge by the frame margin. Below
+/// `STACKED_BELOW` the label moves above the control so the input keeps a
+/// usable width instead of being squeezed beside a fixed label column.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ConnectorCardLayout {
+    label_width: f32,
+    input_width: f32,
+    /// Label above the control, control spanning the full card width.
+    stacked: bool,
+    /// Status pills wrap onto their own line under the card title.
+    compact_header: bool,
+    /// MCP status text and its action buttons stack instead of competing
+    /// for one row (which truncated the status to a few characters).
+    compact_actions: bool,
+}
+
+fn connector_card_layout(available_width: f32) -> ConnectorCardLayout {
+    const STACKED_BELOW: f32 = 460.0;
+    const LABEL_GAP: f32 = 8.0;
+    let width = available_width.max(240.0);
+    let stacked = width < STACKED_BELOW;
+    // Connector labels are short ("名称" / "Bound skills"), so they need far
+    // less than the 140px column the other settings sections use; giving the
+    // reclaimed space to the inputs keeps long MCP commands readable.
+    let label_width = if stacked {
+        width
+    } else if width < 640.0 {
+        96.0
+    } else {
+        108.0
+    };
+    let input_width = if stacked {
+        width
+    } else {
+        (width - label_width - LABEL_GAP).max(200.0)
+    };
+    ConnectorCardLayout {
+        label_width,
+        input_width,
+        stacked,
+        compact_header: width < 640.0,
+        compact_actions: input_width < 560.0,
+    }
+}
+
 fn connector_skills_summary(selected: &[String], has_available: bool) -> String {
     if !has_available && selected.is_empty() {
         return i18n::tr("无可用技能").to_string();
@@ -15600,14 +15650,17 @@ impl App {
                                     "MCP + Skill · 客户端接入",
                                 );
                                 ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(i18n::tr(
-                                        "连接器将已确认的技能与本地 stdio MCP 服务器组合。rs-shell 作为 MCP 客户端运行，直接粘贴启动命令即可接入；在对话顶部选择后生效。",
-                                    ))
-                                    .size(10.5)
-                                    .color(theme::muted()),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(i18n::tr(
+                                            "连接器将已确认的技能与 MCP 服务器组合，支持本地 stdio 命令、mcpServers JSON 与远程 HTTP 地址。在对话顶部选择后生效。",
+                                        ))
+                                        .size(11.0)
+                                        .color(theme::muted()),
+                                    )
+                                    .wrap(),
                                 );
-                                ui.add_space(10.0);
+                                ui.add_space(12.0);
                                 let available_skills: Vec<(String, String)> = self
                                     .ai
                                     .skills
@@ -15621,15 +15674,94 @@ impl App {
                                     .collect();
                                 let mut remove_connector: Option<(usize, String)> = None;
                                 let mut any_mcp_testing = false;
+                                let mut add_connector = false;
                                 if draft.connectors.is_empty() {
-                                    ui.label(
-                                        RichText::new(i18n::tr(
-                                            "还没有连接器。点击下方按钮添加第一个连接器。",
-                                        ))
-                                        .size(11.0)
-                                        .color(theme::faint()),
-                                    );
-                                    ui.add_space(8.0);
+                                    // Empty state as its own card with the
+                                    // primary action inside it, instead of a
+                                    // faint line of text above a distant
+                                    // button at the bottom of the page.
+                                    egui::Frame::none()
+                                        .fill(theme::panel_alt())
+                                        .stroke(Stroke::new(1.0_f32, theme::border()))
+                                        .rounding(Rounding::same(10.0))
+                                        .inner_margin(Margin::symmetric(16.0, 14.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.label(
+                                                RichText::new(i18n::tr("还没有连接器"))
+                                                    .font(theme::heading_font(12.5))
+                                                    .color(theme::text()),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(i18n::tr(
+                                                        "添加第一个连接器后，可在对话顶部选择启用。",
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(theme::muted()),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add_space(10.0);
+                                            if widgets::small_button(
+                                                ui,
+                                                &format!("＋ {}", i18n::tr("添加连接器")),
+                                                Btn::Accent,
+                                            )
+                                            .clicked()
+                                            {
+                                                add_connector = true;
+                                            }
+                                        });
+                                    ui.add_space(12.0);
+                                } else {
+                                    // Summary + add action stay visible at
+                                    // the top; the same add button is repeated
+                                    // after the last card for long lists.
+                                    let mcp_count = draft
+                                        .connectors
+                                        .iter()
+                                        .filter(|c| !c.mcp_command.trim().is_empty())
+                                        .count();
+                                    let bound_skills: usize =
+                                        draft.connectors.iter().map(|c| c.skills.len()).sum();
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(if ui_en() {
+                                                format!(
+                                                    "{} connectors · {} with MCP · {} bound skills",
+                                                    draft.connectors.len(),
+                                                    mcp_count,
+                                                    bound_skills
+                                                )
+                                            } else {
+                                                format!(
+                                                    "已配置 {} 个连接器 · {} 个含 MCP · 共绑定 {} 个技能",
+                                                    draft.connectors.len(),
+                                                    mcp_count,
+                                                    bound_skills
+                                                )
+                                            })
+                                            .size(11.0)
+                                            .color(theme::muted()),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if widgets::small_button(
+                                                    ui,
+                                                    &format!("＋ {}", i18n::tr("添加连接器")),
+                                                    Btn::Accent,
+                                                )
+                                                .clicked()
+                                                {
+                                                    add_connector = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(10.0);
                                 }
                                 for (index, connector) in draft.connectors.iter_mut().enumerate() {
                                     let state_key = connector_state_key(connector, index);
@@ -15729,10 +15861,27 @@ impl App {
                                     egui::Frame::none()
                                         .fill(theme::panel_alt())
                                         .stroke(Stroke::new(1.0_f32, theme::border()))
-                                        .rounding(Rounding::same(8.0))
-                                        .inner_margin(Margin::symmetric(12.0, 10.0))
+                                        .rounding(Rounding::same(10.0))
+                                        .inner_margin(Margin::symmetric(16.0, 14.0))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
+                                            // Size every control from the card's
+                                            // inner width (see
+                                            // `connector_card_layout`); the
+                                            // panel-level widths overflow the
+                                            // card by its frame margin.
+                                            let layout =
+                                                connector_card_layout(ui.available_width());
+                                            let label_width = layout.label_width;
+                                            let input_width = layout.input_width;
+                                            let field_indent = if layout.stacked {
+                                                0.0
+                                            } else {
+                                                label_width + 8.0
+                                            };
+                                            let title_max_chars = ((ui.available_width()
+                                                / 13.0) as usize)
+                                                .clamp(14, 40);
                                             ui.horizontal(|ui| {
                                                 ui.label(
                                                     RichText::new(format!("#{:02}", index + 1))
@@ -15740,31 +15889,37 @@ impl App {
                                                         .color(theme::faint()),
                                                 );
                                                 ui.label(
-                                                    RichText::new(truncate_chars(&card_title, 32))
-                                                        .font(theme::heading_font(12.0))
-                                                        .color(theme::text()),
-                                                );
-                                                let _ = widgets::pill(
-                                                    ui,
-                                                    &skill_pill_text,
-                                                    skill_pill_fg,
-                                                    skill_pill_bg,
-                                                    Some(skill_pill_border),
-                                                );
-                                                let _ = widgets::pill(
-                                                    ui,
-                                                    &mcp_pill_text,
-                                                    mcp_pill_fg,
-                                                    mcp_pill_bg,
-                                                    Some(mcp_pill_border),
-                                                );
+                                                    RichText::new(truncate_chars(
+                                                        &card_title,
+                                                        title_max_chars,
+                                                    ))
+                                                    .font(theme::heading_font(12.5))
+                                                    .color(theme::text()),
+                                                )
+                                                .on_hover_text(&card_title);
+                                                if !layout.compact_header {
+                                                    let _ = widgets::pill(
+                                                        ui,
+                                                        &skill_pill_text,
+                                                        skill_pill_fg,
+                                                        skill_pill_bg,
+                                                        Some(skill_pill_border),
+                                                    );
+                                                    let _ = widgets::pill(
+                                                        ui,
+                                                        &mcp_pill_text,
+                                                        mcp_pill_fg,
+                                                        mcp_pill_bg,
+                                                        Some(mcp_pill_border),
+                                                    );
+                                                }
                                                 ui.with_layout(
                                                     Layout::right_to_left(Align::Center),
                                                     |ui| {
                                                         if widgets::small_button(
                                                             ui,
                                                             i18n::tr("删除"),
-                                                            Btn::Ghost,
+                                                            Btn::Danger,
                                                         )
                                                         .clicked()
                                                         {
@@ -15774,36 +15929,87 @@ impl App {
                                                     },
                                                 );
                                             });
-                                            ui.add_space(6.0);
-                                            form_row(ui, i18n::tr("名称"), label_width, |ui| {
-                                                widgets::text_input(
-                                                    ui,
-                                                    &mut connector.name,
-                                                    i18n::tr("例如：文件系统助手"),
-                                                    input_width,
-                                                    29.0,
-                                                    false,
-                                                );
-                                            });
-                                            form_row(ui, i18n::tr("说明"), label_width, |ui| {
-                                                widgets::multiline_input(
-                                                    ui,
-                                                    &mut connector.description,
-                                                    i18n::tr("告诉 Agent 这个连接器负责什么、什么时候使用"),
-                                                    input_width,
-                                                    44.0,
-                                                );
-                                            });
-                                            form_row(ui, i18n::tr("绑定技能"), label_width, |ui| {
+                                            if layout.compact_header {
+                                                ui.add_space(6.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    let _ = widgets::pill(
+                                                        ui,
+                                                        &skill_pill_text,
+                                                        skill_pill_fg,
+                                                        skill_pill_bg,
+                                                        Some(skill_pill_border),
+                                                    );
+                                                    let _ = widgets::pill(
+                                                        ui,
+                                                        &mcp_pill_text,
+                                                        mcp_pill_fg,
+                                                        mcp_pill_bg,
+                                                        Some(mcp_pill_border),
+                                                    );
+                                                });
+                                            }
+                                            ui.add_space(10.0);
+                                            let (divider, _) = ui.allocate_exact_size(
+                                                Vec2::new(ui.available_width(), 1.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter()
+                                                .rect_filled(divider, 0.0, theme::soft());
+                                            ui.add_space(12.0);
+                                            connector_form_row(
+                                                ui,
+                                                i18n::tr("名称"),
+                                                layout,
+                                                |ui| {
+                                                    widgets::text_input(
+                                                        ui,
+                                                        &mut connector.name,
+                                                        i18n::tr("例如：文件系统助手"),
+                                                        input_width,
+                                                        32.0,
+                                                        false,
+                                                    );
+                                                },
+                                            );
+                                            connector_form_row(
+                                                ui,
+                                                i18n::tr("说明"),
+                                                layout,
+                                                |ui| {
+                                                    widgets::multiline_input(
+                                                        ui,
+                                                        &mut connector.description,
+                                                        i18n::tr(
+                                                            "告诉 Agent 这个连接器负责什么、什么时候使用",
+                                                        ),
+                                                        input_width,
+                                                        52.0,
+                                                    );
+                                                },
+                                            );
+                                            connector_form_row(
+                                                ui,
+                                                i18n::tr("绑定技能"),
+                                                layout,
+                                                |ui| {
                                                 if available_skills.is_empty()
                                                     && connector.skills.is_empty()
                                                 {
-                                                    ui.label(
-                                                        RichText::new(i18n::tr(
-                                                            "暂无可用技能；可留空，直接使用 MCP 工具。",
-                                                        ))
-                                                        .size(10.5)
-                                                        .color(theme::faint()),
+                                                    ui.allocate_ui_with_layout(
+                                                        Vec2::new(input_width, 29.0),
+                                                        Layout::left_to_right(Align::Center),
+                                                        |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(i18n::tr(
+                                                                        "暂无可用技能；可留空，直接使用 MCP 工具。",
+                                                                    ))
+                                                                    .size(10.5)
+                                                                    .color(theme::muted()),
+                                                                )
+                                                                .wrap(),
+                                                            );
+                                                        },
                                                     );
                                                 } else {
                                                     let summary = connector_skills_summary(
@@ -15827,7 +16033,7 @@ impl App {
                                                         ui.memory(|mem| mem.is_popup_open(popup_id));
                                                     let (trigger_rect, trigger_resp) = ui
                                                         .allocate_exact_size(
-                                                            Vec2::new(input_width, 29.0),
+                                                            Vec2::new(input_width, 32.0),
                                                             Sense::click(),
                                                         );
                                                     let bg = if popup_open || trigger_resp.hovered()
@@ -15845,7 +16051,7 @@ impl App {
                                                     };
                                                     ui.painter().rect(
                                                         trigger_rect,
-                                                        Rounding::same(6.0),
+                                                        Rounding::same(8.0),
                                                         bg,
                                                         Stroke::new(1.0_f32, border_color),
                                                     );
@@ -15918,8 +16124,15 @@ impl App {
                                                         &trigger_resp,
                                                         egui::PopupCloseBehavior::CloseOnClickOutside,
                                                         |ui| {
-                                                            let popup_w =
-                                                                input_width.clamp(260.0, 460.0);
+                                                            let popup_w = input_width
+                                                                .clamp(260.0, 460.0)
+                                                                .min(
+                                                                    (ui.ctx()
+                                                                        .screen_rect()
+                                                                        .width()
+                                                                        - 32.0)
+                                                                        .max(240.0),
+                                                                );
                                                             ui.set_min_width(popup_w);
                                                             ui.set_max_width(popup_w);
                                                             widgets::search_box(
@@ -16046,7 +16259,7 @@ impl App {
                                                                                 "{skill_name} · {}",
                                                                                 truncate_chars(
                                                                                     desc.trim(),
-                                                                                    30
+                                                                                    44
                                                                                 )
                                                                             )
                                                                         };
@@ -16128,12 +16341,19 @@ impl App {
                                                     );
                                                 }
                                             });
-                                            form_row(
+                                            connector_form_row(
                                                 ui,
                                                 i18n::tr("MCP 配置"),
-                                                label_width,
+                                                layout,
                                                 |ui| {
-                                                    let editor_height = 136.0_f32;
+                                                    // Narrow cards wrap the
+                                                    // three-line hint more, so
+                                                    // give the editor more room.
+                                                    let editor_height = if layout.stacked {
+                                                        148.0_f32
+                                                    } else {
+                                                        132.0_f32
+                                                    };
                                                     let frame = egui::Frame::none()
                                                         .fill(theme::input_bg())
                                                         .stroke(Stroke::new(
@@ -16206,9 +16426,7 @@ impl App {
                                             );
                                             let current_cmd =
                                                 connector.mcp_command.trim().to_string();
-                                            ui.horizontal(|ui| {
-                                                ui.add_space(label_width + 8.0);
-                                                let (dot_color, status_text, full_error, tool_count) =
+                                            let (dot_color, status_text, full_error, tool_count) =
                                                     if current_cmd.is_empty() {
                                                         (
                                                             theme::faint(),
@@ -16294,18 +16512,50 @@ impl App {
                                                             ),
                                                         }
                                                     };
-                                                let _ = widgets::dot(ui, dot_color, 2.4);
-                                                let status_label = ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(status_text)
-                                                            .size(9.8)
-                                                            .color(dot_color),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                                if let Some(err) = full_error {
-                                                    status_label.on_hover_text(err);
-                                                }
+                                            // Neutral states used the faint
+                                            // colour for the whole sentence,
+                                            // which was hard to read; keep the
+                                            // dot faint, lift the text.
+                                            let status_text_color =
+                                                if dot_color == theme::faint() {
+                                                    theme::muted()
+                                                } else {
+                                                    dot_color
+                                                };
+                                            let render_status = |ui: &mut Ui, width: f32| {
+                                                ui.horizontal_top(|ui| {
+                                                    ui.add_space(1.0);
+                                                    let _ = widgets::dot(ui, dot_color, 2.4);
+                                                    let status_label = ui
+                                                        .allocate_ui_with_layout(
+                                                            Vec2::new(
+                                                                (width - 18.0).max(80.0),
+                                                                23.0,
+                                                            ),
+                                                            Layout::left_to_right(
+                                                                Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(
+                                                                            &status_text,
+                                                                        )
+                                                                        .size(10.2)
+                                                                        .color(status_text_color),
+                                                                    )
+                                                                    .wrap(),
+                                                                )
+                                                            },
+                                                        )
+                                                        .inner;
+                                                    if let Some(err) = &full_error {
+                                                        status_label
+                                                            .on_hover_text(err.clone());
+                                                    }
+                                                });
+                                            };
+                                            let mut render_actions = |ui: &mut Ui| {
                                                 ui.with_layout(
                                                     Layout::right_to_left(Align::Center),
                                                     |ui| {
@@ -16322,7 +16572,7 @@ impl App {
                                                                     widgets::small_button(
                                                                         ui,
                                                                         test_label,
-                                                                        Btn::Outline,
+                                                                        Btn::Accent,
                                                                     )
                                                                 },
                                                             )
@@ -16347,7 +16597,7 @@ impl App {
                                                                     widgets::small_button(
                                                                         ui,
                                                                         i18n::tr("复制"),
-                                                                        Btn::Ghost,
+                                                                        Btn::Subtle,
                                                                     )
                                                                 },
                                                             )
@@ -16365,7 +16615,7 @@ impl App {
                                                         if widgets::small_button(
                                                             ui,
                                                             i18n::tr("粘贴"),
-                                                            Btn::Ghost,
+                                                            Btn::Subtle,
                                                         )
                                                         .clicked()
                                                         {
@@ -16410,7 +16660,7 @@ impl App {
                                                                 if widgets::small_button(
                                                                     ui,
                                                                     toggle_text,
-                                                                    Btn::Ghost,
+                                                                    Btn::Subtle,
                                                                 )
                                                                 .clicked()
                                                                 {
@@ -16421,37 +16671,70 @@ impl App {
                                                         }
                                                     },
                                                 );
-                                            });
+                                            };
+                                            if layout.compact_actions {
+                                                // Status gets the full field
+                                                // width and wraps; actions sit
+                                                // on their own right-aligned row
+                                                // instead of squeezing it.
+                                                ui.horizontal(|ui| {
+                                                    ui.add_space(field_indent);
+                                                    ui.vertical(|ui| {
+                                                        ui.set_width(input_width);
+                                                        render_status(ui, input_width);
+                                                        ui.add_space(6.0);
+                                                        render_actions(ui);
+                                                    });
+                                                });
+                                            } else {
+                                                ui.horizontal(|ui| {
+                                                    ui.add_space(field_indent);
+                                                    let actions_reserved = if tool_count > 0 {
+                                                        360.0
+                                                    } else {
+                                                        285.0
+                                                    };
+                                                    render_status(
+                                                        ui,
+                                                        (input_width - actions_reserved)
+                                                            .max(200.0),
+                                                    );
+                                                    render_actions(ui);
+                                                });
+                                            }
                                             if let Some(state) =
                                                 self.connector_mcp_tests.get(&state_key)
                                             {
                                                 if state.tools_expanded {
                                                     if let Some(Ok(report)) = &state.result {
-                                                        ui.add_space(4.0);
+                                                        ui.add_space(6.0);
                                                         ui.horizontal(|ui| {
-                                                            ui.add_space(label_width + 8.0);
+                                                            ui.add_space(field_indent);
                                                             egui::Frame::none()
                                                                 .fill(theme::input_bg())
                                                                 .stroke(Stroke::new(
                                                                     1.0_f32,
                                                                     theme::border(),
                                                                 ))
-                                                                .rounding(Rounding::same(6.0))
+                                                                .rounding(Rounding::same(8.0))
                                                                 .inner_margin(Margin::symmetric(
-                                                                    10.0, 6.0,
+                                                                    12.0, 8.0,
                                                                 ))
                                                                 .show(ui, |ui| {
                                                                     ui.set_width(
-                                                                        (input_width - 22.0)
+                                                                        (input_width - 24.0)
                                                                             .max(120.0),
                                                                     );
                                                                     if report.tools.is_empty() {
-                                                                        ui.label(
-                                                                            RichText::new(i18n::tr(
-                                                                                "该服务器连接成功，但未返回任何工具。",
-                                                                            ))
-                                                                            .size(9.8)
-                                                                            .color(theme::faint()),
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                RichText::new(i18n::tr(
+                                                                                    "该服务器连接成功，但未返回任何工具。",
+                                                                                ))
+                                                                                .size(10.2)
+                                                                                .color(theme::muted()),
+                                                                            )
+                                                                            .wrap(),
                                                                         );
                                                                     } else {
                                                                         egui::ScrollArea::vertical()
@@ -16459,51 +16742,99 @@ impl App {
                                                                                 "connector-mcp-tools",
                                                                                 state_key.as_str(),
                                                                             ))
-                                                                            .max_height(140.0)
+                                                                            .max_height(
+                                                                                (ui.ctx()
+                                                                                    .screen_rect()
+                                                                                    .height()
+                                                                                    * 0.32)
+                                                                                    .clamp(140.0, 260.0),
+                                                                            )
                                                                             .auto_shrink([
                                                                                 false, true,
                                                                             ])
                                                                             .show(ui, |ui| {
-                                                                                for tool in
-                                                                                    &report.tools
+                                                                                let tools_width =
+                                                                                    ui.available_width();
+                                                                                for (tool_index, tool) in
+                                                                                    report.tools.iter().enumerate()
                                                                                 {
-                                                                                    ui.horizontal(
-                                                                                        |ui| {
-                                                                                            ui.label(
-                                                                                                RichText::new(
-                                                                                                    &tool
-                                                                                                        .original_name,
-                                                                                                )
-                                                                                                .font(
-                                                                                                    theme::mono_font(
-                                                                                                        10.0,
-                                                                                                    ),
-                                                                                                )
-                                                                                                .color(
-                                                                                                    theme::text(),
+                                                                                    if tool_index > 0 {
+                                                                                        ui.add_space(5.0);
+                                                                                        let (divider, _) = ui
+                                                                                            .allocate_exact_size(
+                                                                                                Vec2::new(
+                                                                                                    tools_width,
+                                                                                                    1.0,
                                                                                                 ),
+                                                                                                Sense::hover(),
                                                                                             );
-                                                                                            ui.label(
-                                                                                                RichText::new(
-                                                                                                    truncate_chars(
-                                                                                                        tool.description
-                                                                                                            .trim(),
-                                                                                                        72,
-                                                                                                    ),
-                                                                                                )
-                                                                                                .size(
-                                                                                                    9.6,
-                                                                                                )
-                                                                                                .color(
-                                                                                                    theme::muted(),
+                                                                                        ui.painter().rect_filled(
+                                                                                            divider,
+                                                                                            0.0,
+                                                                                            theme::soft(),
+                                                                                        );
+                                                                                        ui.add_space(5.0);
+                                                                                    }
+                                                                                    let name_label = egui::Label::new(
+                                                                                        RichText::new(
+                                                                                            &tool.original_name,
+                                                                                        )
+                                                                                        .font(theme::mono_font(10.5))
+                                                                                        .color(theme::text()),
+                                                                                    )
+                                                                                    .wrap();
+                                                                                    let desc_label = egui::Label::new(
+                                                                                        RichText::new(
+                                                                                            tool.description.trim(),
+                                                                                        )
+                                                                                        .size(10.0)
+                                                                                        .color(theme::muted()),
+                                                                                    )
+                                                                                    .wrap();
+                                                                                    if tools_width < 420.0 {
+                                                                                        ui.add(name_label);
+                                                                                        if !tool
+                                                                                            .description
+                                                                                            .trim()
+                                                                                            .is_empty()
+                                                                                        {
+                                                                                            ui.add(desc_label);
+                                                                                        }
+                                                                                    } else {
+                                                                                        ui.horizontal_top(|ui| {
+                                                                                            let name_width =
+                                                                                                (tools_width * 0.36)
+                                                                                                    .clamp(130.0, 230.0);
+                                                                                            ui.allocate_ui_with_layout(
+                                                                                                Vec2::new(
+                                                                                                    name_width,
+                                                                                                    16.0,
                                                                                                 ),
-                                                                                            )
-                                                                                            .on_hover_text(
-                                                                                                &tool
-                                                                                                    .description,
+                                                                                                Layout::left_to_right(
+                                                                                                    Align::Min,
+                                                                                                ),
+                                                                                                |ui| {
+                                                                                                    ui.add(name_label);
+                                                                                                },
                                                                                             );
-                                                                                        },
-                                                                                    );
+                                                                                            ui.add_space(10.0);
+                                                                                            ui.allocate_ui_with_layout(
+                                                                                                Vec2::new(
+                                                                                                    (tools_width
+                                                                                                        - name_width
+                                                                                                        - 18.0)
+                                                                                                        .max(120.0),
+                                                                                                    16.0,
+                                                                                                ),
+                                                                                                Layout::left_to_right(
+                                                                                                    Align::Min,
+                                                                                                ),
+                                                                                                |ui| {
+                                                                                                    ui.add(desc_label);
+                                                                                                },
+                                                                                            );
+                                                                                        });
+                                                                                    }
                                                                                 }
                                                                             });
                                                                     }
@@ -16513,7 +16844,7 @@ impl App {
                                                 }
                                             }
                                         });
-                                    ui.add_space(8.0);
+                                    ui.add_space(12.0);
                                 }
                                 if any_mcp_testing {
                                     ctx.request_repaint_after(Duration::from_millis(120));
@@ -16525,21 +16856,52 @@ impl App {
                                     self.connector_mcp_tests.remove(&state_key);
                                     self.connector_skill_filters.remove(&state_key);
                                 }
-                                if widgets::small_button(ui, i18n::tr("添加连接器"), Btn::Outline)
+                                if !draft.connectors.is_empty()
+                                    && widgets::small_button(
+                                        ui,
+                                        &format!("＋ {}", i18n::tr("添加连接器")),
+                                        Btn::Outline,
+                                    )
                                     .clicked()
                                 {
+                                    add_connector = true;
+                                }
+                                if add_connector {
                                     draft
                                         .connectors
                                         .push(config::Connector::new(i18n::tr("新连接器")));
                                 }
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(i18n::tr(
-                                        "提示：MCP 命令在本机运行。只添加你信任的服务器；绑定技能仍受技能中心的风险门禁约束。",
-                                    ))
-                                    .size(10.0)
-                                    .color(theme::faint()),
-                                );
+                                ui.add_space(12.0);
+                                egui::Frame::none()
+                                    .fill(theme::panel_alt())
+                                    .stroke(Stroke::new(1.0_f32, theme::border()))
+                                    .rounding(Rounding::same(8.0))
+                                    .inner_margin(Margin::symmetric(12.0, 9.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal_top(|ui| {
+                                            let _ = widgets::dot(ui, theme::warn(), 2.4);
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(
+                                                    (ui.available_width() - 18.0).max(120.0),
+                                                    16.0,
+                                                ),
+                                                Layout::left_to_right(Align::Min),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(i18n::tr(
+                                                                "提示：本地 MCP 命令会在本机运行；只添加你信任的服务器。绑定技能仍受技能中心的风险门禁约束。",
+                                                            ))
+                                                            .size(10.5)
+                                                            .color(theme::muted()),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    });
                             }
                             if self.settings_section == SettingsSection::Appearance {
                             widgets::section_header(ui, "外观", "主题 · 字体 · 背景图");
@@ -22897,6 +23259,24 @@ fn form_row(ui: &mut Ui, label: &str, label_width: f32, add: impl FnOnce(&mut Ui
     ui.add_space(8.0);
 }
 
+/// Form row for the connector editor: side-by-side label/control on wide
+/// cards, label stacked above a full-width control on narrow ones.
+fn connector_form_row(
+    ui: &mut Ui,
+    label: &str,
+    layout: ConnectorCardLayout,
+    add: impl FnOnce(&mut Ui),
+) {
+    if layout.stacked {
+        ui.label(RichText::new(label).size(11.5).color(theme::muted()));
+        ui.add_space(3.0);
+        add(ui);
+        ui.add_space(10.0);
+    } else {
+        form_row(ui, label, layout.label_width, add);
+    }
+}
+
 fn status_separator(ui: &mut Ui) {
     ui.label(RichText::new("|").size(10.5).color(theme::faint()));
 }
@@ -24713,6 +25093,121 @@ mod server_info_tests {
             "the visible divider must not change on hover: plain={plain:?} hovered={hovered:?}"
         );
         assert_eq!(hovered_top.1, 2.0, "the topmost divider is our 2px line");
+    }
+
+    #[test]
+    fn connector_card_layout_never_overflows_the_card() {
+        // Narrowest realistic card (minimum settings shell) through the
+        // widest panel: label + gap + input must always fit the card's
+        // inner width, and narrow cards stack instead of squeezing.
+        for width in [240.0, 318.0, 420.0, 459.0, 460.0, 560.0, 720.0, 900.0] {
+            let layout = connector_card_layout(width);
+            if layout.stacked {
+                assert_eq!(layout.input_width, width, "stacked input at {width}");
+            } else {
+                assert!(
+                    layout.label_width + 8.0 + layout.input_width <= width + 0.01,
+                    "row overflows at {width}: {layout:?}"
+                );
+                assert!(layout.input_width >= 200.0, "input too narrow at {width}");
+            }
+        }
+        assert!(connector_card_layout(318.0).stacked);
+        assert!(connector_card_layout(318.0).compact_header);
+        assert!(connector_card_layout(318.0).compact_actions);
+        assert!(!connector_card_layout(900.0).stacked);
+        assert!(!connector_card_layout(900.0).compact_header);
+        assert!(!connector_card_layout(900.0).compact_actions);
+        // Medium cards keep side-by-side labels but stack the MCP status
+        // above its buttons so the status text is not truncated away.
+        let medium = connector_card_layout(600.0);
+        assert!(!medium.stacked);
+        assert!(medium.compact_actions);
+    }
+
+    #[test]
+    fn connector_list_scrolls_from_first_to_last_card() {
+        use eframe::egui;
+
+        // Fixture with far more cards than fit the viewport, mirroring the
+        // settings ScrollArea that hosts the connector list (AGENTS.md:
+        // every list must scroll to its first and last item).
+        const CARDS: usize = 24;
+        const VIEWPORT_H: f32 = 220.0;
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 320.0));
+
+        let mut run_frame = |scroll_offset: f32| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            let mut first_rect = None;
+            let mut last_rect = None;
+            let mut viewport = None;
+            let mut content_height = 0.0;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none())
+                    .show(ctx, |ui| {
+                        let output = egui::ScrollArea::vertical()
+                            .id_salt("connector-list-scroll-test")
+                            .max_height(VIEWPORT_H)
+                            .auto_shrink([false, true])
+                            .vertical_scroll_offset(scroll_offset)
+                            .show(ui, |ui| {
+                                let layout = connector_card_layout(ui.available_width());
+                                for index in 0..CARDS {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(layout.input_width, 64.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    if index == 0 {
+                                        first_rect = Some(rect);
+                                    }
+                                    if index == CARDS - 1 {
+                                        last_rect = Some(rect);
+                                    }
+                                    ui.add_space(12.0);
+                                }
+                            });
+                        viewport = Some(output.inner_rect);
+                        content_height = output.content_size.y;
+                    });
+            });
+            (
+                first_rect.expect("first card laid out"),
+                last_rect.expect("last card laid out"),
+                viewport.expect("scroll viewport"),
+                content_height,
+            )
+        };
+
+        let (first, last, viewport, content_height) = run_frame(0.0);
+        assert!(
+            content_height > VIEWPORT_H * 4.0,
+            "fixture must overflow the viewport: content {content_height}"
+        );
+        assert!(
+            viewport.contains_rect(first),
+            "first card visible at top: first {first:?}, viewport {viewport:?}"
+        );
+        assert!(
+            last.top() > viewport.bottom(),
+            "last card starts below the fold: last {last:?}, viewport {viewport:?}"
+        );
+
+        // Scrolling to the end must reveal the last card and move the
+        // first one out of view.
+        let end_offset = (content_height - VIEWPORT_H).max(0.0);
+        let _ = run_frame(end_offset);
+        let (first, last, viewport, _) = run_frame(end_offset);
+        assert!(
+            viewport.intersects(last),
+            "last card reachable by scrolling: last {last:?}, viewport {viewport:?}"
+        );
+        assert!(
+            first.bottom() < viewport.top(),
+            "first card scrolled away: first {first:?}, viewport {viewport:?}"
+        );
     }
 
     #[test]
