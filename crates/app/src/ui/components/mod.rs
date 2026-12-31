@@ -27,7 +27,7 @@ pub fn focus_ring(painter: &Painter, rect: Rect, rounding: Rounding) {
 /// treatment. Used by navigation and picker rows that are not built on egui's
 /// stock selectable label.
 pub fn row_background(ui: &mut Ui, selected: bool, height: f32) -> (Rect, Response) {
-    let width = ui.available_width().max(80.0);
+    let width = ui.available_width().max(0.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click());
     if selected {
         ui.painter()
@@ -96,9 +96,9 @@ pub fn inline_error(ui: &mut Ui, message: &str) -> Response {
         .fill(theme::alpha(theme::danger(), 14))
         .stroke(Stroke::new(1.0_f32, theme::alpha(theme::danger(), 70)))
         .rounding(Rounding::same(theme::radius::SM))
-        .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+        .inner_margin(egui::Margin::symmetric(theme::space::MD, theme::space::SM))
         .show(ui, |ui| {
-            ui.set_width((width - 20.0).max(80.0));
+            ui.set_width((width - 24.0).max(80.0));
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new("!")

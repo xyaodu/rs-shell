@@ -892,7 +892,7 @@ impl AiPanel {
         let card = egui::Frame::none()
             .fill(theme::panel())
             .stroke(Stroke::new(1.0_f32, theme::border()))
-            .rounding(Rounding::same(18.0))
+            .rounding(Rounding::same(12.0))
             .inner_margin(Margin::same(0.0))
             .show(ui, |ui| {
         ui.set_width(inner_panel_width);
@@ -904,8 +904,8 @@ impl AiPanel {
         egui::Frame::none()
             .fill(Color32::TRANSPARENT)
             .inner_margin(Margin {
-                left: 18.0,
-                right: 18.0,
+                left: 16.0,
+                right: 16.0,
                 top: 6.0,
                 bottom: 0.0,
             })
@@ -938,7 +938,6 @@ impl AiPanel {
                             theme::alpha(status_color, 16),
                             theme::alpha(status_color, 58),
                         );
-                        let _ = widgets::dot(ui, status_color, 2.1);
                     });
                 });
                 ui.add_space(2.0);
@@ -1011,6 +1010,11 @@ impl AiPanel {
                             });
                             ui.add_space(1.0);
                         }
+                        egui::ScrollArea::vertical()
+                            .id_salt("target-terminal-list")
+                            .max_height(320.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
                         for choice in &choices {
                             let mut on = selected_ids.contains(&choice.term_id);
                             let suffix = unavailable_suffix(choice.available);
@@ -1034,6 +1038,7 @@ impl AiPanel {
                                 changed = true;
                             }
                         }
+                            });
                         },
                     );
                     let hover = target_terminal_hover(&selected);
@@ -1149,6 +1154,7 @@ impl AiPanel {
             });
         if selected.is_empty() && choices.iter().any(|choice| choice.available) {
             ui.horizontal_wrapped(|ui| {
+                ui.add_space(16.0);
                 let _ = widgets::dot(ui, theme::warn(), 2.0);
                 ui.label(
                     RichText::new(i18n::tr(
@@ -1243,10 +1249,11 @@ impl AiPanel {
             egui::Frame::none()
                 .fill(theme::alpha(theme::danger(), 14))
                 .stroke(Stroke::new(1.0_f32, theme::alpha(theme::danger(), 90)))
-                .rounding(Rounding::same(7.0))
+                .rounding(Rounding::same(8.0))
+                .outer_margin(Margin::symmetric(16.0, 0.0))
                 .inner_margin(Margin::symmetric(10.0, 8.0))
                 .show(ui, |ui| {
-                    ui.set_width((panel_width - 24.0).max(100.0));
+                    ui.set_width((panel_width - 52.0).max(100.0));
                     ui.label(
                         RichText::new("Agent 内核未就绪")
                             .font(theme::heading_font(12.0))
@@ -1271,10 +1278,11 @@ impl AiPanel {
             egui::Frame::none()
                 .fill(theme::alpha(theme::warn(), 12))
                 .stroke(Stroke::new(1.0_f32, theme::alpha(theme::warn(), 80)))
-                .rounding(Rounding::same(7.0))
+                .rounding(Rounding::same(8.0))
+                .outer_margin(Margin::symmetric(16.0, 0.0))
                 .inner_margin(Margin::symmetric(10.0, 8.0))
                 .show(ui, |ui| {
-                    ui.set_width((panel_width - 24.0).max(100.0));
+                    ui.set_width((panel_width - 52.0).max(100.0));
                     ui.label(
                         RichText::new("AI 已在设置中关闭。启用后即可使用原生 Agent。")
                             .size(11.5)
@@ -1487,6 +1495,11 @@ impl AiPanel {
                         );
                     });
                     ui.add_space(2.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("queued-prompts")
+                        .max_height(96.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
                     for (index, item) in self.queued.iter().enumerate() {
                         let preview = item
                             .text
@@ -1525,6 +1538,7 @@ impl AiPanel {
                             });
                         });
                     }
+                        });
                     ui.add_space(4.0);
                 }
                 if let Some(index) = edit_queued {
@@ -1545,21 +1559,30 @@ impl AiPanel {
                         });
                     });
                     ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("composer-references")
+                        .max_height(150.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
                     for (index, reference) in self.references.iter().enumerate() {
                         egui::Frame::none()
                             .fill(theme::panel())
                             .stroke(Stroke::new(1.0_f32, theme::alpha(theme::accent(), 85)))
-                            .rounding(Rounding::same(5.0))
+                            .rounding(Rounding::same(6.0))
                             .inner_margin(Margin::symmetric(8.0, 4.0))
                             .show(ui, |ui| {
                                 ui.set_width((input_width - 18.0).max(80.0));
                                 ui.horizontal(|ui| {
                                     let _ = widgets::dot(ui, theme::accent(), 1.9);
-                                    ui.label(
-                                        RichText::new(&reference.title)
-                                            .size(10.2)
-                                            .color(theme::accent_text()),
-                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&reference.title)
+                                                .size(10.2)
+                                                .color(theme::accent_text()),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&reference.title);
                                     ui.label(
                                         RichText::new(lines_and_chars(
                                             reference.lines,
@@ -1569,7 +1592,7 @@ impl AiPanel {
                                         .color(theme::faint()),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if widgets::button_sized(ui, i18n::tr("移除"), Btn::Ghost, 18.0, 8.0)
+                                        if widgets::button_sized(ui, i18n::tr("移除"), Btn::Ghost, 22.0, 10.0)
                                             .clicked()
                                         {
                                             actions.push(AiAction::RemoveReference(index));
@@ -1587,6 +1610,7 @@ impl AiPanel {
                             });
                         ui.add_space(4.0);
                     }
+                        });
                     ui.add_space(2.0);
                 }
                 let inner_width = (input_width - 18.0).max(80.0);
@@ -1623,11 +1647,15 @@ impl AiPanel {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            ui.label(
-                                RichText::new(format!("· {detail}"))
-                                    .size(9.8)
-                                    .color(theme::muted()),
-                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("· {detail}"))
+                                        .size(9.8)
+                                        .color(theme::muted()),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(detail);
                         }
                     });
                     ui.add_space(4.0);
@@ -2008,7 +2036,7 @@ fn draw_composer_menu(
     active_provider_id: &str,
 ) -> (Option<AiAction>, bool) {
     let screen = ctx.screen_rect();
-    let width = 350.0_f32;
+    let width = 350.0_f32.min((screen.width() - 16.0).max(260.0));
     let min_x = screen.left() + 8.0;
     let max_x = (screen.right() - width - 8.0).max(min_x);
     let x = anchor.left().clamp(min_x, max_x);
@@ -2129,7 +2157,7 @@ fn draw_composer_menu(
                             if grouped {
                                 egui::ScrollArea::vertical()
                                     .id_salt("composer-model-groups")
-                                    .max_height(210.0)
+                                    .max_height((anchor.top() - screen.top() - 120.0).clamp(160.0, 420.0))
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
@@ -2209,7 +2237,7 @@ fn draw_composer_menu(
                             } else {
                                 egui::ScrollArea::vertical()
                                     .id_salt("composer-model-choices")
-                                    .max_height(136.0)
+                                    .max_height((anchor.top() - screen.top() - 120.0).clamp(136.0, 360.0))
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
@@ -2525,7 +2553,7 @@ fn draw_context_usage(
     // Prototype .context-pill: one compact 31px ring with just the % inside;
     // the detailed token counts live in the hover tooltip.
     let center = rect.center();
-    let radius = 15.8;
+    let radius = 14.6;
     let painter = ui.painter();
     painter.circle_filled(center, radius, theme::soft());
     let progress = ratio.clamp(0.0, 1.0);
@@ -2540,7 +2568,7 @@ fn draw_context_usage(
                 center.y + radius * angle.sin(),
             ));
         }
-        painter.add(egui::Shape::line(points, Stroke::new(3.2_f32, color)));
+        painter.add(egui::Shape::line(points, Stroke::new(3.0_f32, color)));
     }
     let percent_text = if used > 0 && percent == 0 {
         "<1%".to_string()

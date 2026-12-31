@@ -466,7 +466,7 @@ fn load_first_indexed(
 /// terminal families. Called at start-up and whenever the settings change.
 pub fn install_fonts(ctx: &egui::Context, ui_font: UiFont, terminal_font: TerminalFont) {
     let mut fonts = egui::FontDefinitions::default();
-    let mut loaded = HashSet::new();
+    let mut loaded: HashSet<String> = HashSet::new();
     #[cfg(target_os = "windows")]
     {
     load_first(
@@ -819,28 +819,28 @@ pub fn apply(ctx: &egui::Context, ui: &UiSettings) {
     };
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, blue());
     visuals.hyperlink_color = accent();
-    visuals.window_stroke = egui::Stroke::new(1.0_f32, border());
-    visuals.window_rounding = egui::Rounding::same(12.0);
-    visuals.menu_rounding = egui::Rounding::same(8.0);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, border_strong());
+    visuals.window_rounding = egui::Rounding::same(radius::XL);
+    visuals.menu_rounding = egui::Rounding::same(radius::MD);
     visuals.widgets.noninteractive.bg_fill = panel();
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, soft());
     visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, text());
-    visuals.widgets.noninteractive.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.noninteractive.rounding = egui::Rounding::same(radius::SM);
     visuals.widgets.inactive.bg_fill = panel_alt();
     visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border());
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, text());
-    visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.inactive.rounding = egui::Rounding::same(radius::SM);
     visuals.widgets.hovered.bg_fill = hover_bg();
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent_dim());
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, text());
-    visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.hovered.rounding = egui::Rounding::same(radius::SM);
     visuals.widgets.active.bg_fill = selection();
     visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, accent());
     visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, text());
-    visuals.widgets.active.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.active.rounding = egui::Rounding::same(radius::SM);
     visuals.widgets.open.bg_fill = hover_bg();
     visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, border());
-    visuals.widgets.open.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.open.rounding = egui::Rounding::same(radius::SM);
     let shadow_alpha = if light { 54 } else { 145 };
     visuals.popup_shadow = egui::epaint::Shadow {
         offset: egui::vec2(0.0, 6.0),
@@ -857,11 +857,11 @@ pub fn apply(ctx: &egui::Context, ui: &UiSettings) {
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 4.0);
+    style.spacing.item_spacing = egui::vec2(space::SM, space::XS);
     style.spacing.button_padding = egui::vec2(10.0, 4.0);
-    style.spacing.menu_margin = egui::Margin::same(8.0);
-    style.spacing.window_margin = egui::Margin::same(12.0);
-    style.spacing.interact_size = egui::vec2(36.0, 28.0);
+    style.spacing.menu_margin = egui::Margin::same(space::SM);
+    style.spacing.window_margin = egui::Margin::same(space::MD);
+    style.spacing.interact_size = egui::vec2(36.0, control::ICON);
     style.text_styles.insert(
         egui::TextStyle::Heading,
         egui::FontId::new(ui.ui_font_size + 5.5, heading_family()),
