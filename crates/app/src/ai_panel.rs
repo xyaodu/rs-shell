@@ -124,8 +124,10 @@ pub struct TerminalTargetChoice {
     pub available: bool,
 }
 
-/// One item in the AI header's connector picker. A connector contributes its
-/// bound skills and, when configured, a local stdio MCP server.
+/// One item in the AI header's connector picker. Connectors are multi-select:
+/// every checked connector is mounted for the conversation (bound skills
+/// plus MCP or read-only API tools) and the Agent picks tools as needed;
+/// unchecked connectors are not mounted at all.
 #[derive(Clone)]
 pub struct ConnectorChoice {
     pub id: String,
@@ -133,6 +135,8 @@ pub struct ConnectorChoice {
     pub description: String,
     pub skills: Vec<String>,
     pub has_mcp: bool,
+    /// API service label for API connectors (e.g. "Prometheus 监控").
+    pub api_label: Option<String>,
     pub selected: bool,
 }
 
@@ -1053,7 +1057,7 @@ impl AiPanel {
                     })
                     .response
                     .on_hover_text(i18n::tr(
-                        "选择本对话启用的连接器（MCP + Skill）；只启用勾选连接器绑定的能力",
+                        "选择本对话启用的连接器（可多选，MCP/API 混合）；勾选后自动挂载，Agent 按需调用",
                     ));
                     if !compact_actions {
                         if widgets::small_button(ui, i18n::tr("引用对话…"), Btn::Ghost)
@@ -4719,10 +4723,10 @@ fn connector_menu_contents(
             .color(theme::text()),
     );
     let _ = title.on_hover_text(i18n::tr(
-        "连接器决定当前对话可用的 Skill 与 MCP 工具。切换连接器会重启 Agent 内核并保留可见历史。",
+        "可多选连接器：勾选后自动挂载其 Skill 与 MCP/API 工具，Agent 按需调用；未勾选的不挂载。切换连接器会重启 Agent 内核并保留可见历史。",
     ));
     ui.label(
-        RichText::new(i18n::tr("MCP + Skill · 仅启用勾选连接器绑定的能力"))
+        RichText::new(i18n::tr("可多选 · 勾选后自动挂载，Agent 按需调用"))
             .size(10.0)
             .color(theme::faint()),
     );
@@ -4757,11 +4761,16 @@ fn connector_menu_contents(
         .show(ui, |ui| {
             for choice in connectors {
                 let mut on = selected_ids.contains(&choice.id);
-                let capability = match (choice.skills.is_empty(), choice.has_mcp) {
-                    (false, true) => format!("{} Skill · MCP", choice.skills.len()),
-                    (false, false) => format!("{} Skill", choice.skills.len()),
-                    (true, true) => i18n::tr("仅 MCP").to_string(),
-                    (true, false) => i18n::tr("未绑定技能或 MCP").to_string(),
+                let tool_label = match (&choice.api_label, choice.has_mcp) {
+                    (Some(label), _) => format!("API · {label}"),
+                    (None, true) => "MCP".to_string(),
+                    (None, false) => String::new(),
+                };
+                let capability = match (choice.skills.is_empty(), tool_label.is_empty()) {
+                    (false, false) => format!("{} Skill · {}", choice.skills.len(), tool_label),
+                    (false, true) => format!("{} Skill", choice.skills.len()),
+                    (true, false) => tool_label,
+                    (true, true) => i18n::tr("未绑定技能或工具").to_string(),
                 };
                 let text = format!("{} · {}", choice.name, capability);
                 let mut response = ui.add_enabled(
@@ -5234,6 +5243,7 @@ mod english_render_audit {
                 description: "Read local files".into(),
                 skills: vec!["logs".into(), "release".into()],
                 has_mcp: true,
+                api_label: None,
                 selected: false,
             },
             ConnectorChoice {
@@ -5242,6 +5252,7 @@ mod english_render_audit {
                 description: "Description only".into(),
                 skills: Vec::new(),
                 has_mcp: false,
+                api_label: Some("Prometheus 监控".into()),
                 selected: false,
             },
         ];
@@ -5283,8 +5294,8 @@ mod english_render_audit {
         assert!(
             texts
                 .iter()
-                .any(|text| text.contains("Docs · 未绑定技能或 MCP")),
-            "empty connectors need an explicit empty-capability label: {texts:?}"
+                .any(|text| text.contains("Docs · API · Prometheus 监控")),
+            "API connectors need a service capability label in the multi-select picker: {texts:?}"
         );
         let pos = hit.expect("the Files connector row should be painted");
         paint(vec![egui::Event::PointerMoved(pos)]);

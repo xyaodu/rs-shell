@@ -1334,6 +1334,28 @@ fn modal_width(width: f32, screen_width: f32) -> f32 {
 }
 
 pub fn modal<R>(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    modal_impl(ctx, id, width, None, add)
+}
+
+/// Compact modal for short content (e.g. a type picker): caps the height
+/// instead of stretching the scroll area to the full screen height.
+pub fn modal_compact<R>(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    max_height: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    modal_impl(ctx, id, width, Some(max_height), add)
+}
+
+fn modal_impl<R>(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    max_height: Option<f32>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
     let screen = ctx.screen_rect();
     egui::Area::new(egui::Id::new((id, "overlay")))
         .order(egui::Order::Foreground)
@@ -1371,10 +1393,13 @@ pub fn modal<R>(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut
                     // Area the available height is last frame's size, so a
                     // plain max_height ScrollArea can never grow past its
                     // first-frame height and clips the footer buttons.
+                    let scroll_max = max_height
+                        .map(|h| h.min((screen.height() - 32.0).max(240.0)))
+                        .unwrap_or_else(|| (screen.height() - 32.0).max(240.0));
                     egui::ScrollArea::vertical()
                         .id_salt((id, "modal-scroll"))
-                        .max_height((screen.height() - 32.0).max(240.0))
-                        .min_scrolled_height((screen.height() - 32.0).max(240.0))
+                        .max_height(scroll_max)
+                        .min_scrolled_height(scroll_max)
                         .auto_shrink([false, true])
                         .show(ui, |ui| add(ui))
                         .inner

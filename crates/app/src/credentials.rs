@@ -179,6 +179,10 @@ pub struct SecretStore {
     /// remains the legacy/active-key slot for older configs.
     #[serde(default)]
     pub provider_api_keys: BTreeMap<String, String>,
+    /// Per-API-connector encrypted credentials (bearer token / basic
+    /// password), keyed by connector id. Plaintext never enters config.
+    #[serde(default)]
+    pub connector_api_secrets: BTreeMap<String, String>,
 }
 
 impl Default for SecretStore {
@@ -188,6 +192,7 @@ impl Default for SecretStore {
             profiles: BTreeMap::new(),
             api_key: None,
             provider_api_keys: BTreeMap::new(),
+            connector_api_secrets: BTreeMap::new(),
         }
     }
 }
@@ -387,6 +392,43 @@ impl SecretStore {
             );
         }
         Ok(())
+    }
+
+    pub fn connector_api_secret(&self, connector_id: &str) -> Result<Option<String>, String> {
+        let Some(blob) = self.connector_api_secrets.get(connector_id) else {
+            return Ok(None);
+        };
+        decrypt_secret(blob).map(Some)
+    }
+
+    pub fn has_connector_api_secret(&self, connector_id: &str) -> bool {
+        self.connector_api_secrets.contains_key(connector_id)
+    }
+
+    pub fn store_connector_api_secret(
+        &mut self,
+        connector_id: &str,
+        secret: &str,
+    ) -> Result<(), String> {
+        if connector_id.trim().is_empty() {
+            return Ok(());
+        }
+        if let Some(old) = self.connector_api_secrets.get(connector_id) {
+            cleanup_stored_secret(old);
+        }
+        if secret.is_empty() {
+            self.connector_api_secrets.remove(connector_id);
+        } else {
+            self.connector_api_secrets
+                .insert(connector_id.to_string(), encrypt_secret(secret)?);
+        }
+        Ok(())
+    }
+
+    pub fn remove_connector_api_secret(&mut self, connector_id: &str) {
+        if let Some(old) = self.connector_api_secrets.remove(connector_id) {
+            cleanup_stored_secret(&old);
+        }
     }
 
     pub fn remove_provider_api_key(&mut self, provider_id: &str) {

@@ -116,12 +116,31 @@ pub const BUILTIN_SKILLS: &[(&str, &str)] = &[
         "docker-triage",
         include_str!("../resources/skills/docker-triage/SKILL.md"),
     ),
+    // API query skills: one independent skill per API connector service,
+    // bound to the matching API connector (API+Skill add flow).
+    (
+        "prometheus-query",
+        include_str!("../resources/skills/prometheus-query/SKILL.md"),
+    ),
+    (
+        "loki-query",
+        include_str!("../resources/skills/loki-query/SKILL.md"),
+    ),
+    (
+        "tempo-query",
+        include_str!("../resources/skills/tempo-query/SKILL.md"),
+    ),
+    (
+        "cloud-native-query",
+        include_str!("../resources/skills/cloud-native-query/SKILL.md"),
+    ),
 ];
 
 fn builtin_category(name: &str) -> &'static str {
     match name {
         "service-triage" | "disk-triage" | "network-triage" => "操作系统",
-        "nginx-triage" | "docker-triage" => "云原生",
+        "nginx-triage" | "docker-triage" | "cloud-native-query" => "云原生",
+        "prometheus-query" | "loki-query" | "tempo-query" => "可观测性",
         _ => "未分类",
     }
 }
@@ -606,6 +625,11 @@ mod tests {
         assert_eq!(category("service-triage"), Some("操作系统"));
         assert_eq!(category("nginx-triage"), Some("云原生"));
         assert_eq!(category("docker-triage"), Some("云原生"));
+        // One independent query skill per API connector service.
+        assert_eq!(category("prometheus-query"), Some("可观测性"));
+        assert_eq!(category("loki-query"), Some("可观测性"));
+        assert_eq!(category("tempo-query"), Some("可观测性"));
+        assert_eq!(category("cloud-native-query"), Some("云原生"));
 
         let root = tmp("categories");
         for (relative, body) in [
@@ -636,5 +660,27 @@ mod tests {
         assert_eq!(find("docker-cleanup"), Some("cloud-native"));
         assert_eq!(find("linux-package"), Some("操作系统"));
         assert_eq!(find("misc-plain"), Some("未分类"));
+    }
+
+    #[test]
+    fn builtin_skills_are_substantial_and_scan_low_risk() {
+        let builtins = builtin_skills(Path::new("unused-target"));
+        assert_eq!(builtins.len(), 9);
+        for skill in &builtins {
+            assert!(
+                skill.content.lines().count() >= 60,
+                "{} is too thin ({} lines)",
+                skill.name,
+                skill.content.lines().count()
+            );
+            assert_eq!(
+                skill.safety.level,
+                SkillRisk::Low,
+                "{} must pass the static scan without findings: {:?}",
+                skill.name,
+                skill.safety.findings
+            );
+            assert!(!skill.description.trim().is_empty(), "{}", skill.name);
+        }
     }
 }

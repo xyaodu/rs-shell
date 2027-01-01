@@ -120,6 +120,12 @@ pub struct AgentConfig {
     /// Model-facing tool definitions discovered from those MCP servers. Filled
     /// by the worker before the first model request.
     pub mcp_tools: Vec<Value>,
+    /// Read-only API connectors selected for this conversation, with
+    /// credentials already resolved in memory by the host app.
+    pub api_connectors: Vec<crate::api_connectors::ApiConnectorRuntime>,
+    /// Model-facing tool definitions for those API connectors. Filled by
+    /// the worker before the first model request.
+    pub api_tools: Vec<Value>,
 }
 
 impl AgentConfig {
@@ -424,6 +430,20 @@ fn worker_main(
     // header.
     let mut mcp = crate::mcp::McpHub::connect(&config.mcp_servers);
     config.mcp_tools = mcp.tool_definitions();
+    // API connectors follow the same explicit-selection gate as MCP; all
+    // their tools are read-only GET queries validated in Rust.
+    let mut api_hub = crate::api_connectors::ApiHub::connect(&config.api_connectors);
+    config.api_tools = api_hub.tool_definitions();
+    if !api_hub.errors().is_empty() {
+        eprintln!(
+            "API connector startup errors: {}",
+            api_hub.errors().join(" | ")
+        );
+        config.extra_prompt.push_str(&format!(
+            "\n\n## API 连接器配置无效\n有 {} 个 API 连接器配置无效，对应工具不可用，不要声称已经调用。\n",
+            api_hub.errors().len()
+        ));
+    }
     if !mcp.errors().is_empty() {
         eprintln!(
             "MCP connector startup errors: {}",
@@ -445,6 +465,7 @@ fn worker_main(
                 rt.block_on(run_prompt(
                     &config,
                     &mut mcp,
+                    &mut api_hub,
                     &http,
                     &mut messages,
                     prompt,
@@ -465,6 +486,7 @@ fn worker_main(
 async fn run_prompt(
     config: &AgentConfig,
     mcp: &mut crate::mcp::McpHub,
+    api_hub: &mut crate::api_connectors::ApiHub,
     http: &reqwest::Client,
     messages: &mut Vec<Value>,
     prompt: String,
@@ -710,6 +732,15 @@ async fn run_prompt(
                 } else {
                     waiting.push((index, reply_rx));
                 }
+            } else if let Some(result) = api_hub.call_tool(&call.name, &args) {
+                replies[index] = Some(match result {
+                    Ok(output) => {
+                        ToolReply::ok(wrap_untrusted(&format!("API 工具 {}", call.name), &output))
+                    }
+                    Err(error) => {
+                        ToolReply::err(wrap_untrusted(&format!("API 工具 {}", call.name), &error))
+                    }
+                });
             } else if let Some(result) = mcp.call_tool(&call.name, &args) {
                 replies[index] = Some(match result {
                     Ok(output) => {
@@ -2199,6 +2230,7 @@ fn tool_definitions_for(config: &AgentConfig) -> Vec<Value> {
         });
     }
     tools.extend(config.mcp_tools.iter().cloned());
+    tools.extend(config.api_tools.iter().cloned());
     tools
 }
 
@@ -3318,6 +3350,8 @@ mod tests {
             deepseek_thinking: ReasoningEffort::Off,
             mcp_servers: Vec::new(),
             mcp_tools: Vec::new(),
+            api_connectors: Vec::new(),
+            api_tools: Vec::new(),
         }
     }
 
@@ -3917,9 +3951,11 @@ mod tests {
             .unwrap();
         let http = reqwest::Client::new();
         let mut mcp = crate::mcp::McpHub::connect(&[]);
+        let mut api_hub = crate::api_connectors::ApiHub::connect(&[]);
         rt.block_on(run_prompt(
             &config,
             &mut mcp,
+            &mut api_hub,
             &http,
             &mut messages,
             "继续执行".into(),

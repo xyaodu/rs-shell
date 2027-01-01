@@ -1,21 +1,113 @@
 ---
 name: disk-triage
-description: Diagnose full disks, exhausted inodes, or oversized files and logs on the remote SSH server. Use when the user reports No space left on device, disk usage alerts, or writes failing.
+description: Diagnose a full disk, exhausted inodes, oversized logs or files, and space that stays used after deletion on the remote SSH server. Covers filesystem capacity, directory growth, journal and log usage, deleted-but-open files, and Docker or package-cache growth. Use when the user reports No space left on device, disk alerts, writes failing, or services failing because the disk is full.
 ---
 
 # 磁盘与 inode 排查
 
-所有远端命令通过 `terminal_execute` 执行（受 rs-shell 审批控制）；如果被只读模式拒绝，只输出建议命令让用户手动执行。
+所有远端命令通过 `terminal_execute` 执行，每次执行都会经过 rs-shell 审批。进入排查后，先用 `session_info` 确认当前模式与目标主机；纯问候或尚未进入排查时不要调用工具。
 
-## 采集
+## 触发条件
 
-1. `df -hP` 查看各挂载点容量；`df -iP` 查看 inode。
-2. 对占用最高的挂载点：`du -x -h -d 1 <mount> 2>/dev/null | sort -h | tail -n 15`。
-3. 常见日志大户：`journalctl --disk-usage`；`ls -lh /var/log/*.log 2>/dev/null | sort -k5 -h | tail`。
-4. 如果是 inode 满：`find <mount> -xdev -type f 2>/dev/null | sed 's#/[^/]*$##' | sort | uniq -c | sort -n | tail`.
+### 适用
 
-## 修复（需用户批准）
+- 用户报告 No space left on device、磁盘告警、写入失败、上传失败；服务因磁盘满起不来、日志写不进去、数据库报错空间不足。
+- 用户问「磁盘被什么占满了」「哪个目录最大」「删了文件空间为什么没回来」。
 
-- 清理日志优先使用服务自带命令：`journalctl --vacuum-size=200M`、`logrotate -f /etc/logrotate.conf`。
-- 删除文件前必须列出精确路径与大小，并说明影响；不要对不确定的目录使用通配符递归删除。
-- 如果 `df` 显示已删除但空间未释放：`lsof +L1 2>/dev/null | head` 找持有句柄的进程，再与用户确认是否重启该进程。
+### 不适用
+
+- 内存不足或进程被 OOM 杀掉：那是内存问题，转 service-triage 的资源排查；磁盘硬件故障、文件系统损坏、只读挂载（remount-ro）：只做只读采集并如实汇报，不尝试修复文件系统。
+- 扩容云盘、调整分区/LVM：属于变更操作，先给出容量证据，由用户决定是否扩容。
+
+## 工作原则
+
+- 先只读采集，后下结论；没有真实输出支撑的判断只能标为「待验证」；证据驱动：结论引用 df/du 的实际数字，写明挂载点、已用百分比与最大目录。
+- 一次一条命令：du 扫描大目录可能很慢，逐层缩小范围，不对根目录做无界全盘扫描；先分清是容量满还是 inode 满，两者的清理对象完全不同。
+- 清理前先识别归属：每个候选文件/目录都要说清属于哪个服务、删了有什么影响；输出量有界：du、find、ls 都带排序与 tail/head 截断。
+
+## 分步排查
+
+### 第 1 步：确认哪个挂载点满、是容量还是 inode
+
+- 命令：`df -hP`
+- 解读：看 Use% 接近或等于 100% 的挂载点及其挂载路径，记下可用空间。
+- 命令：`df -iP`
+- 解读：IUse% 满而容量未满，说明小文件数量耗尽 inode，转第 4 步。
+- 分支：两个都未满但应用报空间不足，检查应用所在目录的实际挂载点，以及是否有配额或单文件大小限制，不要直接下「磁盘没满」的结论。
+
+### 第 2 步：逐层定位大目录
+
+- 命令：`du -x -h -d 1 <mount> 2>/dev/null | sort -h | tail -n 15`
+- 解读：`-x` 不跨文件系统；找占比最大的子目录，对它重复同一命令逐层下钻，直到定位到具体目录。
+- 分支：du 结果与 df 已用空间差很多，怀疑已删除但被进程持有的文件，转第 5 步。
+- 分支：最大目录在 /var/log、/var/lib/docker、应用数据目录时，分别按第 3 步的对应项核对归属。
+
+### 第 3 步：核对常见大户的归属与可清理性
+
+- 系统日志：`journalctl --disk-usage`，看 journal 占用总量。
+- 文本日志：`ls -lh /var/log/*.log 2>/dev/null | sort -k5 -h | tail -n 10`，注意已轮转的压缩日志也要算。
+- Docker 占用：`docker system df`（无 Docker 时跳过），分清镜像、容器可写层、卷、构建缓存各占多少。
+- 包管理缓存与旧内核：`du -sh /var/cache/apt 2>/dev/null` 或对应发行版的缓存目录，先报数字再谈清理。
+- 核心转储与临时文件：`du -sh /var/crash /tmp 2>/dev/null`，确认是否有异常堆积。
+- 解读：每项都标注「可安全清理 / 需服务方确认 / 不可动」，不要把数据目录当缓存处理。
+
+### 第 4 步：inode 满时定位小文件堆积
+
+- 命令：`find <mount> -xdev -type f 2>/dev/null | sed 's#/[^/]*$##' | sort | uniq -c | sort -n | tail -n 10`
+- 解读：输出文件数最多的目录；常见于会话文件、缓存分片、邮件队列、未清理的临时文件。
+- 分支：扫描很慢时，先对第 2 步定位到的大目录范围执行同一命令缩小范围，并向用户说明扫描耗时。
+- 解读：确认堆积目录的归属服务与产生原因（是否还在持续生成），只清存量不清源头会很快再满。
+
+### 第 5 步：删了文件但空间没释放
+
+- 命令：`lsof +L1 2>/dev/null | head -n 20`
+- 解读：看 COMMAND、PID 与 SIZE 列，确认是哪个进程还持有已删除文件的大句柄。
+- 分支：lsof 不存在时，改用 `ls -l /proc/*/fd 2>/dev/null | grep deleted | head -n 20` 做粗查。
+- 处理原则：空间要等进程关闭句柄或重启后才释放；是否重启该进程由用户决定，先说明影响。
+
+## 常见故障模式对照表
+
+| 现象 | 可能根因 | 验证方法 |
+| --- | --- | --- |
+| df 100%，du 定位到 /var/log | 日志无轮转或单服务刷日志 | ls -lh 看大日志，查 logrotate 配置是否存在 |
+| df 100%，du 总和远小于 df 已用 | 已删除文件被进程持有 | lsof +L1 查持有句柄的进程与大小 |
+| 容量未满但写文件失败 | inode 耗尽 | df -iP 看 IUse%，再定位小文件目录 |
+| /var/lib/docker 持续膨胀 | 旧镜像、构建缓存、容器日志 | docker system df 分项核对 |
+| 数据库目录暴涨 | 慢查询日志、二进制日志、临时表 | du 下钻到具体文件，先报数字不擅自删 |
+| 某应用目录突然变大 | 转储文件、上传未清理、备份堆积 | ls -lht 看最新大文件与生成时间 |
+| 清理后很快又满 | 产生源头未停（刷日志/堆积任务） | 清理后复测 df，观察增长速度与写入进程 |
+
+## 修复动作分级
+
+### 只读动作（仍逐条走审批执行）
+
+- df、du、ls、find 统计、journalctl --disk-usage、docker system df、lsof 等采集命令。
+
+### 需审批的写操作（先列清单与预计释放量，再逐条执行）
+
+- 日志收缩优先用服务自带命令：`journalctl --vacuum-size=200M`；轮转用 `logrotate -f /etc/logrotate.conf`。
+- 删除已确认归属的旧日志、过期备份、包缓存：逐项列出精确路径与大小。
+- Docker 清理只做明确范围的项（如悬空镜像），并先展示 `docker system df` 的分项数字。
+- 重启持有已删除文件句柄的进程：说明服务中断影响，用户确认后再执行。
+
+### 高风险动作（禁止擅自做，必须用户明确批准）
+
+- 对不确定用途的目录做通配符递归删除，或删除整个数据目录。
+- 删除数据库数据文件、消息队列数据、未确认的备份。
+- 删除 Docker 卷、仍在使用的镜像或容器。
+- 截断正在写入的业务日志文件而不通知服务方。
+- 调整分区、LVM、文件系统参数来「腾空间」。
+
+## 修复后验证
+
+1. `df -hP` 与 `df -iP` 复测，确认目标挂载点使用率下降到安全水位。
+2. 对清理过的目录再跑一次 du，核对实际释放量与预期是否一致。
+3. 此前因磁盘满失败的服务，按 service-triage 复查状态与日志。
+4. 观察一段时间内的增长速度；仍快速增长说明源头未解决，回到第 3/4 步定位产生方。
+5. 把清理清单、释放量与复测数字汇报给用户，未清理项说明保留原因。
+
+## 安全边界
+
+- 远端命令一律走 `terminal_execute` 逐条审批，一次一条，删除类命令尤其要单独成条；只读模式被拒时：停止重试，只在回答中给出可复制的单行命令，并提示用户切到「读写」模式或手动执行后贴回输出。
+- 不声称未执行的命令已执行；没有工具返回的真实输出，就明确说尚未执行；不删除不确定用途的数据、容器或卷；删除前列出精确路径、大小与影响，等用户确认。
+- 不改防火墙或路由来处理磁盘问题；与本排查无关的变更不顺带执行；以当前登录用户权限为准；du 出现大量 Permission denied 时如实说明统计不完整，不尝试提权手段。
