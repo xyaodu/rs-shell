@@ -8,7 +8,7 @@
 <p align="center"><b>A pure-Rust SSH / SFTP workbench with a built-in, auditable AI Agent</b></p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.4.1-blue.svg" alt="version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.5.0-blue.svg" alt="version"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2021-orange.svg?logo=rust" alt="Rust"></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="license"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2F%20macOS%20Universal-lightgrey.svg" alt="platform">
@@ -64,14 +64,15 @@ Scope: this is download-package size, not startup time, memory use or a performa
 - Local knowledge base (allowlisted folders, offline lexical index, line references), categorised skill centre, recent tasks, approval log and artifact preview.
 - Instant Simplified Chinese / English switching; light and dark themes; Windows x64 and macOS Universal releases.
 
-## What's new in v1.4.1
+## What's new in v1.5.0
 
-- **Connectors (MCP + Skill)**: redesigned connector editor with a searchable multi-select skill dropdown and MCP-only mode (no skills required).
-- **Multi-format MCP client**: large scrollable monospace config editor supporting standard `mcpServers` JSON (`url` + `headers` or `command` + `args` + `env`), remote Streamable HTTP URLs, and local `stdio` commands, plus Paste / Copy / async Test connection and tool preview.
-- **Terminal & UI polish**: compact terminal tab strip and header chrome, saved connections picker on the `+` button, dark copyable command code blocks in AI replies, and staying in Settings after Save & apply.
-- **Windows fixes**: proper GBK/CP936 stderr decoding, CRLF normalization for multi-line JSON, and `CREATE_NO_WINDOW` for MCP subprocesses.
+- **Typed connector creation**: pick MCP+Skill, MCP only, API+Skill, or API only when adding a connector; the skill binding UI only appears when a skill is part of the type.
+- **Cloud-native API connectors**: read-only Kubernetes, Prometheus, Loki, and Tempo connectors with config forms, connection test, and agent tools; credentials are encrypted locally and never written to the config file.
+- **Multi-select mounting**: select several connectors (MCP/API mixed) in a conversation; their tools mount automatically and the agent calls them as needed.
+- **Richer built-in skills**: the five triage skills are greatly expanded, plus four separate query skills for Prometheus, Loki, Tempo, and cloud-native APIs.
+- **Full UI refinement**: all icons redrawn, unified type/control scales, responsive modals and scroll areas, and a new toggle for clearing agent context when deselecting the target terminal (default keeps prior behavior).
 
-Read the [v1.4.1 release notes](docs/release-notes-v1.4.1.md) and [CHANGELOG](CHANGELOG.md) for details.
+Read the [v1.5.0 release notes](docs/release-notes-v1.5.0.md) and [CHANGELOG](CHANGELOG.md) for details.
 
 ## Quick Start
 
@@ -118,5 +119,5 @@ Run: Windows `.\target\release\rs-shell.exe`, macOS `./target/release/rs-shell`.
 
 ## Documentation and License
 
-- [Changelog](CHANGELOG.md) · [v1.4.1 release notes](docs/release-notes-v1.4.1.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
+- [Changelog](CHANGELOG.md) · [v1.5.0 release notes](docs/release-notes-v1.5.0.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 - License: dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

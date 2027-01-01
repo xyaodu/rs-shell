@@ -2,6 +2,22 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.5.0] - 2027-01-01
+
+### 新增
+
+- **连接器类型选择**：点击添加连接器先弹类型选择（MCP+Skill / 仅 MCP / API+Skill / 仅 API），不选 Skill 时不显示绑定技能界面；旧连接器数据兼容加载。
+- **云原生 API 连接器**：首批支持 Kubernetes、Prometheus、Loki、Tempo 只读查询，含配置表单（地址、认证、超时、CA、TLS 选项）、连通性测试与 Agent 只读工具；参数逐项校验，Secret 类资源不开放，凭据加密存本机、不进配置文件，结果按不可信数据包裹。
+- **Agent 多选挂载**：对话顶部可多选连接器（MCP/API 混合），选中自动挂载工具、Agent 按需调用，未选中不挂载。
+- **内置技能补全与新增**：service/disk/network/nginx/docker 五个排查技能大幅扩充；新增 prometheus-query、loki-query、tempo-query、cloud-native-query 四个独立查询技能。
+- **上下文清理开关**：设置 → Agent 与技能新增「取消选中/关闭目标终端时清理 Agent 上下文」开关，默认开启保持原行为；关闭后保留上下文并注入目标核对提醒。
+
+### 界面与交互
+
+- 全页面 UI 精细化：间距对齐、溢出截断、窄窗口响应式、滚动区高度、空状态统一；弹窗宽度随屏收窄并可滚动。
+- 图标全应用重绘：统一线宽与圆角接头的矢量绘制，左侧菜单 8 个图标重做，修复「产出文件」与「设置」共用图标的语义错误。
+- 字号与按钮高度刻度统一，英文模式补齐未译 UI 词条。
+
 ## [1.4.1] - 2026-12-29
 
 ### 新增
