@@ -323,11 +323,14 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "回到底部" => "Scroll to bottom",
 
         // ---- Connectors (MCP + Skill) ----
-        "选择本对话启用的连接器（MCP + Skill）；只启用勾选连接器绑定的能力" => "Choose connectors for this chat (MCP + Skill); only their bound capabilities are enabled",
+        "选择本对话启用的连接器（可多选，MCP/API 混合）；勾选后自动挂载，Agent 按需调用" => "Choose connectors for this chat (multi-select, MCP/API mixed); checked ones mount automatically for the Agent to call as needed",
         "连接器决定当前对话可用的 Skill 与 MCP 工具。切换连接器会重启 Agent 内核并保留可见历史。" => "Connectors decide which skills and MCP tools this conversation can use. Switching restarts the Agent engine while keeping the visible history.",
         "MCP + Skill · 仅启用勾选连接器绑定的能力" => "MCP + Skill · only bound capabilities of checked connectors are enabled",
         "本轮运行中，连接器已锁定" => "Connectors are locked while this turn is running",
         "尚未配置连接器，请到「设置 → 连接器」添加。" => "No connectors configured yet. Add one in Settings → Connectors.",
+        "可多选连接器：勾选后自动挂载其 Skill 与 MCP/API 工具，Agent 按需调用；未勾选的不挂载。切换连接器会重启 Agent 内核并保留可见历史。" => "Multi-select connectors: checked ones mount their skills and MCP/API tools automatically for the Agent to call as needed; unchecked ones are not mounted. Switching restarts the Agent engine while keeping the visible history.",
+        "可多选 · 勾选后自动挂载，Agent 按需调用" => "Multi-select · checked connectors mount automatically",
+        "未绑定技能或工具" => "No skills or tools bound",
         "仅 MCP" => "MCP only",
         "未绑定技能或 MCP" => "No bound skills or MCP",
 
@@ -336,6 +339,12 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "显示内容" => "Show content",
         "关闭 (Esc)" => "Close (Esc)",
 
+        "未配置模型" => "No model configured",
+        "缓存命中率：暂无（模型未上报缓存用量）" => "Cache hit rate: n/a (the model did not report cache usage)",
+        "输出速率：暂无（上一轮没有模型用量或耗时）" => "Output rate: n/a (no model usage or timing from the last turn)",
+        "约 " => "About ",
+        "写入输入行（不回车）" => "Type into input line (no Enter)",
+        "错误" => "Error",
         _ => return None,
     })
 }

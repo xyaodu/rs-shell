@@ -12,6 +12,7 @@
 
 pub mod agent;
 pub mod ai;
+pub mod api_connectors;
 pub mod analysis;
 pub mod config;
 pub mod knowledge;

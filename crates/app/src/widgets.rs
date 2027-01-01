@@ -74,14 +74,30 @@ pub fn paint_triangle(
     painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
+/// One stroke scale for every drawn icon in the app: weight grows gently
+/// with glyph size so small and large icons share the same visual weight.
+pub fn icon_stroke(size: f32) -> f32 {
+    (size * 0.105).clamp(1.3, 1.75)
+}
+
+/// Polyline with round joins/caps (egui strokes alone have butt caps, which
+/// look clipped at icon sizes).
+pub fn paint_icon_line(painter: &egui::Painter, points: &[Pos2], stroke: Stroke) {
+    painter.add(Shape::line(points.to_vec(), stroke));
+    for point in points {
+        painter.circle_filled(*point, stroke.width * 0.5, stroke.color);
+    }
+}
+
 pub fn search_icon(ui: &mut Ui, color: Color32) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
     let center = rect.center() - Vec2::new(1.0, 1.0);
-    ui.painter()
-        .circle_stroke(center, 4.2, Stroke::new(1.2_f32, color));
-    ui.painter().line_segment(
-        [center + Vec2::new(3.1, 3.1), center + Vec2::new(6.4, 6.4)],
-        Stroke::new(1.2_f32, color),
+    let stroke = Stroke::new(icon_stroke(14.0), color);
+    ui.painter().circle_stroke(center, 4.4, stroke);
+    paint_icon_line(
+        ui.painter(),
+        &[center + Vec2::new(3.2, 3.2), center + Vec2::new(6.6, 6.6)],
+        stroke,
     );
     response
 }
@@ -131,7 +147,8 @@ fn button_palette(kind: Btn, enabled: bool, hovered: bool, pressed: bool) -> But
     if !enabled {
         fill = match kind {
             Btn::Primary => theme::accent_dim(),
-            _ => fill,
+            Btn::Ghost | Btn::Outline | Btn::Subtle => Color32::TRANSPARENT,
+            _ => theme::alpha(fill, 90),
         };
         text = theme::faint();
         stroke.color = theme::soft();
@@ -139,6 +156,7 @@ fn button_palette(kind: Btn, enabled: bool, hovered: bool, pressed: bool) -> But
         match kind {
             Btn::Primary => fill = theme::accent_dark(),
             Btn::Subtle => fill = theme::selection(),
+            Btn::Danger => fill = mix(fill, theme::danger(), 0.18),
             _ => fill = mix(fill, theme::accent(), 0.18),
         }
     } else if hovered {
@@ -153,7 +171,8 @@ fn button_palette(kind: Btn, enabled: bool, hovered: bool, pressed: bool) -> But
                 fill = theme::hover_bg();
                 text = theme::text();
             }
-            Btn::Accent | Btn::Danger => fill = mix(fill, theme::accent(), 0.10),
+            Btn::Accent => fill = mix(fill, theme::accent(), 0.10),
+            Btn::Danger => fill = mix(fill, theme::danger(), 0.10),
         }
     }
     ButtonPalette { fill, stroke, text }
@@ -246,7 +265,8 @@ fn button_sized_impl(
     full_width: bool,
 ) -> Response {
     let enabled = ui.is_enabled();
-    let font = FontId::proportional(font_size);
+    let height = theme::snap_control_height(height);
+    let font = FontId::proportional(theme::snap_text_size(font_size));
     let pad_x = match kind {
         Btn::Subtle => 7.0,
         Btn::Accent | Btn::Danger => 9.0,
@@ -313,7 +333,7 @@ fn paint_button_icon(
     match icon {
         ButtonIcon::Plus => {
             let half = size * 0.36;
-            let stroke = Stroke::new(1.6_f32, color);
+            let stroke = Stroke::new(icon_stroke(size), color);
             painter.line_segment(
                 [
                     Pos2::new(center.x - half, center.y),
@@ -337,7 +357,7 @@ fn paint_button_icon(
             );
         }
         ButtonIcon::Export | ButtonIcon::Import => {
-            let stroke = Stroke::new(1.55_f32, color);
+            let stroke = Stroke::new(icon_stroke(size), color);
             let left = center.x - size * 0.41;
             let right = center.x + size * 0.41;
             let bottom = center.y + size * 0.43;
@@ -390,7 +410,7 @@ fn paint_button_icon(
             );
         }
         ButtonIcon::Tunnel => {
-            let stroke = Stroke::new(1.55_f32, color);
+            let stroke = Stroke::new(icon_stroke(size), color);
             let left = center.x - size * 0.42;
             let right = center.x + size * 0.42;
             let top = center.y - size * 0.17;
@@ -433,7 +453,7 @@ fn paint_button_icon(
             );
         }
         ButtonIcon::Close => {
-            let stroke = Stroke::new(1.6_f32, color);
+            let stroke = Stroke::new(icon_stroke(size), color);
             let half = size * 0.27;
             painter.line_segment(
                 [
@@ -457,7 +477,7 @@ fn paint_button_icon(
                     Pos2::new(center.x - half, center.y),
                     Pos2::new(center.x + half, center.y),
                 ],
-                Stroke::new(1.6_f32, color),
+                Stroke::new(icon_stroke(size), color),
             );
         }
         ButtonIcon::Maximize => {
@@ -469,7 +489,7 @@ fn paint_button_icon(
                     Pos2::new(center.x + half, center.y + half),
                     Pos2::new(center.x - half, center.y + half),
                 ],
-                Stroke::new(1.45_f32, color),
+                Stroke::new(icon_stroke(size), color),
             ));
         }
         ButtonIcon::ChevronLeft | ButtonIcon::ChevronRight => {
@@ -478,14 +498,15 @@ fn paint_button_icon(
             } else {
                 -1.0
             };
-            painter.add(Shape::line(
-                vec![
+            paint_icon_line(
+                painter,
+                &[
                     Pos2::new(center.x + direction * size * 0.14, center.y - size * 0.30),
                     Pos2::new(center.x - direction * size * 0.16, center.y),
                     Pos2::new(center.x + direction * size * 0.14, center.y + size * 0.30),
                 ],
-                Stroke::new(1.6_f32, color),
-            ));
+                Stroke::new(icon_stroke(size), color),
+            );
         }
     }
 }
@@ -501,7 +522,8 @@ pub fn icon_label_button(
     icon: ButtonIcon,
 ) -> Response {
     let enabled = ui.is_enabled();
-    let font = FontId::proportional(font_size);
+    let height = theme::snap_control_height(height);
+    let font = FontId::proportional(theme::snap_text_size(font_size));
     let icon_size = 14.0;
     let gap = 6.0;
     let pad_x = 12.0;
@@ -550,15 +572,15 @@ pub fn block_button(ui: &mut Ui, label: &str, kind: Btn, height: f32, font_size:
 }
 
 pub fn button(ui: &mut Ui, label: &str, kind: Btn) -> Response {
-    button_sized(ui, label, kind, 27.0, 12.0)
+    button_sized(ui, label, kind, theme::control::MD, theme::text_size::BODY)
 }
 
 pub fn small_button(ui: &mut Ui, label: &str, kind: Btn) -> Response {
-    button_sized(ui, label, kind, 23.0, 11.0)
+    button_sized(ui, label, kind, theme::control::SM, theme::text_size::SMALL)
 }
 
 pub fn icon_button(ui: &mut Ui, icon: ButtonIcon, label: &str) -> Response {
-    icon_button_sized(ui, icon, label, Btn::Subtle, 22.0, 16.0)
+    icon_button_sized(ui, icon, label, Btn::Subtle, theme::control::SM, 15.0)
 }
 
 /// An icon-only button with a caller-chosen tone and square height. Used by
@@ -571,6 +593,7 @@ pub fn icon_button_sized(
     height: f32,
     icon_size: f32,
 ) -> Response {
+    let height = theme::snap_control_height(height).min(theme::control::MD);
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(height), Sense::click());
     let enabled = ui.is_enabled();
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
@@ -608,14 +631,14 @@ pub fn pill(
     bg: Color32,
     border: Option<Color32>,
 ) -> Response {
-    let font = FontId::proportional(10.5);
+    let font = FontId::proportional(10.0);
     let width = ui.fonts(|fonts| {
         fonts
             .layout_no_wrap(text.to_owned(), font.clone(), fg)
             .size()
             .x
     }) + 14.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width.max(26.0), 23.0), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width.max(26.0), theme::control::SM), Sense::hover());
     if bg != Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
     }
@@ -647,7 +670,7 @@ pub fn chip(
     });
     let dot_space = if dot_color.is_some() { 11.0 } else { 0.0 };
     let width = text_width + dot_space + 20.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 23.0), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, theme::control::SM), Sense::hover());
     ui.painter().rect_filled(rect, Rounding::same(12.0), bg);
     if let Some(border) = border {
         ui.painter()
@@ -708,7 +731,7 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
             .x
     });
     let width = label_width + 20.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, theme::control::SM), Sense::click());
     let enabled = ui.is_enabled();
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *checked, label)
@@ -742,12 +765,11 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
         ),
     );
     if *checked {
-        let stroke = Stroke::new(1.6_f32, theme::accent_text());
+        let stroke = Stroke::new(icon_stroke(14.0), theme::accent_text());
         let p1 = Pos2::new(box_rect.left() + 2.6, box_rect.center().y);
         let p2 = Pos2::new(box_rect.left() + 5.2, box_rect.bottom() - 3.2);
         let p3 = Pos2::new(box_rect.right() - 2.4, box_rect.top() + 3.0);
-        ui.painter().line_segment([p1, p2], stroke);
-        ui.painter().line_segment([p2, p3], stroke);
+        paint_icon_line(ui.painter(), &[p1, p2, p3], stroke);
     }
     ui.painter().text(
         Pos2::new(rect.left() + 19.0, rect.center().y),
@@ -777,7 +799,7 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
 
 /// Compact segmented control. Returns true when the selection changed.
 pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
-    let font = FontId::proportional(11.5);
+    let font = FontId::proportional(11.0);
     let widths: Vec<f32> = options
         .iter()
         .map(|(_, label)| {
@@ -790,7 +812,7 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T,
         })
         .collect();
     let total_width: f32 = widths.iter().sum::<f32>() + 4.0;
-    let height = 26.0;
+    let height = theme::control::MD;
     let (rect, group_response) =
         ui.allocate_exact_size(Vec2::new(total_width, height), Sense::hover());
     let group_id = group_response.id;
@@ -812,7 +834,7 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T,
         let mut response =
             ui.interact(item_rect, group_id.with(("segment", index)), Sense::click());
         let active = *option == *value;
-        let hovered = response.hovered();
+        let hovered = enabled && response.hovered();
         response.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::RadioButton, enabled, active, *label)
         });
@@ -869,14 +891,21 @@ fn input_impl(
     let font = if mono {
         FontId::monospace(12.0)
     } else {
-        FontId::proportional(12.5)
+        FontId::proportional(12.0)
+    };
+    // Single-line inputs share the button height scale; multiline editors
+    // keep their caller-chosen height.
+    let height = if multiline {
+        height
+    } else {
+        theme::snap_control_height(height)
     };
     let reserved_width = width.max(24.0);
-    let inner_width = (reserved_width - 20.0).max(12.0);
+    let inner_width = (reserved_width - 18.0).max(12.0);
     let inner_height = (height - 10.0).max(16.0);
     let frame = egui::Frame::none()
         .fill(theme::input_bg())
-        .stroke(Stroke::new(1.0_f32, theme::border()))
+        .stroke(Stroke::new(1.0_f32, theme::border_strong()))
         .rounding(Rounding::same(8.0))
         .inner_margin(Margin::symmetric(9.0, 5.0));
     let (response, frame_rect) = ui
@@ -926,7 +955,7 @@ fn input_impl(
         ui.painter().rect_stroke(
             frame_rect,
             Rounding::same(8.0),
-            Stroke::new(1.0_f32, theme::accent()),
+            Stroke::new(2.0_f32, theme::accent()),
         );
     }
     response
@@ -954,11 +983,17 @@ pub fn eye_toggle(ui: &mut Ui, revealed: &mut bool, size: f32) -> Response {
         "显示内容"
     });
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if response.hovered() {
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    if enabled && response.hovered() {
         ui.painter().rect_filled(rect, Rounding::same(8.0), theme::hover_bg());
     }
-    let color = if *revealed {
+    let color = if !enabled {
+        theme::faint()
+    } else if *revealed {
         theme::accent_text()
     } else {
         theme::muted()
@@ -976,23 +1011,24 @@ pub fn eye_toggle(ui: &mut Ui, revealed: &mut bool, size: f32) -> Response {
         top.push(Pos2::new(x, center.y - bulge));
         bottom.push(Pos2::new(x, center.y + bulge));
     }
-    ui.painter().add(Shape::line(top, Stroke::new(1.25_f32, color)));
-    ui.painter().add(Shape::line(bottom, Stroke::new(1.25_f32, color)));
+    ui.painter().add(Shape::line(top, Stroke::new(icon_stroke(size), color)));
+    ui.painter().add(Shape::line(bottom, Stroke::new(icon_stroke(size), color)));
     ui.painter()
         .circle_filled(center, (size * 0.075).max(1.4), color);
     if !*revealed {
-        ui.painter().line_segment(
-            [
-                center + Vec2::new(-width * 0.8, height * 0.85),
-                center + Vec2::new(width * 0.8, -height * 0.85),
+        paint_icon_line(
+            ui.painter(),
+            &[
+                center + Vec2::new(-width * 0.85, height * 1.15),
+                center + Vec2::new(width * 0.85, -height * 1.15),
             ],
-            Stroke::new(1.45_f32, color),
+            Stroke::new(icon_stroke(size), color),
         );
     }
     if enabled && response.has_focus() {
         crate::ui::components::focus_ring(ui.painter(), rect, Rounding::same(8.0));
     }
-    if response.clicked() {
+    if enabled && response.clicked() {
         *revealed = !*revealed;
     }
     response.on_hover_text(label)
@@ -1019,55 +1055,109 @@ pub fn multiline_input(
     input_impl(ui, value, hint, width, height, false, false, true)
 }
 
+/// Folder glyph: tab + body with a front-panel shade line so it reads as a
+/// folder at 12px, not a plain blue rectangle.
 pub fn paint_folder(painter: &egui::Painter, rect: Rect, color: Color32) {
-    let body = Rect::from_min_max(
-        Pos2::new(rect.left(), rect.top() + rect.height() * 0.28),
+    let w = rect.width();
+    let h = rect.height();
+    // Back panel + tab.
+    let back = Rect::from_min_max(
+        Pos2::new(rect.left(), rect.top() + h * 0.16),
+        Pos2::new(rect.right(), rect.bottom()),
+    );
+    painter.rect_filled(back, Rounding::same(2.0), theme::alpha(color, 150));
+    let tab = Rect::from_min_max(
+        Pos2::new(rect.left(), rect.top() + h * 0.08),
+        Pos2::new(rect.left() + w * 0.46, rect.top() + h * 0.30),
+    );
+    painter.rect_filled(tab, Rounding::same(2.0), theme::alpha(color, 150));
+    // Front panel, slightly lower and full strength, with a top edge line.
+    let front = Rect::from_min_max(
+        Pos2::new(rect.left(), rect.top() + h * 0.34),
         rect.right_bottom(),
     );
-    painter.rect_filled(body, Rounding::same(1.5), color);
-    let tab = Rect::from_min_max(
-        Pos2::new(rect.left(), rect.top() + rect.height() * 0.12),
-        Pos2::new(
-            rect.left() + rect.width() * 0.48,
-            rect.top() + rect.height() * 0.36,
-        ),
+    painter.rect_filled(front, Rounding::same(2.0), color);
+    painter.line_segment(
+        [
+            Pos2::new(front.left() + 1.0, front.top() + 0.75),
+            Pos2::new(front.right() - 1.0, front.top() + 0.75),
+        ],
+        Stroke::new(1.0_f32, theme::alpha(Color32::WHITE, 70)),
     );
-    painter.rect_filled(tab, Rounding::same(1.5), color);
 }
 
+/// File glyph: outline document with folded corner (line style, matching the
+/// rest of the icon set) instead of a solid block with a background patch.
 pub fn paint_file(painter: &egui::Painter, rect: Rect, color: Color32) {
     let body = Rect::from_min_max(
         Pos2::new(
-            rect.left() + rect.width() * 0.16,
-            rect.top() + rect.height() * 0.08,
+            rect.left() + rect.width() * 0.18,
+            rect.top() + rect.height() * 0.06,
         ),
         Pos2::new(
-            rect.right() - rect.width() * 0.12,
-            rect.bottom() - rect.height() * 0.08,
+            rect.right() - rect.width() * 0.18,
+            rect.bottom() - rect.height() * 0.06,
         ),
     );
-    painter.rect_filled(body, Rounding::same(1.5), color);
-    let folded = Rect::from_min_max(
-        Pos2::new(body.right() - body.width() * 0.38, body.top()),
-        Pos2::new(body.right(), body.top() + body.height() * 0.28),
-    );
-    painter.rect_filled(
-        folded,
-        Rounding::same(1.0),
-        theme::alpha(theme::input_bg(), 220),
+    let fold = body.width() * 0.36;
+    let stroke = Stroke::new(icon_stroke(rect.height()), color);
+    let outline = vec![
+        body.left_top(),
+        Pos2::new(body.right() - fold, body.top()),
+        Pos2::new(body.right(), body.top() + fold),
+        body.right_bottom(),
+        body.left_bottom(),
+    ];
+    painter.add(Shape::closed_line(outline.clone(), stroke));
+    for point in &outline {
+        painter.circle_filled(*point, stroke.width * 0.5, color);
+    }
+    paint_icon_line(
+        painter,
+        &[
+            Pos2::new(body.right() - fold, body.top()),
+            Pos2::new(body.right() - fold, body.top() + fold),
+            Pos2::new(body.right(), body.top() + fold),
+        ],
+        Stroke::new(icon_stroke(rect.height()) * 0.85, color),
     );
 }
 
+/// Favorite star drawn as a vector polygon (the ★/☆ glyphs render at
+/// inconsistent weight/size across platform fonts).
+pub fn paint_star(painter: &egui::Painter, center: Pos2, radius: f32, filled: bool, color: Color32) {
+    let mut points = Vec::with_capacity(10);
+    for i in 0..10 {
+        let r = if i % 2 == 0 { radius } else { radius * 0.45 };
+        let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+        points.push(Pos2::new(
+            center.x + r * angle.cos(),
+            center.y + r * angle.sin(),
+        ));
+    }
+    if filled {
+        painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+    } else {
+        let stroke = Stroke::new(icon_stroke(radius * 2.0), color);
+        painter.add(Shape::closed_line(points.clone(), stroke));
+        for point in &points {
+            painter.circle_filled(*point, stroke.width * 0.5, color);
+        }
+    }
+}
+
 pub fn section_header(ui: &mut Ui, title: &str, subtitle: &str) {
+    // Not horizontal_centered: that allocates the full available height,
+    // which inside a ScrollArea pushes everything below it off-screen.
     ui.horizontal(|ui| {
         let _ = dot(ui, theme::accent(), 2.0);
         ui.label(
             RichText::new(title)
-                .font(theme::heading_font(14.5))
+                .font(theme::heading_font(14.0))
                 .color(theme::text()),
         );
         if !subtitle.is_empty() {
-            ui.label(RichText::new(subtitle).size(10.5).color(theme::muted()));
+            ui.label(RichText::new(subtitle).size(10.0).color(theme::muted()));
         }
     });
 }
@@ -1088,19 +1178,19 @@ pub fn compact_metric_strip(
             ui.horizontal(|ui| {
                 for (index, (label, value, hint, color)) in metrics.iter().enumerate() {
                     if index > 0 {
-                        ui.add_space(12.0);
+                        ui.add_space(4.0);
                         let (divider, _) =
                             ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
                         ui.painter()
                             .rect_filled(divider, 0.0, theme::border());
-                        ui.add_space(12.0);
+                        ui.add_space(4.0);
                     }
                     let (dot, _) =
                         ui.allocate_exact_size(Vec2::new(9.0, 9.0), Sense::hover());
                     ui.painter().circle_filled(dot.center(), 2.2, *color);
                     let label_response = ui.label(
                         RichText::new(*label)
-                            .size(10.2)
+                            .size(10.0)
                             .color(theme::muted()),
                     );
                     if !hint.is_empty() {
@@ -1108,7 +1198,7 @@ pub fn compact_metric_strip(
                     }
                     ui.label(
                         RichText::new(*value)
-                            .font(theme::heading_font(14.5))
+                            .font(theme::heading_font(14.0))
                             .color(theme::text()),
                     );
                 }
@@ -1141,15 +1231,19 @@ pub fn studio_header(
         },
         theme::bg(),
     );
+    let p = p.with_clip_rect(Rect::from_min_max(
+        rect.min,
+        Pos2::new(rect.right() - 52.0, rect.bottom()),
+    ));
     p.text(
-        Pos2::new(rect.left() + 22.0, rect.top() + 28.0),
+        Pos2::new(rect.left() + 20.0, rect.top() + 28.0),
         Align2::LEFT_CENTER,
         title,
         theme::heading_font(20.0),
         theme::text(),
     );
     p.text(
-        Pos2::new(rect.left() + 22.0, rect.top() + 53.0),
+        Pos2::new(rect.left() + 20.0, rect.top() + 53.0),
         Align2::LEFT_CENTER,
         subtitle,
         FontId::proportional(11.0),
@@ -1212,9 +1306,9 @@ pub fn studio_header(
 pub fn search_box(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
     egui::Frame::none()
         .fill(theme::input_bg())
-        .stroke(Stroke::new(1.0_f32, theme::border()))
+        .stroke(Stroke::new(1.0_f32, theme::border_strong()))
         .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::symmetric(9.0, 6.0))
+        .inner_margin(Margin::symmetric(9.0, 5.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -1223,7 +1317,7 @@ pub fn search_box(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
                     egui::TextEdit::singleline(value)
                         .frame(false)
                         .hint_text(RichText::new(hint).color(theme::faint()))
-                        .font(theme::body_font(11.0))
+                        .font(theme::body_font(12.0))
                         .margin(Margin::symmetric(0.0, 0.0))
                         .desired_width(f32::INFINITY),
                 )
@@ -1233,7 +1327,35 @@ pub fn search_box(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
         .inner
 }
 
+/// Modal width never exceeds the screen (minus a 16px gutter per side),
+/// so fixed-width dialogs stay reachable in narrow windows.
+fn modal_width(width: f32, screen_width: f32) -> f32 {
+    width.min((screen_width - 32.0).max(280.0))
+}
+
 pub fn modal<R>(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    modal_impl(ctx, id, width, None, add)
+}
+
+/// Compact modal for short content (e.g. a type picker): caps the height
+/// instead of stretching the scroll area to the full screen height.
+pub fn modal_compact<R>(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    max_height: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    modal_impl(ctx, id, width, Some(max_height), add)
+}
+
+fn modal_impl<R>(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    max_height: Option<f32>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
     let screen = ctx.screen_rect();
     egui::Area::new(egui::Id::new((id, "overlay")))
         .order(egui::Order::Foreground)
@@ -1266,8 +1388,21 @@ pub fn modal<R>(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut
                 .rounding(Rounding::same(12.0))
                 .shadow(shadow)
                 .show(ui, |ui| {
-                    ui.set_width(width);
-                    add(ui)
+                    ui.set_width(modal_width(width, screen.width()));
+                    // min_scrolled_height matters: inside an auto-sizing
+                    // Area the available height is last frame's size, so a
+                    // plain max_height ScrollArea can never grow past its
+                    // first-frame height and clips the footer buttons.
+                    let scroll_max = max_height
+                        .map(|h| h.min((screen.height() - 32.0).max(240.0)))
+                        .unwrap_or_else(|| (screen.height() - 32.0).max(240.0));
+                    egui::ScrollArea::vertical()
+                        .id_salt((id, "modal-scroll"))
+                        .max_height(scroll_max)
+                        .min_scrolled_height(scroll_max)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| add(ui))
+                        .inner
                 })
                 .inner
         })
@@ -1316,8 +1451,14 @@ pub fn page_modal<R>(
                 .rounding(Rounding::same(12.0))
                 .shadow(shadow)
                 .show(ui, |ui| {
-                    ui.set_width(width);
-                    add(ui)
+                    ui.set_width(modal_width(width, screen.width() - sidebar_width));
+                    egui::ScrollArea::vertical()
+                        .id_salt((id, "page-modal-scroll"))
+                        .max_height((screen.height() - 32.0).max(240.0))
+                        .min_scrolled_height((screen.height() - 32.0).max(240.0))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| add(ui))
+                        .inner
                 })
                 .inner
         })
@@ -1362,7 +1503,7 @@ pub fn page_view<R>(
 
 /// Draw the small window buttons used by the custom title bar.
 pub fn window_button(ui: &mut Ui, icon: ButtonIcon, close: bool, label: &str) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, 30.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, theme::control::MD), Sense::click());
     let enabled = ui.is_enabled();
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     let hovered = response.hovered();
@@ -1386,7 +1527,7 @@ pub fn window_button(ui: &mut Ui, icon: ButtonIcon, close: bool, label: &str) ->
     } else {
         theme::muted()
     };
-    paint_button_icon(ui.painter(), icon, rect.center(), 13.0, color);
+    paint_button_icon(ui.painter(), icon, rect.center(), 14.0, color);
     if enabled && response.has_focus() {
         crate::ui::components::focus_ring(ui.painter(), rect, Rounding::same(4.0));
     }
@@ -1601,6 +1742,14 @@ mod tests {
             group_id.expect("the segmented control is laid out in the frame"),
             output,
         )
+    }
+
+    #[test]
+    fn modal_width_clamps_to_narrow_screens() {
+        assert_eq!(modal_width(780.0, 1120.0), 780.0);
+        assert_eq!(modal_width(780.0, 700.0), 668.0);
+        assert_eq!(modal_width(430.0, 400.0), 368.0);
+        assert_eq!(modal_width(430.0, 200.0), 280.0);
     }
 
     #[test]

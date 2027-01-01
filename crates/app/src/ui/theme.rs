@@ -346,10 +346,56 @@ pub mod radius {
     pub const FULL: f32 = 999.0;
 }
 
+/// Type scale. Every hard-coded font size in the shell sits on this scale;
+/// the dense workbench UI lives at 9–14, headings step up from there.
+/// User-configured UI/terminal font sizes are settings, not scale values,
+/// and are not snapped.
+pub mod text_size {
+    pub const MICRO: f32 = 9.0;
+    pub const CAPTION: f32 = 10.0;
+    pub const SMALL: f32 = 11.0;
+    pub const BODY: f32 = 12.0;
+    pub const SUBTITLE: f32 = 13.0;
+    pub const TITLE: f32 = 14.0;
+    pub const HEADING: f32 = 16.0;
+    pub const HEADING_LG: f32 = 18.0;
+    pub const DISPLAY: f32 = 20.0;
+    pub const DISPLAY_LG: f32 = 24.0;
+    pub const HERO: f32 = 28.0;
+}
+
+/// Snap a caller-supplied font size onto [`text_size`] (nearest step, ties
+/// to the smaller step so dense layouts keep their proportions).
+pub fn snap_text_size(size: f32) -> f32 {
+    const SCALE: [f32; 11] = [
+        text_size::MICRO,
+        text_size::CAPTION,
+        text_size::SMALL,
+        text_size::BODY,
+        text_size::SUBTITLE,
+        text_size::TITLE,
+        text_size::HEADING,
+        text_size::HEADING_LG,
+        text_size::DISPLAY,
+        text_size::DISPLAY_LG,
+        text_size::HERO,
+    ];
+    SCALE
+        .into_iter()
+        .min_by(|a, b| {
+            (a - size)
+                .abs()
+                .total_cmp(&(b - size).abs())
+                .then(a.total_cmp(b))
+        })
+        .unwrap_or(text_size::BODY)
+}
+
 /// Control, chrome and row heights shared by the shell and components.
+/// Buttons use exactly SM / MD / LG; icon-only buttons use SM or MD.
 pub mod control {
-    pub const SM: f32 = 26.0;
-    pub const MD: f32 = 30.0;
+    pub const SM: f32 = 24.0;
+    pub const MD: f32 = 28.0;
     pub const LG: f32 = 34.0;
     pub const ICON: f32 = 28.0;
     pub const ROW: f32 = 32.0;
@@ -378,6 +424,20 @@ pub mod control {
     pub const ARTIFACTS_MAX: f32 = 440.0;
     pub const SFTP_DOCK_DEFAULT: f32 = 240.0;
     pub const SFTP_DOCK_MIN: f32 = 160.0;
+}
+
+/// Snap a caller-supplied button height onto the control scale
+/// (SM 24 / MD 28 / LG 34), so one-off heights cannot drift off-system.
+pub fn snap_control_height(height: f32) -> f32 {
+    [control::SM, control::MD, control::LG]
+        .into_iter()
+        .min_by(|a, b| {
+            (a - height)
+                .abs()
+                .total_cmp(&(b - height).abs())
+                .then(a.total_cmp(b))
+        })
+        .unwrap_or(control::MD)
 }
 
 /// Interaction timings. egui is immediate mode; these are the durations used
@@ -466,7 +526,7 @@ fn load_first_indexed(
 /// terminal families. Called at start-up and whenever the settings change.
 pub fn install_fonts(ctx: &egui::Context, ui_font: UiFont, terminal_font: TerminalFont) {
     let mut fonts = egui::FontDefinitions::default();
-    let mut loaded = HashSet::new();
+    let mut loaded: HashSet<String> = HashSet::new();
     #[cfg(target_os = "windows")]
     {
     load_first(
@@ -819,28 +879,28 @@ pub fn apply(ctx: &egui::Context, ui: &UiSettings) {
     };
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, blue());
     visuals.hyperlink_color = accent();
-    visuals.window_stroke = egui::Stroke::new(1.0_f32, border());
-    visuals.window_rounding = egui::Rounding::same(12.0);
-    visuals.menu_rounding = egui::Rounding::same(8.0);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, border_strong());
+    visuals.window_rounding = egui::Rounding::same(radius::XL);
+    visuals.menu_rounding = egui::Rounding::same(radius::MD);
     visuals.widgets.noninteractive.bg_fill = panel();
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, soft());
     visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, text());
-    visuals.widgets.noninteractive.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.noninteractive.rounding = egui::Rounding::same(radius::SM);
     visuals.widgets.inactive.bg_fill = panel_alt();
     visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border());
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, text());
-    visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.inactive.rounding = egui::Rounding::same(radius::SM);
     visuals.widgets.hovered.bg_fill = hover_bg();
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent_dim());
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, text());
-    visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.hovered.rounding = egui::Rounding::same(radius::SM);
     visuals.widgets.active.bg_fill = selection();
     visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, accent());
     visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, text());
-    visuals.widgets.active.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.active.rounding = egui::Rounding::same(radius::SM);
     visuals.widgets.open.bg_fill = hover_bg();
     visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, border());
-    visuals.widgets.open.rounding = egui::Rounding::same(6.0);
+    visuals.widgets.open.rounding = egui::Rounding::same(radius::SM);
     let shadow_alpha = if light { 54 } else { 145 };
     visuals.popup_shadow = egui::epaint::Shadow {
         offset: egui::vec2(0.0, 6.0),
@@ -857,11 +917,11 @@ pub fn apply(ctx: &egui::Context, ui: &UiSettings) {
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 4.0);
+    style.spacing.item_spacing = egui::vec2(space::SM, space::XS);
     style.spacing.button_padding = egui::vec2(10.0, 4.0);
-    style.spacing.menu_margin = egui::Margin::same(8.0);
-    style.spacing.window_margin = egui::Margin::same(12.0);
-    style.spacing.interact_size = egui::vec2(36.0, 28.0);
+    style.spacing.menu_margin = egui::Margin::same(space::SM);
+    style.spacing.window_margin = egui::Margin::same(space::MD);
+    style.spacing.interact_size = egui::vec2(36.0, control::ICON);
     style.text_styles.insert(
         egui::TextStyle::Heading,
         egui::FontId::new(ui.ui_font_size + 5.5, heading_family()),
@@ -1020,6 +1080,21 @@ mod token_tests {
     fn contrast(a: Color32, b: Color32) -> f32 {
         let (la, lb) = (luminance(a), luminance(b));
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn type_and_control_scales_snap_legacy_values() {
+        assert_eq!(snap_text_size(8.3), text_size::MICRO);
+        assert_eq!(snap_text_size(10.5), text_size::CAPTION);
+        assert_eq!(snap_text_size(11.6), text_size::BODY);
+        assert_eq!(snap_text_size(12.5), text_size::BODY);
+        assert_eq!(snap_text_size(17.0), text_size::HEADING);
+        assert_eq!(snap_text_size(29.0), text_size::HERO);
+        assert_eq!(snap_control_height(22.0), control::SM);
+        assert_eq!(snap_control_height(23.0), control::SM);
+        assert_eq!(snap_control_height(27.0), control::MD);
+        assert_eq!(snap_control_height(30.0), control::MD);
+        assert_eq!(snap_control_height(38.0), control::LG);
     }
 
     #[test]

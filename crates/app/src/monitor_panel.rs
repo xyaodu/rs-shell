@@ -244,7 +244,7 @@ impl MonitorPanel {
                     .auto_shrink([false, false])
                     .max_height((avail_height - 28.0).max(120.0))
                     .show(ui, |ui| {
-                        ui.set_width((avail_width - 32.0).max(360.0));
+                        ui.set_width((avail_width - 32.0).max(240.0));
                         self.draw_header(ui, connected, title, subtitle, &mut hide);
                         ui.add_space(8.0);
                         if !connected {
@@ -256,15 +256,29 @@ impl MonitorPanel {
                             return;
                         }
                         if let Some(error) = &self.error {
-                            ui.label(
-                                RichText::new(if is_english() {
-                                    format!("Sampling failed: {error}")
-                                } else {
-                                    format!("采样失败：{error}")
-                                })
-                                    .size(11.5)
-                                    .color(theme::danger()),
-                            );
+                            egui::Frame::none()
+                                .fill(theme::alpha(theme::danger(), 14))
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    theme::alpha(theme::danger(), 90),
+                                ))
+                                .rounding(Rounding::same(8.0))
+                                .inner_margin(Margin::symmetric(10.0, 7.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(if is_english() {
+                                                format!("Sampling failed: {error}")
+                                            } else {
+                                                format!("采样失败：{error}")
+                                            })
+                                            .size(11.0)
+                                            .color(theme::danger()),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
                             ui.add_space(4.0);
                         }
                         let Some(metrics) = self.metrics.clone() else {
@@ -303,11 +317,15 @@ impl MonitorPanel {
                     .font(theme::heading_font(14.0))
                     .color(theme::text()),
             );
-            ui.label(
-                RichText::new(format!("{title} · {subtitle}"))
-                    .font(theme::mono_font(11.5))
-                    .color(theme::muted()),
-            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{title} · {subtitle}"))
+                        .font(theme::mono_font(11.0))
+                        .color(theme::muted()),
+                )
+                .truncate(),
+            )
+            .on_hover_text(format!("{title} · {subtitle}"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if widgets::small_button(ui, i18n::tr("隐藏"), Btn::Ghost).clicked() {
                     *hide = true;
@@ -334,7 +352,7 @@ impl MonitorPanel {
                     Some(at) => format!("上次采样 {:.1} 秒前", at.elapsed().as_secs_f32()),
                     None => i18n::tr("等待首次采样").to_string(),
                 };
-                ui.label(RichText::new(label).size(10.5).color(theme::faint()));
+                ui.label(RichText::new(label).size(10.0).color(theme::faint()));
             });
         });
     }
@@ -446,8 +464,12 @@ impl MonitorPanel {
     fn draw_charts(&self, ui: &mut Ui, metrics: &Metrics) {
         let total = ui.available_width();
         let gap = 10.0;
-        let side = if total > 760.0 { 210.0 } else { 180.0 };
-        let remaining = (total - side - gap * 3.0).max(240.0);
+        let side = if total > 760.0 {
+            210.0
+        } else {
+            (total * 0.28).clamp(120.0, 180.0)
+        };
+        let remaining = (total - side - gap * 3.0).max(120.0);
         let unit = remaining / 3.2;
         let widths = [unit, unit, unit * 1.2, side];
         let mem_trend = i18n::tr(match (self.mem.front(), self.mem.back()) {
@@ -505,8 +527,12 @@ impl MonitorPanel {
     fn draw_detail_blocks(&self, ui: &mut Ui, metrics: &Metrics) {
         let total = ui.available_width();
         let gap = 10.0;
-        let right = if total > 760.0 { 350.0 } else { 300.0 };
-        let left = (total - right - gap).max(240.0);
+        let right = if total > 760.0 {
+            350.0
+        } else {
+            (total * 0.44).clamp(180.0, 300.0)
+        };
+        let left = (total - right - gap).max(160.0);
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             ui.horizontal(|ui| {
@@ -523,7 +549,7 @@ impl MonitorPanel {
                                 egui::ScrollArea::vertical()
                                     .id_salt("raw-probe")
                                     .auto_shrink([false, false])
-                                    .max_height(108.0)
+                                    .max_height(120.0)
                                     .show(ui, |ui| {
                                         for line in
                                             raw.lines().filter(|line| !line.trim().is_empty())
@@ -545,7 +571,7 @@ impl MonitorPanel {
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(text)
-                                                        .font(theme::mono_font(10.2))
+                                                        .font(theme::mono_font(10.0))
                                                         .color(color),
                                                 )
                                                 .wrap(),
@@ -585,11 +611,11 @@ impl MonitorPanel {
                                 .show(ui, |ui| {
                                     for (label, value) in rows {
                                         ui.label(
-                                            RichText::new(label).size(10.5).color(theme::muted()),
+                                            RichText::new(label).size(10.0).color(theme::muted()),
                                         );
                                         ui.label(
                                             RichText::new(value)
-                                                .font(theme::mono_font(10.5))
+                                                .font(theme::mono_font(10.0))
                                                 .color(theme::text_dim()),
                                         );
                                         ui.end_row();
@@ -626,13 +652,14 @@ impl MonitorPanel {
                     true,
                 );
                 if self.history.is_empty() {
-                    ui.label(
-                        RichText::new("暂无采样记录")
-                            .size(10.5)
-                            .color(theme::faint()),
-                    );
+                    crate::ui::components::empty_state(ui, "暂无采样记录", "");
                 } else {
-                    for sample in self.history.iter().rev().take(5) {
+                    egui::ScrollArea::vertical()
+                        .id_salt("monitor-history")
+                        .max_height(150.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                    for sample in self.history.iter().rev() {
                         table_row(
                             ui,
                             width,
@@ -654,6 +681,7 @@ impl MonitorPanel {
                             false,
                         );
                     }
+                        });
                 }
             },
         );
@@ -665,17 +693,17 @@ fn placeholder(ui: &mut Ui, title: &str, hint: &str) {
     egui::Frame::none()
         .fill(theme::panel())
         .stroke(Stroke::new(1.0_f32, theme::border()))
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::symmetric(16.0, 18.0))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(Margin::symmetric(16.0, 16.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
                 RichText::new(title)
-                    .font(theme::heading_font(13.5))
+                    .font(theme::heading_font(13.0))
                     .color(theme::text_soft()),
             );
             ui.add_space(4.0);
-            ui.label(RichText::new(hint).size(11.5).color(theme::muted()));
+            ui.label(RichText::new(hint).size(11.0).color(theme::muted()));
         });
 }
 
@@ -712,12 +740,12 @@ fn metric_card(
             ui.horizontal(|ui| {
                 ui.label(RichText::new(value).font(value_font).color(theme::text()));
                 if !unit.is_empty() {
-                    ui.label(RichText::new(unit).size(11.5).color(theme::muted()));
+                    ui.label(RichText::new(unit).size(11.0).color(theme::muted()));
                 }
             });
             ui.label(
                 RichText::new(sub)
-                    .font(theme::mono_font(10.5))
+                    .font(theme::mono_font(10.0))
                     .color(theme::faint()),
             );
             if let Some(progress) = progress {
@@ -905,7 +933,7 @@ fn side_info_card(ui: &mut Ui, metrics: &Metrics) {
                 }
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(*label).size(10.5).color(theme::muted()));
+                    ui.label(RichText::new(*label).size(10.0).color(theme::muted()));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(value)
@@ -921,7 +949,7 @@ fn side_info_card(ui: &mut Ui, metrics: &Metrics) {
 
 fn draw_probe_tags(ui: &mut Ui) {
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("采样探针").size(10.5).color(theme::faint()));
+        ui.label(RichText::new("采样探针").size(10.0).color(theme::faint()));
         for tag in [
             "/proc/stat",
             "/proc/meminfo",
@@ -996,7 +1024,7 @@ fn table_row(ui: &mut Ui, width: f32, fracs: &[f32; 6], cells: &[&str], header: 
     let font = if header {
         FontId::proportional(10.0)
     } else {
-        theme::mono_font(10.6)
+        theme::mono_font(11.0)
     };
     let color = if header {
         theme::faint()

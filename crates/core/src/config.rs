@@ -103,6 +103,13 @@ fn default_read_terminal() -> bool {
     true
 }
 
+/// Default for `AgentSettings::clear_context_on_target_change`: keep the
+/// historical behaviour (isolate the model context when a selected target
+/// terminal is deselected or closed) unless the user opts out.
+fn default_clear_context_on_target_change() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServerProfile {
     pub id: String,
@@ -900,6 +907,14 @@ pub struct AgentSettings {
     /// after explicit user authorization.
     #[serde(default)]
     pub allow_knowledge_search: bool,
+    /// When a selected Agent target terminal is deselected, switched away
+    /// from, or closed, reset the model context so one server's state never
+    /// pollutes actions on another (visible history is kept). Default on
+    /// (historical behaviour); turning it off keeps the conversation context
+    /// across target changes. This only affects context retention — target
+    /// selection and per-command approval are enforced in Rust either way.
+    #[serde(default = "default_clear_context_on_target_change")]
+    pub clear_context_on_target_change: bool,
     /// Named capability bundles. A connector combines local skills with an
     /// optional local stdio MCP server command; selected connectors are
     /// persisted per conversation and applied when the Agent starts.
@@ -918,14 +933,130 @@ impl Default for AgentSettings {
             terminal_full_access: false,
             exit_code_sentinel: false,
             allow_knowledge_search: false,
+            clear_context_on_target_change: true,
             connectors: Vec::new(),
         }
     }
 }
 
-/// A user-defined connector: a set of confirmed skills plus an optional local
-/// stdio MCP server command (for example `npx -y <server-package> ...`).
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+/// What a connector connects to. Legacy connectors (saved before API
+/// connectors existed) have no `kind` field and deserialize as MCP, which
+/// matches their historical behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorKind {
+    #[default]
+    Mcp,
+    Api,
+}
+
+/// First-batch API connector services. All tools are read-only queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiServiceKind {
+    /// Kubernetes API server (cloud-native platform API), read-only.
+    #[default]
+    CloudNative,
+    Prometheus,
+    Loki,
+    Tempo,
+}
+
+impl ApiServiceKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ApiServiceKind::CloudNative => "云原生 API（Kubernetes）",
+            ApiServiceKind::Prometheus => "Prometheus 监控",
+            ApiServiceKind::Loki => "Loki 日志",
+            ApiServiceKind::Tempo => "Tempo 链路",
+        }
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            ApiServiceKind::CloudNative => "https://127.0.0.1:6443",
+            ApiServiceKind::Prometheus => "http://127.0.0.1:9090",
+            ApiServiceKind::Loki => "http://127.0.0.1:3100",
+            ApiServiceKind::Tempo => "http://127.0.0.1:3200",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiAuthKind {
+    #[default]
+    None,
+    Bearer,
+    Basic,
+}
+
+/// Persisted API connector settings. The credential itself is never stored
+/// here: it lives in the platform-encrypted secret store (keyed by connector
+/// id) or in the environment variable named by `credential_env`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApiConnectorConfig {
+    #[serde(default)]
+    pub service: ApiServiceKind,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub auth: ApiAuthKind,
+    /// Basic-auth username (not a secret). Unused for other auth kinds.
+    #[serde(default)]
+    pub username: String,
+    /// Name of an environment variable holding the token/password, as an
+    /// alternative to the encrypted secret store. Empty = unused.
+    #[serde(default)]
+    pub credential_env: String,
+    #[serde(default = "default_api_timeout_secs")]
+    pub timeout_secs: u64,
+    /// Default Kubernetes namespace for resource queries (empty = all /
+    /// cluster-scoped where applicable). Unused by other services.
+    #[serde(default)]
+    pub namespace: String,
+    /// Optional PEM CA bundle path for self-signed endpoints.
+    #[serde(default)]
+    pub ca_cert_path: String,
+    /// Explicit opt-in to skip TLS certificate verification. Off by
+    /// default; the UI labels the risk when enabling it.
+    #[serde(default)]
+    pub insecure_skip_verify: bool,
+}
+
+fn default_api_timeout_secs() -> u64 {
+    30
+}
+
+impl Default for ApiConnectorConfig {
+    fn default() -> Self {
+        Self {
+            service: ApiServiceKind::default(),
+            base_url: ApiServiceKind::default().default_base_url().to_string(),
+            auth: ApiAuthKind::None,
+            username: String::new(),
+            credential_env: String::new(),
+            timeout_secs: default_api_timeout_secs(),
+            namespace: String::new(),
+            ca_cert_path: String::new(),
+            insecure_skip_verify: false,
+        }
+    }
+}
+
+impl ApiConnectorConfig {
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.timeout_secs.clamp(1, 120))
+    }
+}
+
+/// A user-defined connector: an MCP server or a read-only API service,
+/// optionally combined with a set of confirmed skills. The four add-flow
+/// combinations are MCP+Skill / MCP only / API+Skill / API only, captured
+/// by `kind` + `with_skill`. Legacy connectors deserialize as MCP with
+/// skill binding shown (historical UI), regardless of whether any skill is
+/// actually bound.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Connector {
     #[serde(default)]
     pub id: String,
@@ -937,6 +1068,33 @@ pub struct Connector {
     pub skills: Vec<String>,
     #[serde(default)]
     pub mcp_command: String,
+    #[serde(default)]
+    pub kind: ConnectorKind,
+    /// Whether this connector binds skills. When false the settings UI does
+    /// not show the skill-binding section at all and `skills` stays empty.
+    #[serde(default = "default_with_skill")]
+    pub with_skill: bool,
+    #[serde(default)]
+    pub api: ApiConnectorConfig,
+}
+
+fn default_with_skill() -> bool {
+    true
+}
+
+impl Default for Connector {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            description: String::new(),
+            skills: Vec::new(),
+            mcp_command: String::new(),
+            kind: ConnectorKind::Mcp,
+            with_skill: true,
+            api: ApiConnectorConfig::default(),
+        }
+    }
 }
 
 impl Connector {
@@ -950,6 +1108,24 @@ impl Connector {
             name: name.into(),
             ..Self::default()
         }
+    }
+
+    /// Create a connector of the given add-flow combination.
+    pub fn new_typed(name: impl Into<String>, kind: ConnectorKind, with_skill: bool) -> Self {
+        Self {
+            kind,
+            with_skill,
+            ..Self::new(name)
+        }
+    }
+
+    pub fn is_api(&self) -> bool {
+        self.kind == ConnectorKind::Api
+    }
+
+    /// Whether the skill-binding UI applies to this connector.
+    pub fn shows_skill_binding(&self) -> bool {
+        self.with_skill
     }
 }
 
@@ -1691,6 +1867,10 @@ mod tests {
     fn connectors_roundtrip_and_old_configs_default_to_none() {
         let legacy: AgentSettings = serde_json::from_str("{}").unwrap();
         assert!(legacy.connectors.is_empty());
+        // Old configs predate the switch: default keeps historical
+        // context-clearing behaviour.
+        assert!(legacy.clear_context_on_target_change);
+        assert!(AgentSettings::default().clear_context_on_target_change);
 
         let mut agent = AgentSettings::default();
         agent.connectors.push(Connector {
@@ -1699,11 +1879,42 @@ mod tests {
             description: "读取工作区文件".into(),
             skills: vec!["logs".into(), "release".into()],
             mcp_command: "npx -y @modelcontextprotocol/server-filesystem C:\\data".into(),
+            ..Connector::default()
         });
         let encoded = serde_json::to_string(&agent).unwrap();
         let decoded: AgentSettings = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.connectors, agent.connectors);
         assert_eq!(decoded.connectors[0].skills, ["logs", "release"]);
         assert_eq!(decoded.connectors[0].mcp_command, agent.connectors[0].mcp_command);
+    }
+
+    #[test]
+    fn legacy_connector_json_defaults_to_mcp_with_skill_binding() {
+        // Saved before connector kinds existed: no kind/with_skill/api.
+        let legacy: Connector = serde_json::from_str(
+            r#"{"id":"a","name":"旧连接器","skills":["logs"],"mcp_command":"npx srv"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.kind, ConnectorKind::Mcp);
+        assert!(legacy.with_skill);
+        assert!(legacy.shows_skill_binding());
+        assert_eq!(legacy.api.timeout_secs, 30);
+
+        // The four add-flow combinations roundtrip.
+        for (kind, with_skill) in [
+            (ConnectorKind::Mcp, true),
+            (ConnectorKind::Mcp, false),
+            (ConnectorKind::Api, true),
+            (ConnectorKind::Api, false),
+        ] {
+            let mut connector = Connector::new_typed("x", kind, with_skill);
+            connector.api.service = ApiServiceKind::Prometheus;
+            connector.api.base_url = "http://127.0.0.1:9090".into();
+            connector.api.auth = ApiAuthKind::Bearer;
+            let decoded: Connector =
+                serde_json::from_str(&serde_json::to_string(&connector).unwrap()).unwrap();
+            assert_eq!(decoded, connector);
+            assert_eq!(decoded.shows_skill_binding(), with_skill);
+        }
     }
 }

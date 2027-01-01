@@ -166,11 +166,12 @@ pub fn search_bar(ui: &mut egui::Ui, buffer: &mut TerminalBuffer, state: &mut Te
         .inner_margin(egui::Margin::symmetric(12.0, 5.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let bar_width = ui.available_width();
             ui.horizontal(|ui| {
                 ui.label(RichText::new("查找").size(11.0).color(theme::text_dim()));
                 let field_response = egui::Frame::none()
                     .fill(theme::input_bg())
-                    .stroke(egui::Stroke::new(1.0_f32, theme::border()))
+                    .stroke(egui::Stroke::new(1.0_f32, theme::border_strong()))
                     .rounding(egui::Rounding::same(8.0))
                     .inner_margin(egui::Margin::symmetric(8.0, 3.0))
                     .show(ui, |ui| {
@@ -181,9 +182,9 @@ pub fn search_bar(ui: &mut egui::Ui, buffer: &mut TerminalBuffer, state: &mut Te
                                 .hint_text(
                                     RichText::new("搜索终端输出（含回滚）").color(theme::faint()),
                                 )
-                                .font(theme::body_font(11.5))
+                                .font(theme::body_font(11.0))
                                 .margin(egui::Margin::symmetric(0.0, 0.0))
-                                .desired_width(230.0),
+                                .desired_width((bar_width - 330.0).clamp(110.0, 230.0)),
                         )
                     })
                     .inner;
@@ -213,7 +214,7 @@ pub fn search_bar(ui: &mut egui::Ui, buffer: &mut TerminalBuffer, state: &mut Te
                 };
                 ui.label(
                     RichText::new(format!("{current} / {total}"))
-                        .font(theme::mono_font(10.5))
+                        .font(theme::mono_font(10.0))
                         .color(if total > 0 {
                             theme::accent_text()
                         } else {
@@ -241,11 +242,13 @@ pub fn search_bar(ui: &mut egui::Ui, buffer: &mut TerminalBuffer, state: &mut Te
                 if widgets::small_button(ui, i18n::tr("关闭"), Btn::Ghost).clicked() {
                     close = true;
                 }
-                ui.label(
-                    RichText::new("Enter 下一个 · Shift+Enter 上一个 · Esc 关闭")
-                        .size(10.0)
-                        .color(theme::faint()),
-                );
+                if bar_width > 760.0 {
+                    ui.label(
+                        RichText::new("Enter 下一个 · Shift+Enter 上一个 · Esc 关闭")
+                            .size(10.0)
+                            .color(theme::faint()),
+                    );
+                }
             });
         });
     if go_previous {
@@ -359,8 +362,8 @@ pub fn show(
     }
 
     let desired = Vec2::new(
-        cols as f32 * char_w + PAD * 2.0,
-        rows as f32 * line_h + PAD * 2.0,
+        available.x.max(cols as f32 * char_w + PAD * 2.0),
+        available.y.max(rows as f32 * line_h + PAD * 2.0),
     );
     let (response, painter) = ui.allocate_painter(desired, Sense::click_and_drag());
     let rect = response.rect;
@@ -371,8 +374,8 @@ pub fn show(
         egui::Rounding {
             nw: 0.0,
             ne: 0.0,
-            sw: 18.0,
-            se: 18.0,
+            sw: 12.0,
+            se: 12.0,
         }
     } else {
         egui::Rounding::ZERO
@@ -528,28 +531,6 @@ pub fn show(
     let search_scrollback = buffer.scrollback_len();
     let search_visible_start = search_scrollback.saturating_sub(buffer.scroll());
 
-    // Selection highlight (drawn under text, over the terminal background).
-    if let Some(sel) = state.selection {
-        for row in 0..rows {
-            let mut start_col: Option<u16> = None;
-            for col in 0..=cols {
-                let on = col < cols && in_selection(&sel, row, col);
-                match (on, start_col) {
-                    (true, None) => start_col = Some(col),
-                    (false, Some(s)) => {
-                        let r = Rect::from_min_size(
-                            Pos2::new(origin.x + s as f32 * char_w, origin.y + row as f32 * line_h),
-                            Vec2::new((col - s) as f32 * char_w, line_h),
-                        );
-                        painter.rect_filled(r, 0.0, theme::terminal_selection());
-                        start_col = None;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
     // Backgrounds for every cell (including blanks).
     for row in 0..rows {
         for col in 0..cols {
@@ -569,6 +550,28 @@ pub fn show(
                     Vec2::new(char_w, line_h),
                 );
                 painter.rect_filled(r, 0.0, bg);
+            }
+        }
+    }
+
+    // Selection highlight (drawn under text, over the terminal background).
+    if let Some(sel) = state.selection {
+        for row in 0..rows {
+            let mut start_col: Option<u16> = None;
+            for col in 0..=cols {
+                let on = col < cols && in_selection(&sel, row, col);
+                match (on, start_col) {
+                    (true, None) => start_col = Some(col),
+                    (false, Some(s)) => {
+                        let r = Rect::from_min_size(
+                            Pos2::new(origin.x + s as f32 * char_w, origin.y + row as f32 * line_h),
+                            Vec2::new((col - s) as f32 * char_w, line_h),
+                        );
+                        painter.rect_filled(r, 0.0, theme::terminal_selection());
+                        start_col = None;
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -668,8 +671,8 @@ pub fn show(
     // Cursor.
     if enabled && !screen.hide_cursor() {
         let time = ui.input(|i| i.time);
-        let visible = !focused || (time * 2.0) as i64 % 2 == 0;
-        if visible && cursor_row < rows && cursor_col < cols {
+        let visible = (time * 2.0) as i64 % 2 == 0;
+        if cursor_row < rows && cursor_col < cols && (visible || !focused) {
             let r = Rect::from_min_size(
                 Pos2::new(
                     origin.x + cursor_col as f32 * char_w,
@@ -677,8 +680,17 @@ pub fn show(
                 ),
                 Vec2::new(char_w, line_h),
             );
-            painter.rect_filled(r, 1.0, theme::terminal_cursor().gamma_multiply(0.9));
-            if let Some(cell) = screen.cell(cursor_row, cursor_col) {
+            if focused {
+                painter.rect_filled(r, 1.0, theme::terminal_cursor().gamma_multiply(0.9));
+            } else {
+                painter.rect_stroke(
+                    r.shrink(0.5),
+                    1.0,
+                    Stroke::new(1.0_f32, theme::terminal_cursor().gamma_multiply(0.7)),
+                );
+            }
+            if focused {
+                if let Some(cell) = screen.cell(cursor_row, cursor_col) {
                 painter.text(
                     r.left_top(),
                     egui::Align2::LEFT_TOP,
@@ -686,6 +698,7 @@ pub fn show(
                     font_id.clone(),
                     theme::terminal_bg(),
                 );
+                }
             }
         }
         if focused {
@@ -777,13 +790,27 @@ pub fn show(
     }
 
     if buffer.scroll() > 0 {
-        painter.text(
-            Pos2::new(rect.right() - 8.0, rect.top() + 6.0),
-            egui::Align2::RIGHT_TOP,
-            scrolled_back_label(buffer.scroll()),
+        let label = scrolled_back_label(buffer.scroll());
+        let galley = painter.layout_no_wrap(
+            label,
             FontId::proportional(11.0),
             theme::warn(),
         );
+        let pill = Rect::from_min_size(
+            Pos2::new(rect.right() - galley.size().x - 20.0, rect.top() + 6.0),
+            Vec2::new(galley.size().x + 12.0, galley.size().y + 6.0),
+        );
+        painter.rect_filled(
+            pill,
+            egui::Rounding::same(999.0),
+            theme::alpha(theme::terminal_bg(), 210),
+        );
+        painter.rect_stroke(
+            pill,
+            egui::Rounding::same(999.0),
+            Stroke::new(1.0_f32, theme::alpha(theme::warn(), 90)),
+        );
+        painter.galley(pill.min + Vec2::new(6.0, 3.0), galley, theme::warn());
     }
 
     response.on_hover_cursor(egui::CursorIcon::Text);

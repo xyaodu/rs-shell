@@ -761,13 +761,18 @@ impl FilesPanel {
         self.draw_inner(ui, sftp, true, true)
     }
 
-    fn queue_height(&self, docked: bool) -> f32 {
+    fn queue_height(&self, docked: bool, available_height: f32) -> f32 {
         if self.transfers.is_empty() {
             return 0.0;
         }
-        let rows = if docked { 2 } else { 4 };
-        let shown = self.transfers.len().min(rows) as f32;
-        30.0 + shown * TRANSFER_ROW_HEIGHT
+        // Queue grows with spare height but always leaves room for the
+        // header, footer and at least a few file rows.
+        let cap = if docked { 0.45 } else { 0.4 };
+        let budget = (available_height * cap).max(30.0 + TRANSFER_ROW_HEIGHT);
+        let shown = ((budget - 29.0) / TRANSFER_ROW_HEIGHT)
+            .floor()
+            .clamp(1.0, self.transfers.len() as f32);
+        29.0 + shown * TRANSFER_ROW_HEIGHT
     }
 
     fn visible_rows(&self) -> Vec<TreeRow> {
@@ -804,12 +809,12 @@ impl FilesPanel {
             if self.edit.is_some() || self.delete.is_some() {
                 self.draw_edit_bar(ui, sftp, width);
             }
-            let queue_height = self.queue_height(docked);
+            let queue_height = self.queue_height(docked, ui.available_height());
             // Keep a little vertical slack: egui's ScrollArea rounds content
             // height up by a row when scrollbars are involved. Without this
             // the footer can be pushed under the status bar in a short dock.
             let table_height =
-                (ui.available_height() - TABLE_HEADER_HEIGHT - FOOTER_HEIGHT - queue_height - 24.0)
+                (ui.available_height() - TABLE_HEADER_HEIGHT - FOOTER_HEIGHT - queue_height - 6.0)
                     .max(40.0);
             file_header(ui, width);
             self.draw_table(ui, sftp, width, table_height);
@@ -921,7 +926,7 @@ impl FilesPanel {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(shown)
-                                        .font(theme::mono_font(10.7))
+                                        .font(theme::mono_font(11.0))
                                         .color(theme::text_dim()),
                                 )
                                 .truncate(),
@@ -982,11 +987,15 @@ impl FilesPanel {
                                 open_download_folder = true;
                                 ui.close_menu();
                             }
-                            ui.label(
-                                RichText::new(self.download_dir.display().to_string())
-                                    .size(10.0)
-                                    .color(theme::faint()),
-                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(self.download_dir.display().to_string())
+                                        .size(10.0)
+                                        .color(theme::faint()),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(self.download_dir.display().to_string());
                         });
                         if ui
                             .add_enabled_ui(can_download, |ui| {
@@ -1366,23 +1375,27 @@ impl FilesPanel {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(truncate_chars(&message, 120))
-                                    .size(10.4)
+                                    .size(10.0)
                                     .color(color),
                             )
                             .truncate(),
-                        );
+                        )
+                        .on_hover_text(message);
                     } else {
-                        ui.label(
-                RichText::new("双击文件可预览或编辑；拖入文件可上传到当前目录。")
-                                .size(10.4)
-                                .color(theme::faint()),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("双击文件可预览或编辑；拖入文件可上传到当前目录。")
+                                    .size(10.0)
+                                    .color(theme::faint()),
+                            )
+                            .truncate(),
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(format!("↓ {}", self.download_dir.display()))
-                                    .size(10.2)
+                                    .size(10.0)
                                     .color(theme::faint()),
                             )
                             .truncate(),
@@ -1428,7 +1441,7 @@ impl FilesPanel {
                             let counts = transfer_summary(running, done, failed, is_english());
                             ui.label(
                                 RichText::new(counts)
-                                    .font(theme::heading_font(10.5))
+                                    .font(theme::heading_font(10.0))
                                     .color(theme::text_dim()),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1448,7 +1461,7 @@ impl FilesPanel {
                             });
                         });
                         ui.add_space(2.0);
-                        let list_height = (queue_height - 28.0).max(18.0);
+                        let list_height = (queue_height - 29.0).max(18.0);
                         egui::ScrollArea::vertical()
                             .id_salt("transfer-queue")
                             .auto_shrink([false, false])
@@ -1485,13 +1498,13 @@ impl FilesPanel {
                             "新建文件夹"
                         };
                         ui.label(RichText::new(label).size(11.0).color(theme::text_dim()));
-                        let input_width = if width > 600.0 { 260.0 } else { 180.0 };
+                        let input_width = (width - 220.0).clamp(120.0, 320.0);
                         let response = widgets::text_input(
                             ui,
                             &mut edit.input,
                             i18n::tr("名称"),
                             input_width,
-                            25.0,
+                            26.0,
                             true,
                         );
                         if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1532,15 +1545,23 @@ impl FilesPanel {
                 .show(ui, |ui| {
                     ui.set_width((width - 20.0).max(120.0));
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(delete_confirm_text(
-                                &delete.name,
-                                delete.is_dir,
-                                is_english(),
-                            ))
-                            .size(11.2)
-                            .color(theme::warn()),
-                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(delete_confirm_text(
+                                    &delete.name,
+                                    delete.is_dir,
+                                    is_english(),
+                                ))
+                                .size(11.0)
+                                .color(theme::warn()),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(delete_confirm_text(
+                            &delete.name,
+                            delete.is_dir,
+                            is_english(),
+                        ));
                         if widgets::small_button(ui, i18n::tr("确认删除"), Btn::Danger).clicked() {
                             confirm = true;
                         }
@@ -1569,7 +1590,7 @@ impl FilesPanel {
         let mut reload_requested = false;
         let mut close_requested = false;
         let mut discard_requested = false;
-        let width = 860.0;
+        let width = 860.0_f32.min((ctx.screen_rect().width() - 32.0).max(320.0));
         let max_body_height = (ctx.screen_rect().height() - 220.0).clamp(240.0, 640.0);
         if editor.dirty() {
             // A banner from a previous save is stale once editing continues.
@@ -1613,38 +1634,42 @@ impl FilesPanel {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(&path)
-                                .font(theme::mono_font(10.5))
-                                .color(theme::muted()),
-                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&path)
+                                    .font(theme::mono_font(10.0))
+                                    .color(theme::muted()),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&path);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if editor.loading {
                                 ui.label(
                                     RichText::new("正在读取远端文件…")
-                                        .size(10.5)
+                                        .size(10.0)
                                         .color(theme::warn()),
                                 );
                             } else if editor.saving {
                                 ui.label(
                                     RichText::new("正在写回服务器…")
-                                        .size(10.5)
+                                        .size(10.0)
                                         .color(theme::warn()),
                                 );
                             } else if editor.dirty() {
                                 ui.label(
                                     RichText::new("● 有未保存的修改")
-                                        .size(10.5)
+                                        .size(10.0)
                                         .color(theme::warn()),
                                 );
                             } else if editor.loaded {
                                 if editor.notice.is_some() {
                                     ui.label(
-                                        RichText::new("已保存并生效").size(10.5).color(theme::ok()),
+                                        RichText::new("已保存并生效").size(10.0).color(theme::ok()),
                                     );
                                 } else {
                                     ui.label(
-                                        RichText::new("未修改").size(10.5).color(theme::muted()),
+                                        RichText::new("未修改").size(10.0).color(theme::muted()),
                                     );
                                 }
                             }
@@ -1715,7 +1740,7 @@ impl FilesPanel {
                                             egui::TextEdit::multiline(&mut editor.content)
                                                 .frame(false)
                                                 .lock_focus(true)
-                                                .font(theme::mono_font(11.8))
+                                                .font(theme::mono_font(12.0))
                                                 .margin(Margin::symmetric(0.0, 0.0))
                                                 .desired_width(f32::INFINITY)
                                                 .desired_rows(20),
@@ -1742,7 +1767,7 @@ impl FilesPanel {
                             } else {
                                 "SFTP 已断开，无法读取或保存该文件。"
                             })
-                            .size(11.5)
+                            .size(11.0)
                             .color(theme::muted()),
                         );
                         ui.add_space(12.0);
@@ -1775,7 +1800,7 @@ impl FilesPanel {
                     } else {
                         ui.label(
                 RichText::new("Ctrl+S 保存；保存后会写回服务器并读回校验。")
-                                .size(10.5)
+                                .size(10.0)
                                 .color(theme::faint()),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2195,11 +2220,11 @@ fn tree_row(
         Align2::LEFT_CENTER,
         name,
         if is_root {
-            theme::mono_font(11.2)
+            theme::mono_font(11.0)
         } else if is_dir {
-            FontId::proportional(11.4)
+            FontId::proportional(11.0)
         } else {
-            theme::mono_font(11.1)
+            theme::mono_font(11.0)
         },
         fg,
     );
@@ -2207,7 +2232,7 @@ fn tree_row(
         Pos2::new(columns.size_right, center_y),
         Align2::RIGHT_CENTER,
         size,
-        theme::mono_font(10.5),
+        theme::mono_font(10.0),
         if selected {
             theme::text_dim()
         } else {
@@ -2231,7 +2256,7 @@ fn tree_row(
             Pos2::new(columns.permissions_right, center_y),
             Align2::RIGHT_CENTER,
             permissions,
-            theme::mono_font(9.4),
+            theme::mono_font(9.0),
             detail_color,
         );
     }
@@ -2239,7 +2264,7 @@ fn tree_row(
         Pos2::new(columns.time_right, center_y),
         Align2::RIGHT_CENTER,
         time,
-        theme::mono_font(10.1),
+        theme::mono_font(10.0),
         if selected {
             theme::text_dim()
         } else {
@@ -2272,7 +2297,7 @@ fn tree_loading_row(ui: &mut Ui, width: f32, depth: usize, label: &str) {
         Pos2::new(x, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(10.3),
+        FontId::proportional(10.0),
         theme::faint(),
     );
 }
@@ -2363,7 +2388,7 @@ fn transfer_row(ui: &mut Ui, width: f32, transfer: &Transfer) {
         Pos2::new(name_x, top_y),
         Align2::LEFT_CENTER,
         name_text,
-        theme::mono_font(10.4),
+        theme::mono_font(10.0),
         if done {
             theme::muted()
         } else {
@@ -2382,7 +2407,7 @@ fn transfer_row(ui: &mut Ui, width: f32, transfer: &Transfer) {
         Pos2::new(rect.right(), top_y),
         Align2::RIGHT_CENTER,
         status_text,
-        theme::mono_font(10.6),
+        theme::mono_font(11.0),
         status_color,
     );
     let info_w = (rect.width() * 0.5).clamp(140.0, 250.0);
@@ -2410,7 +2435,7 @@ fn transfer_row(ui: &mut Ui, width: f32, transfer: &Transfer) {
         Pos2::new(rect.right(), bottom_y),
         Align2::RIGHT_CENTER,
         transfer_detail_text(transfer),
-        theme::mono_font(9.4),
+        theme::mono_font(9.0),
         if running {
             theme::text_dim()
         } else {
@@ -2456,7 +2481,7 @@ fn modal_header(ui: &mut Ui, title: &str, badge: Option<(&str, Color32)>, width:
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(title)
-                        .font(theme::heading_font(13.5))
+                        .font(theme::heading_font(13.0))
                         .color(theme::text()),
                 );
                 if let Some((text, color)) = badge {
@@ -2571,7 +2596,7 @@ mod tests {
     #[test]
     fn transfer_queue_height_grows_for_progress_rows() {
         let mut panel = FilesPanel::default();
-        assert_eq!(panel.queue_height(true), 0.0);
+        assert_eq!(panel.queue_height(true, 600.0), 0.0);
         panel.transfers.push(transfer(
             true,
             0,
@@ -2580,7 +2605,23 @@ mod tests {
             0.0,
             None,
         ));
-        assert!(panel.queue_height(true) >= TRANSFER_ROW_HEIGHT + 28.0);
+        assert!(panel.queue_height(true, 600.0) >= TRANSFER_ROW_HEIGHT + 28.0);
+        // With far more transfers than fit, the queue grows with spare
+        // height instead of staying at a fixed two rows.
+        for _ in 0..40 {
+            panel.transfers.push(transfer(
+                true,
+                0,
+                1024,
+                TransferState::Running,
+                0.0,
+                None,
+            ));
+        }
+        let short = panel.queue_height(true, 300.0);
+        let tall = panel.queue_height(true, 900.0);
+        assert!(tall > short, "queue should use spare height: {short} -> {tall}");
+        assert!(tall <= 900.0 * 0.45 + TRANSFER_ROW_HEIGHT);
     }
 
     #[test]
