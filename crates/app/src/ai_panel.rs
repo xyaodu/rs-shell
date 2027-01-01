@@ -940,7 +940,7 @@ impl AiPanel {
                             &status_label,
                             status_color,
                             theme::alpha(status_color, 16),
-                            theme::alpha(status_color, 58),
+                            Color32::TRANSPARENT,
                         );
                     });
                 });
@@ -1251,8 +1251,7 @@ impl AiPanel {
         if let AgentStatus::Failed(message) = &self.status {
             let message = message.clone();
             egui::Frame::none()
-                .fill(theme::alpha(theme::danger(), 14))
-                .stroke(Stroke::new(1.0_f32, theme::alpha(theme::danger(), 90)))
+                .fill(theme::alpha(theme::danger(), 12))
                 .rounding(Rounding::same(8.0))
                 .outer_margin(Margin::symmetric(16.0, 0.0))
                 .inner_margin(Margin::symmetric(10.0, 8.0))
@@ -1280,8 +1279,7 @@ impl AiPanel {
             ui.add_space(6.0);
         } else if matches!(self.status, AgentStatus::Disabled) {
             egui::Frame::none()
-                .fill(theme::alpha(theme::warn(), 12))
-                .stroke(Stroke::new(1.0_f32, theme::alpha(theme::warn(), 80)))
+                .fill(theme::alpha(theme::warn(), 10))
                 .rounding(Rounding::same(8.0))
                 .outer_margin(Margin::symmetric(16.0, 0.0))
                 .inner_margin(Margin::symmetric(10.0, 8.0))
@@ -1570,9 +1568,8 @@ impl AiPanel {
                         .show(ui, |ui| {
                     for (index, reference) in self.references.iter().enumerate() {
                         egui::Frame::none()
-                            .fill(theme::panel())
-                            .stroke(Stroke::new(1.0_f32, theme::alpha(theme::accent(), 85)))
-                            .rounding(Rounding::same(6.0))
+                            .fill(theme::alpha(theme::accent(), 14))
+                            .rounding(Rounding::same(8.0))
                             .inner_margin(Margin::symmetric(8.0, 4.0))
                             .show(ui, |ui| {
                                 ui.set_width((input_width - 18.0).max(80.0));
@@ -1667,7 +1664,7 @@ impl AiPanel {
 
                 let card = egui::Frame::none()
                     .fill(theme::input_bg())
-                    .stroke(Stroke::new(1.0_f32, theme::border()))
+                    .stroke(Stroke::new(1.0_f32, theme::soft()))
                     .rounding(Rounding::same(12.0))
                     .inner_margin(Margin {
                         left: 9.0,
@@ -1979,10 +1976,10 @@ impl AiPanel {
                     ui.painter().rect_stroke(
                         card.response.rect,
                         Rounding::same(12.0),
-                        Stroke::new(1.0_f32, theme::accent()),
+                        Stroke::new(1.0_f32, theme::alpha(theme::accent(), 170)),
                     );
                 }
-                ui.add_space(3.0);
+                ui.add_space(4.0);
                 ui.vertical_centered(|ui| {
                     let compact_hint = inner_width < 330.0;
                     ui.label(
@@ -1998,7 +1995,7 @@ impl AiPanel {
                             "Enter 发送 · Ctrl+Enter 换行 · 写入与执行是否需审批，取决于当前终端权限"
                         })
                         .size(9.0)
-                        .color(theme::muted()),
+                        .color(theme::faint()),
                     );
                 });
                 if self.busy && enter_send {
@@ -2672,31 +2669,36 @@ fn draw_empty_state(ui: &mut Ui, mode: AgentMode, input: &mut String) {
             "Agent 能读取什么、能否写入或执行，取决于当前选择的目录权限和终端权限。需要确认的操作会在弹窗中说明。",
         ),
     };
-    ui.add_space(20.0);
-    let (glyph_rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), egui::Sense::hover());
-    ui.painter().rect_filled(
+    ui.add_space(24.0);
+    let (glyph_rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
+    ui.painter().rect_stroke(
         glyph_rect,
-        Rounding::same(11.0),
-        theme::alpha(theme::accent(), 20),
+        Rounding::same(12.0),
+        Stroke::new(1.0_f32, theme::alpha(theme::accent(), 90)),
     );
-    paint_sparkle(ui.painter(), glyph_rect.center(), 8.5, theme::accent());
-    ui.add_space(10.0);
+    paint_sparkle(
+        ui.painter(),
+        glyph_rect.center(),
+        8.5,
+        theme::alpha(theme::accent(), 200),
+    );
+    ui.add_space(12.0);
     ui.label(
         RichText::new("本地 Agent")
             .font(theme::mono_font(9.0))
             .color(theme::muted()),
     );
-    ui.add_space(3.0);
+    ui.add_space(4.0);
     ui.label(
         RichText::new(title)
-            .font(theme::heading_font(18.0))
+            .font(theme::heading_font(16.0))
             .color(theme::text()),
     );
-    ui.add_space(6.0);
+    ui.add_space(8.0);
     ui.add(egui::Label::new(RichText::new(hint).size(11.0).color(theme::muted())).wrap());
-    ui.add_space(18.0);
+    ui.add_space(20.0);
     ui.label(RichText::new("可以这样开始").size(10.0).color(theme::faint()));
-    ui.add_space(6.0);
+    ui.add_space(8.0);
     for suggestion in [
         "看下当前终端有什么报错",
         "用 service-triage 技能排查 nginx 为什么起不来",
@@ -2706,7 +2708,7 @@ fn draw_empty_state(ui: &mut Ui, mode: AgentMode, input: &mut String) {
         if widgets::button_sized(ui, suggestion, Btn::Ghost, 30.0, 11.0).clicked() {
             *input = suggestion.to_string();
         }
-        ui.add_space(5.0);
+        ui.add_space(4.0);
     }
 }
 
@@ -2760,7 +2762,7 @@ fn assistant_turn_header(ui: &mut Ui, streaming: bool) {
 
 fn draw_user_message(ui: &mut Ui, text: &str, references: &[AiReference]) {
     let max_width = (ui.available_width() * 0.92).max(120.0);
-    let content_max = (max_width - 8.0).max(80.0);
+    let content_max = (max_width - 24.0).max(80.0);
     // Fit short messages to their content instead of stretching every bubble
     // to the full column width. Long messages still wrap at the same 92% cap.
     let measured_text_width = ui.fonts(|fonts| {
@@ -2781,10 +2783,13 @@ fn draw_user_message(ui: &mut Ui, text: &str, references: &[AiReference]) {
     };
     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
         ui.set_max_width(max_width);
-        // User messages are plain right-aligned text: no bubble/box. The
-        // transparent frame only keeps the measured width and spacing.
+        // Three 明度 tiers, no borders: user = selection fill (strongest),
+        // system notices = faint status tint, Agent = transparent. The user
+        // block stays right-aligned and content-sized.
         egui::Frame::none()
-            .inner_margin(Margin::symmetric(4.0, 5.0))
+            .fill(theme::selection())
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::symmetric(12.0, 8.0))
             .show(ui, |ui| {
                 ui.set_width(inner_width);
                 // The outer message bubble is right-aligned, so its contents
@@ -2795,12 +2800,11 @@ fn draw_user_message(ui: &mut Ui, text: &str, references: &[AiReference]) {
                     if !references.is_empty() {
                         for (index, reference) in references.iter().enumerate() {
                             egui::Frame::none()
-                                .fill(theme::panel())
-                                .stroke(Stroke::new(1.0_f32, theme::alpha(theme::accent(), 70)))
-                                .rounding(Rounding::same(5.0))
+                                .fill(theme::alpha(theme::panel(), 150))
+                                .rounding(Rounding::same(6.0))
                                 .inner_margin(Margin::symmetric(8.0, 4.0))
                                 .show(ui, |ui| {
-                                    ui.set_width((inner_width - 18.0).max(80.0));
+                                    ui.set_width((inner_width - 16.0).max(80.0));
                                     ui.horizontal(|ui| {
                                         let _ = widgets::dot(ui, theme::accent(), 1.9);
                                         ui.label(
@@ -2884,7 +2888,7 @@ fn draw_thinking_block(
             ui.label(
                 RichText::new(if expanded { "▾" } else { "▸" })
                     .font(theme::mono_font(9.0))
-                    .color(theme::muted()),
+                    .color(theme::faint()),
             );
             ui.label(
                 RichText::new(&header_label)
@@ -2892,7 +2896,7 @@ fn draw_thinking_block(
                     .color(if streaming {
                         theme::accent_text()
                     } else {
-                        theme::muted()
+                        theme::faint()
                     }),
             );
         })
@@ -2939,7 +2943,7 @@ fn draw_thinking_block(
                     egui::Label::new(
                         egui::RichText::new(trimmed)
                             .size(11.0)
-                            .color(theme::text_dim()),
+                            .color(theme::muted()),
                     )
                     .wrap(),
                 );
@@ -2947,7 +2951,7 @@ fn draw_thinking_block(
         ui.painter().vline(
             content.response.rect.left(),
             content.response.rect.y_range(),
-            Stroke::new(2.0_f32, theme::alpha(theme::accent(), 80)),
+            Stroke::new(1.0_f32, theme::alpha(theme::accent(), 55)),
         );
     }
 }
@@ -2995,7 +2999,7 @@ fn draw_assistant_message(
             copy.push('▍');
         }
         let frame = egui::Frame::none()
-            .fill(theme::alpha(theme::accent(), 6))
+            .fill(Color32::TRANSPARENT)
             .inner_margin(Margin {
                 left: ASSISTANT_INDENT,
                 right: 2.0,
@@ -3042,6 +3046,9 @@ fn draw_assistant_message(
             );
         });
     let _ = frame;
+    if show_copy {
+        draw_artifact_cards(ui, text, artifacts, actions);
+    }
     // Copy lives at the end of the final answer of a turn (not on every model
     // round), so the transcript stays quiet while the action is still handy.
     if show_copy {
@@ -3052,6 +3059,91 @@ fn draw_assistant_message(
             }
         });
     }
+}
+
+/// 产出文件卡片: artifacts named in the final answer get one quiet card each
+/// (file line-icon + name + 预览), clicking opens the same preview as the
+/// inline filename link. Deduped, in mention order.
+fn draw_artifact_cards(
+    ui: &mut Ui,
+    text: &str,
+    artifacts: &[String],
+    actions: &mut Vec<AiAction>,
+) {
+    let mut seen: Vec<&str> = Vec::new();
+    for name in artifacts {
+        if !name.is_empty() && text.contains(name.as_str()) && !seen.contains(&name.as_str()) {
+            seen.push(name.as_str());
+        }
+    }
+    if seen.is_empty() {
+        return;
+    }
+    ui.add_space(8.0);
+    let _ = indented_content(ui, |ui| {
+        for name in seen {
+            let width = ui.available_width();
+            let (rect, response) =
+                ui.allocate_exact_size(Vec2::new(width, 38.0), egui::Sense::click());
+            let fill = if response.hovered() {
+                theme::alpha(theme::accent(), 20)
+            } else {
+                theme::alpha(theme::accent(), 10)
+            };
+            ui.painter()
+                .rect_filled(rect, Rounding::same(8.0), fill);
+            // Line file icon: page outline + folded corner.
+            let icon = Rect::from_center_size(
+                Pos2::new(rect.left() + 18.0, rect.center().y),
+                Vec2::new(13.0, 16.0),
+            );
+            let stroke = Stroke::new(1.3_f32, theme::muted());
+            ui.painter().rect_stroke(icon, Rounding::same(2.0), stroke);
+            ui.painter().line_segment(
+                [
+                    Pos2::new(icon.right() - 4.0, icon.top()),
+                    Pos2::new(icon.right(), icon.top() + 4.0),
+                ],
+                stroke,
+            );
+            let name_clip = Rect::from_min_max(
+                Pos2::new(rect.left() + 34.0, rect.top()),
+                Pos2::new((rect.right() - 56.0).max(rect.left() + 42.0), rect.bottom()),
+            );
+            ui.painter().with_clip_rect(name_clip).text(
+                Pos2::new(rect.left() + 34.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                name,
+                theme::mono_font(11.0),
+                theme::text(),
+            );
+            ui.painter().text(
+                Pos2::new(rect.right() - 12.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                i18n::tr("预览"),
+                FontId::proportional(10.0),
+                theme::accent_text(),
+            );
+            let enabled = ui.is_enabled();
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name)
+            });
+            if enabled && response.has_focus() {
+                crate::ui::components::focus_ring(
+                    ui.painter(),
+                    rect,
+                    Rounding::same(8.0),
+                );
+            }
+            if response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                actions.push(AiAction::PreviewArtifact(name.to_string()));
+            }
+            ui.add_space(6.0);
+        }
+    });
 }
 
 enum MarkdownSegment {
@@ -3782,8 +3874,7 @@ pub fn render_artifact_markdown(ui: &mut Ui, text: &str, width: f32, salt: &str)
             MarkdownSegment::Code { lang, content } => {
                 egui::Frame::none()
                     .fill(theme::input_bg())
-                    .stroke(Stroke::new(1.0_f32, theme::border()))
-                    .rounding(Rounding::same(theme::radius::SM))
+                    .rounding(Rounding::same(theme::radius::MD))
                     .inner_margin(Margin::symmetric(9.0, 7.0))
                     .show(ui, |ui| {
                         ui.set_width((width - 20.0).max(60.0));
@@ -4124,10 +4215,6 @@ fn artifact_link_rect(
 fn paint_dark_code_body(ui: &mut Ui, content: &str, rounding: Rounding, font_size: f32) {
     egui::Frame::none()
         .fill(theme::terminal_bg())
-        .stroke(Stroke::new(
-            1.0_f32,
-            theme::alpha(theme::terminal_fg(), 24),
-        ))
         .rounding(rounding)
         .inner_margin(Margin::symmetric(9.0, 7.0))
         .show(ui, |ui| {
@@ -4146,12 +4233,11 @@ fn paint_dark_code_body(ui: &mut Ui, content: &str, rounding: Rounding, font_siz
 fn draw_command_block(ui: &mut Ui, command: &str, risk: &Risk, actions: &mut Vec<AiAction>) {
     egui::Frame::none()
         .fill(theme::input_bg())
-        .stroke(Stroke::new(1.0_f32, theme::border()))
-        .rounding(Rounding::same(7.0))
+        .rounding(Rounding::same(8.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::Frame::none()
-                .fill(theme::panel())
+                .fill(theme::panel_alt())
                 .inner_margin(Margin::symmetric(9.0, 5.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -4170,8 +4256,8 @@ fn draw_command_block(ui: &mut Ui, command: &str, risk: &Risk, actions: &mut Vec
                             ui,
                             label,
                             color,
-                            theme::alpha(color, 20),
-                            theme::alpha(color, 90),
+                            theme::alpha(color, 16),
+                            Color32::TRANSPARENT,
                         );
                         let action_space = ui.available_width();
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4200,8 +4286,8 @@ fn draw_command_block(ui: &mut Ui, command: &str, risk: &Risk, actions: &mut Vec
                 Rounding {
                     nw: 0.0,
                     ne: 0.0,
-                    sw: 7.0,
-                    se: 7.0,
+                    sw: 8.0,
+                    se: 8.0,
                 },
                 11.5,
             );
@@ -4212,12 +4298,11 @@ fn draw_command_block(ui: &mut Ui, command: &str, risk: &Risk, actions: &mut Vec
 fn draw_code_block(ui: &mut Ui, lang: &str, content: &str, actions: &mut Vec<AiAction>) {
     egui::Frame::none()
         .fill(theme::input_bg())
-        .stroke(Stroke::new(1.0_f32, theme::border()))
-        .rounding(Rounding::same(7.0))
+        .rounding(Rounding::same(8.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::Frame::none()
-                .fill(theme::panel())
+                .fill(theme::panel_alt())
                 .inner_margin(Margin::symmetric(9.0, 5.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -4240,8 +4325,8 @@ fn draw_code_block(ui: &mut Ui, lang: &str, content: &str, actions: &mut Vec<AiA
                 Rounding {
                     nw: 0.0,
                     ne: 0.0,
-                    sw: 7.0,
-                    se: 7.0,
+                    sw: 8.0,
+                    se: 8.0,
                 },
                 11.5,
             );
@@ -4326,6 +4411,66 @@ fn is_read_only_tool(name: &str) -> bool {
     )
 }
 
+/// Line icon for a tool row, by tool family. One stroke weight for all.
+fn paint_tool_icon(painter: &egui::Painter, center: Pos2, name: &str, color: Color32) {
+    let stroke = Stroke::new(1.3_f32, color);
+    let c = center;
+    match name {
+        "terminal_execute" | "local_execute" | "terminal_type" => {
+            widgets::paint_icon_line(
+                painter,
+                &[
+                    Pos2::new(c.x - 4.5, c.y - 4.0),
+                    Pos2::new(c.x - 0.5, c.y),
+                    Pos2::new(c.x - 4.5, c.y + 4.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + 1.5, c.y + 4.0), Pos2::new(c.x + 5.5, c.y + 4.0)],
+                stroke,
+            );
+        }
+        "read" | "ls" | "find" => {
+            let rect = Rect::from_center_size(c, Vec2::new(11.0, 13.0));
+            painter.rect_stroke(rect, Rounding::same(2.0), stroke);
+            painter.line_segment(
+                [
+                    Pos2::new(rect.right() - 3.5, rect.top()),
+                    Pos2::new(rect.right(), rect.top() + 3.5),
+                ],
+                stroke,
+            );
+        }
+        "grep" => {
+            painter.circle_stroke(c - Vec2::new(1.0, 1.0), 4.2, stroke);
+            widgets::paint_icon_line(
+                painter,
+                &[Pos2::new(c.x + 2.0, c.y + 2.0), Pos2::new(c.x + 5.5, c.y + 5.5)],
+                stroke,
+            );
+        }
+        "server_info" | "session_info" | "terminal_list" | "terminal_read" => {
+            widgets::paint_icon_line(
+                painter,
+                &[
+                    Pos2::new(c.x - 6.0, c.y),
+                    Pos2::new(c.x - 2.5, c.y),
+                    Pos2::new(c.x - 0.5, c.y - 4.5),
+                    Pos2::new(c.x + 1.5, c.y + 4.5),
+                    Pos2::new(c.x + 3.0, c.y),
+                    Pos2::new(c.x + 6.0, c.y),
+                ],
+                stroke,
+            );
+        }
+        _ => {
+            painter.circle_stroke(c, 5.0, stroke);
+            painter.circle_filled(c, 1.6, color);
+        }
+    }
+}
+
 fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
     let AgentItem::Tool {
         id,
@@ -4381,19 +4526,27 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
     // duration + exit) doesn't fit; drop the secondary pieces (risk badge,
     // duration) first so nothing clips or overlaps the right edge.
     let tight = ui.available_width() < 300.0;
+    // Unified disclosure bar: line icon + name + kind badge, then on the
+    // right duration/exit, status dot + status text, expand chevron last.
     let header = ui
         .horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(
-                RichText::new(if expanded { "▾" } else { "▸" })
-                    .font(theme::mono_font(10.0))
-                    .color(theme::muted()),
+            let (icon_rect, _) =
+                ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+            paint_tool_icon(
+                ui.painter(),
+                icon_rect.center(),
+                name,
+                if *running || pending_approval {
+                    theme::accent()
+                } else {
+                    theme::muted()
+                },
             );
-            let _ = widgets::dot(ui, status_color, 2.0);
             ui.label(
                 RichText::new(name)
                     .font(theme::mono_font(11.0))
-                    .color(theme::text()),
+                    .color(theme::text_soft()),
             );
             if !tight {
                 for (label, color) in tool_badges(item) {
@@ -4402,23 +4555,29 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
                         &label,
                         color,
                         theme::alpha(color, 16),
-                        theme::alpha(color, 70),
+                        Color32::TRANSPARENT,
                     );
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
+                    RichText::new(if expanded { "▾" } else { "▸" })
+                        .font(theme::mono_font(10.0))
+                        .color(theme::faint()),
+                );
+                ui.label(
                     RichText::new(status)
                         .size(10.0)
                         .color(status_color),
                 );
+                let _ = widgets::dot(ui, status_color, 2.0);
                 if !tight {
                     if let Some(duration) = &duration {
-                    ui.label(
-                        RichText::new(duration)
-                            .font(theme::mono_font(10.0))
-                            .color(theme::muted()),
-                    );
+                        ui.label(
+                            RichText::new(duration)
+                                .font(theme::mono_font(10.0))
+                                .color(theme::faint()),
+                        );
                     }
                 }
                 if name == "terminal_execute" {
@@ -4427,7 +4586,7 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
                             RichText::new(format!("exit {exit}"))
                                 .font(theme::mono_font(10.0))
                                 .color(if exit == 0 {
-                                    theme::muted()
+                                    theme::faint()
                                 } else {
                                     theme::danger()
                                 }),
@@ -4474,7 +4633,7 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
         egui::Frame::none()
             .fill(fill)
             .rounding(Rounding::same(8.0))
-            .inner_margin(Margin::symmetric(10.0, 8.0))
+            .inner_margin(Margin::symmetric(12.0, 8.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let has_output = output.is_some();
@@ -4569,12 +4728,12 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
         // Collapsed: one muted command/argument line, no frame.
         ui.add_space(1.0);
         ui.horizontal(|ui| {
-            ui.add_space(14.0);
+            ui.add_space(22.0);
             ui.add(
                 egui::Label::new(
                     RichText::new(&summary)
                         .font(theme::mono_font(10.0))
-                        .color(theme::muted()),
+                        .color(theme::faint()),
                 )
                 .truncate(),
             );
@@ -4619,16 +4778,28 @@ fn draw_notice(ui: &mut Ui, text: &str) {
     } else {
         theme::warn()
     };
+    // System tier: faint status tint, no border (between the user's
+    // selection fill and the Agent's transparent body).
     egui::Frame::none()
-        .fill(theme::alpha(color, 12))
-        .stroke(Stroke::new(1.0_f32, theme::alpha(color, 65)))
-        .rounding(Rounding::same(6.0))
-        .inner_margin(Margin::symmetric(9.0, 6.0))
+        .fill(theme::alpha(color, 10))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(12.0, 8.0))
         .show(ui, |ui| {
             // Notices are app/agent status text (never raw user or terminal
             // data). Exact static notices can be covered by the app dictionary;
             // dynamically generated English text passes through unchanged.
-            ui.add(egui::Label::new(RichText::new(text).size(11.0).color(color)).wrap());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(text)
+                        .size(11.0)
+                        .color(if is_error {
+                            theme::danger()
+                        } else {
+                            theme::text_soft()
+                        }),
+                )
+                .wrap(),
+            );
         });
 }
 

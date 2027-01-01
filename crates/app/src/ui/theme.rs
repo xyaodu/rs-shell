@@ -50,71 +50,75 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
 }
 
 const DARK: Palette = Palette {
-    // Graphite workbench: cool neutral surfaces, a single restrained cobalt
-    // interaction accent, and semantic colours reserved for state.
-    bg: rgb(10, 12, 16),
-    panel: rgb(16, 20, 26),
-    panel_alt: rgb(14, 18, 24),
-    panel3: rgb(22, 27, 34),
-    input_bg: rgb(22, 27, 34),
-    title_bg: rgb(10, 12, 16),
-    tab_bg: rgb(16, 20, 26),
-    border: rgb(38, 46, 58),
-    border_strong: rgb(95, 111, 130),
-    soft: rgb(28, 35, 45),
-    modal_bg: rgb(29, 36, 46),
-    text: rgb(232, 238, 245),
-    text_dim: rgb(204, 214, 226),
-    text_soft: rgb(184, 196, 210),
-    muted: rgb(166, 179, 194),
-    faint: rgb(126, 139, 156),
-    accent: rgb(121, 167, 255),
-    accent_bright: rgb(145, 184, 255),
-    accent_dark: rgb(102, 146, 236),
-    accent_dim: rgb(59, 74, 99),
-    accent_text: rgb(143, 184, 255),
-    warn: rgb(234, 185, 95),
-    danger: rgb(243, 127, 135),
-    ok: rgb(90, 209, 154),
-    blue: rgb(115, 199, 232),
-    cyan: rgb(115, 199, 232),
-    selection: rgb(36, 49, 64),
-    hover_bg: rgb(28, 37, 48),
-    overlay: Color32::from_rgba_premultiplied(0, 0, 0, 155),
+    // Cool-neutral graphite. Four-step lightness ladder (base < panel <
+    // card < overlay) carries hierarchy; hairlines stay faint. One
+    // low-saturation cyan-blue accent (hue ~200) owns primary actions and
+    // selection; status colours are desaturated text-on-tint, never blocks.
+    bg: rgb(9, 11, 14),
+    panel: rgb(16, 19, 24),
+    panel_alt: rgb(13, 16, 21),
+    panel3: rgb(24, 29, 37),
+    input_bg: rgb(20, 25, 32),
+    title_bg: rgb(9, 11, 14),
+    tab_bg: rgb(16, 19, 24),
+    border: rgb(29, 36, 46),
+    border_strong: rgb(100, 116, 134),
+    soft: rgb(26, 33, 43),
+    modal_bg: rgb(33, 40, 51),
+    text: rgb(233, 238, 244),
+    text_dim: rgb(206, 215, 226),
+    text_soft: rgb(186, 197, 210),
+    muted: rgb(164, 177, 192),
+    faint: rgb(138, 151, 167),
+    accent: rgb(104, 166, 198),
+    accent_bright: rgb(118, 178, 208),
+    accent_dark: rgb(88, 148, 180),
+    accent_dim: rgb(52, 78, 96),
+    accent_text: rgb(126, 188, 216),
+    warn: rgb(210, 172, 108),
+    danger: rgb(222, 134, 140),
+    ok: rgb(108, 186, 148),
+    blue: rgb(110, 172, 202),
+    cyan: rgb(110, 172, 202),
+    selection: rgb(29, 43, 55),
+    hover_bg: rgb(26, 34, 45),
+    overlay: Color32::from_rgba_premultiplied(0, 0, 0, 102),
 };
 
 const LIGHT: Palette = Palette {
-    // Cool paper canvas, white cards, stronger control outlines. The same
-    // semantic roles and cobalt interaction accent as the dark theme.
-    bg: rgb(243, 245, 248),
-    panel: rgb(255, 255, 255),
-    panel_alt: rgb(247, 249, 251),
-    panel3: rgb(243, 245, 248),
+    // Same roles and accent hue as dark. Base is the darkest surface and
+    // overlay (modal) is pure white, so raised surfaces step toward the
+    // light in both themes. Grey scale stays
+    // cool-neutral (hue ~212) at every step.
+    bg: rgb(226, 231, 237),
+    panel: rgb(238, 242, 246),
+    panel_alt: rgb(233, 237, 242),
+    panel3: rgb(248, 250, 252),
     input_bg: rgb(255, 255, 255),
-    title_bg: rgb(243, 245, 248),
-    tab_bg: rgb(255, 255, 255),
-    border: rgb(220, 227, 235),
-    border_strong: rgb(124, 138, 154),
-    soft: rgb(231, 236, 242),
+    title_bg: rgb(226, 231, 237),
+    tab_bg: rgb(238, 242, 246),
+    border: rgb(205, 214, 224),
+    border_strong: rgb(104, 119, 137),
+    soft: rgb(218, 225, 233),
     modal_bg: rgb(255, 255, 255),
-    text: rgb(14, 21, 29),
-    text_dim: rgb(36, 48, 61),
-    text_soft: rgb(58, 71, 86),
-    muted: rgb(76, 91, 107),
-    faint: rgb(94, 108, 124),
-    accent: rgb(36, 95, 204),
-    accent_bright: rgb(36, 95, 204),
-    accent_dark: rgb(28, 80, 179),
-    accent_dim: rgb(185, 199, 216),
-    accent_text: rgb(36, 95, 204),
-    warn: rgb(138, 90, 10),
-    danger: rgb(184, 50, 60),
-    ok: rgb(20, 122, 79),
-    blue: rgb(18, 95, 158),
-    cyan: rgb(18, 95, 158),
-    selection: rgb(225, 236, 248),
-    hover_bg: rgb(238, 243, 249),
-    overlay: Color32::from_rgba_premultiplied(10, 15, 22, 90),
+    text: rgb(17, 24, 32),
+    text_dim: rgb(38, 50, 63),
+    text_soft: rgb(56, 70, 85),
+    muted: rgb(70, 84, 100),
+    faint: rgb(82, 96, 112),
+    accent: rgb(50, 100, 136),
+    accent_bright: rgb(58, 110, 148),
+    accent_dark: rgb(42, 86, 118),
+    accent_dim: rgb(168, 190, 205),
+    accent_text: rgb(50, 100, 136),
+    warn: rgb(132, 92, 28),
+    danger: rgb(166, 66, 74),
+    ok: rgb(36, 112, 78),
+    blue: rgb(50, 100, 136),
+    cyan: rgb(50, 100, 136),
+    selection: rgb(216, 230, 238),
+    hover_bg: rgb(232, 240, 246),
+    overlay: Color32::from_rgba_premultiplied(8, 12, 18, 102),
 };
 
 #[derive(Clone, Copy)]
@@ -242,14 +246,14 @@ pub fn terminal_fg() -> Color32 {
 }
 
 pub fn terminal_selection() -> Color32 {
-    rgb(44, 74, 122)
+    rgb(38, 72, 94)
 }
 
 pub fn terminal_cursor() -> Color32 {
     if let Some((_, _, cursor, _)) = CUSTOM_TERMINAL.with(|cell| cell.get()) {
         return cursor;
     }
-    rgb(121, 167, 255)
+    rgb(104, 166, 198)
 }
 
 /// Fully opaque base colour used underneath the optional background image.
@@ -323,7 +327,7 @@ pub fn on_accent() -> Color32 {
     if is_light() {
         rgb(255, 255, 255)
     } else {
-        rgb(7, 16, 30)
+        rgb(6, 14, 20)
     }
 }
 /// Keyboard focus ring colour. Same as the interaction accent; exposed by name
@@ -365,6 +369,61 @@ pub fn overlay() -> Color32 {
     current().palette.overlay
 }
 
+// ---------------------------------------------------------------------------
+// Semantic token aliases (design-system names)
+//
+// New code should use these names; they map onto the palette fields above so
+// existing callers keep working. Ladder: bg_base < bg_panel < bg_card <
+// bg_overlay by lightness in both themes. Hierarchy comes from
+// this lightness step, not from outlines: `border_subtle` is a decorative
+// hairline, `border_strong` is the interactive control outline (>= 3:1).
+// ---------------------------------------------------------------------------
+
+pub fn bg_base() -> Color32 {
+    bg()
+}
+pub fn bg_panel() -> Color32 {
+    panel()
+}
+/// Raised card surface (legacy name: `panel3`).
+pub fn bg_card() -> Color32 {
+    panel3()
+}
+/// Floating surface: modal / popover fill (legacy name: `modal_bg`).
+pub fn bg_overlay() -> Color32 {
+    modal_bg()
+}
+pub fn bg_input() -> Color32 {
+    input_bg()
+}
+pub fn text_primary() -> Color32 {
+    text()
+}
+pub fn text_secondary() -> Color32 {
+    muted()
+}
+pub fn text_tertiary() -> Color32 {
+    faint()
+}
+pub fn border_subtle() -> Color32 {
+    border()
+}
+pub fn success() -> Color32 {
+    ok()
+}
+pub fn warning() -> Color32 {
+    warn()
+}
+/// Info shares the single accent hue; there is no second brand colour.
+pub fn info() -> Color32 {
+    accent_text()
+}
+/// Selected-row fill: accent at low opacity over the panel surface,
+/// pre-composited per theme so painters stay branch-free.
+pub fn accent_soft() -> Color32 {
+    selection()
+}
+
 pub fn alpha(color: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
 }
@@ -391,8 +450,13 @@ pub mod radius {
     pub const FULL: f32 = 999.0;
 }
 
-/// Type scale. Every hard-coded font size in the shell sits on this scale;
-/// the dense workbench UI lives at 9–14, headings step up from there.
+/// Type scale, fixed: 11 / 12 / 13 / 14 / 16 / 20 / 24 for UI text
+/// (SMALL / BODY / SUBTITLE / TITLE / HEADING / DISPLAY / DISPLAY_LG);
+/// 9–10 are caption-only, 18/28 are display steps for hero surfaces.
+/// Headings use weight 600 (`heading_font`), body 400; weak information
+/// drops a text colour tier instead of shrinking below 11. Line height is
+/// 1.5 for body text and 1.3 for titles (see [`line_height`]). Numbers,
+/// addresses and commands use [`numeric_font`] so columns align.
 /// User-configured UI/terminal font sizes are settings, not scale values,
 /// and are not snapped.
 pub mod text_size {
@@ -513,6 +577,28 @@ pub fn body_font(size: f32) -> FontId {
 
 pub fn mono_font(size: f32) -> FontId {
     FontId::monospace(size)
+}
+
+/// Tabular figures for numbers, addresses and commands. The bundled mono
+/// families are fixed-advance, so digits align in columns without layout
+/// tricks; use this instead of a proportional font for any numeric column.
+pub fn numeric_font(size: f32) -> FontId {
+    mono_font(size)
+}
+
+/// Line-height ratios: 1.5 body, 1.3 titles.
+pub mod line_height {
+    pub const BODY: f32 = 1.5;
+    pub const TITLE: f32 = 1.3;
+}
+
+/// Absolute line height for a font size on the type scale.
+pub fn line_height_for(size: f32, title: bool) -> f32 {
+    size * if title {
+        line_height::TITLE
+    } else {
+        line_height::BODY
+    }
 }
 
 fn load_font(
@@ -794,7 +880,10 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: UiFont, terminal_font: Termin
             ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
             ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 0),
             ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0),
-            ("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", 0),
+            (
+                "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+                0,
+            ),
             ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
             ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
         ];
@@ -808,10 +897,16 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: UiFont, terminal_font: Termin
         let mono: &[(&str, u32)] = &[
             ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0),
             ("/usr/share/fonts/dejavu/DejaVuSansMono.ttf", 0),
-            ("/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf", 0),
+            (
+                "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+                0,
+            ),
         ];
         let mono_bold: &[(&str, u32)] = &[
-            ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", 0),
+            (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+                0,
+            ),
             ("/usr/share/fonts/dejavu/DejaVuSansMono-Bold.ttf", 0),
         ];
         for name in ["segoe", "deng", "yahei"] {
@@ -962,11 +1057,11 @@ pub fn apply(ctx: &egui::Context, ui: &UiSettings) {
     // Text selection needs real contrast; `selection()` is a quiet row hover
     // fill, so keep a separate blue highlight for editable text.
     visuals.selection.bg_fill = if light {
-        Color32::from_rgb(191, 219, 254)
+        Color32::from_rgb(199, 222, 235)
     } else {
-        Color32::from_rgb(44, 74, 122)
+        Color32::from_rgb(38, 72, 94)
     };
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, blue());
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, accent_text());
     visuals.hyperlink_color = accent();
     visuals.window_stroke = egui::Stroke::new(1.0_f32, border_strong());
     visuals.window_rounding = egui::Rounding::same(radius::XL);
@@ -1231,7 +1326,7 @@ mod token_tests {
                 }
             }
             let on_accent = if name == "dark" {
-                Color32::from_rgb(7, 16, 30)
+                Color32::from_rgb(6, 14, 20)
             } else {
                 Color32::WHITE
             };
@@ -1248,5 +1343,44 @@ mod token_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn lightness_ladder_is_strictly_ordered_in_both_themes() {
+        let dark = [DARK.bg, DARK.panel, DARK.panel3, DARK.modal_bg];
+        for pair in dark.windows(2) {
+            assert!(
+                luminance(pair[0]) < luminance(pair[1]),
+                "dark ladder must rise base < panel < card < overlay"
+            );
+        }
+        let light = [LIGHT.bg, LIGHT.panel, LIGHT.panel3, LIGHT.modal_bg];
+        for pair in light.windows(2) {
+            assert!(
+                luminance(pair[0]) < luminance(pair[1]),
+                "light ladder must rise base < panel < card < overlay"
+            );
+        }
+        // Subtle hairline sits closer to its surface than the strong outline.
+        assert!(contrast(DARK.border, DARK.panel) < contrast(DARK.border_strong, DARK.panel));
+        assert!(contrast(LIGHT.border, LIGHT.panel) < contrast(LIGHT.border_strong, LIGHT.panel));
+    }
+
+    #[test]
+    fn semantic_aliases_map_onto_palette_fields() {
+        set_palette(ThemeMode::Dark, false);
+        assert_eq!(bg_base(), bg());
+        assert_eq!(bg_panel(), panel());
+        assert_eq!(bg_card(), panel3());
+        assert_eq!(bg_overlay(), modal_bg());
+        assert_eq!(text_primary(), text());
+        assert_eq!(text_secondary(), muted());
+        assert_eq!(text_tertiary(), faint());
+        assert_eq!(border_subtle(), border());
+        assert_eq!(success(), ok());
+        assert_eq!(warning(), warn());
+        assert_eq!(line_height_for(12.0, false), 18.0);
+        assert!((line_height_for(20.0, true) - 26.0).abs() < f32::EPSILON);
+        assert_eq!(numeric_font(12.0), mono_font(12.0));
     }
 }

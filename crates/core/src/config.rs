@@ -578,6 +578,11 @@ pub struct UiSettings {
     pub ui_font: UiFont,
     pub terminal_font: TerminalFont,
     pub theme: ThemeMode,
+    /// Global interface density (row heights / form spacing). Defaults to
+    /// Standard, which matches the historical layout; old configs without
+    /// the field deserialize to Standard.
+    #[serde(default)]
+    pub density: UiDensity,
     /// UI language. Defaults to Simplified Chinese; unknown values in old
     /// configs fall back to Chinese instead of breaking deserialization.
     #[serde(default)]
@@ -660,6 +665,7 @@ impl Default for UiSettings {
             ui_font: UiFont::System,
             terminal_font: TerminalFont::Consolas,
             theme: ThemeMode::Dark,
+            density: UiDensity::Standard,
             language: UiLanguage::default(),
             scrollback: 5000,
             // The AI workspace stays on the right by default; hiding it is
@@ -739,6 +745,35 @@ impl ThemeMode {
         match self {
             ThemeMode::Dark => "深色",
             ThemeMode::Light => "浅色",
+        }
+    }
+}
+
+/// Global interface density. Presentation only: it changes row heights and
+/// spacing, never behaviour or permissions. Unknown values in a hand-edited
+/// config fall back to Standard instead of failing the whole config load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiDensity {
+    Comfortable,
+    Compact,
+    #[default]
+    #[serde(other)]
+    Standard,
+}
+
+impl UiDensity {
+    pub const ALL: [UiDensity; 3] = [
+        UiDensity::Comfortable,
+        UiDensity::Standard,
+        UiDensity::Compact,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UiDensity::Comfortable => "舒适",
+            UiDensity::Standard => "标准",
+            UiDensity::Compact => "紧凑",
         }
     }
 }
@@ -1456,6 +1491,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn density_defaults_to_standard_for_old_and_unknown_configs() {
+        // Old config without the field.
+        let ui: UiSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(ui.density, UiDensity::Standard);
+        // Hand-edited unknown value falls back instead of failing the load.
+        let ui: UiSettings = serde_json::from_str(r#"{"density":"roomy"}"#).unwrap();
+        assert_eq!(ui.density, UiDensity::Standard);
+        let ui: UiSettings = serde_json::from_str(r#"{"density":"compact"}"#).unwrap();
+        assert_eq!(ui.density, UiDensity::Compact);
+        let raw = serde_json::to_string(&UiSettings::default()).unwrap();
+        assert!(raw.contains(r#""density":"standard""#));
     }
 
     #[test]

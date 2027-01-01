@@ -993,7 +993,6 @@ impl FilesPanel {
                     let path_width = (ui.available_width() - action_width).max(70.0);
                     egui::Frame::none()
                         .fill(theme::input_bg())
-                        .stroke(Stroke::new(1.0_f32, theme::soft()))
                         .rounding(Rounding::same(8.0))
                         .inner_margin(Margin::symmetric(7.0, 3.0))
                         .show(ui, |ui| {
@@ -1215,7 +1214,7 @@ impl FilesPanel {
                         let row_width = ui.available_width();
                         let mut action: Option<TreeAction> = None;
                         if self.ready {
-                            let root = tree_row(
+                            let (root, _) = tree_row(
                                 ui,
                                 row_width,
                                 "/",
@@ -1253,14 +1252,19 @@ impl FilesPanel {
                                 }
                             });
                         } else {
-                            ui.add_space(14.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    RichText::new("SFTP 正在连接或尚未就绪…")
-                                        .size(11.0)
-                                        .color(theme::muted()),
-                                );
-                            });
+                            files_empty_state(
+                                ui,
+                                if is_english() {
+                                    "SFTP is connecting…"
+                                } else {
+                                    "SFTP 正在连接或尚未就绪…"
+                                },
+                                if is_english() {
+                                    "Remote files will appear here once connected."
+                                } else {
+                                    "连接就绪后，远端文件会出现在这里。"
+                                },
+                            );
                         }
                         for row in &rows {
                             match row {
@@ -1284,7 +1288,7 @@ impl FilesPanel {
                                     let kind = file_type_label(entry);
                                     let permissions = permission_label(entry);
                                     let tooltip = entry_tooltip(entry);
-                                    let response = tree_row(
+                                    let (response, hover_action) = tree_row(
                                         ui,
                                         row_width,
                                         &entry.name,
@@ -1305,7 +1309,15 @@ impl FilesPanel {
                                     let on_chevron = pointer
                                         .map(|position| position.x <= chevron_right)
                                         .unwrap_or(false);
-                                    if response.double_clicked() {
+                                    if hover_action {
+                                        // Hover quick action: download a file,
+                                        // or make a folder the upload target.
+                                        action = Some(if entry.is_dir {
+                                            TreeAction::SetUploadDir(entry.path.clone())
+                                        } else {
+                                            TreeAction::Download(entry.clone())
+                                        });
+                                    } else if response.double_clicked() {
                                         action = Some(if entry.is_dir {
                                             TreeAction::Toggle(entry.path.clone())
                                         } else {
@@ -1368,6 +1380,32 @@ impl FilesPanel {
                                     });
                                 }
                             }
+                        }
+                        if self.ready
+                            && expanded_root
+                            && rows.is_empty()
+                            && self.dirs.get("/").is_some_and(|entries| entries.is_empty())
+                        {
+                            files_empty_state(
+                                ui,
+                                if is_english() {
+                                    "This directory is empty"
+                                } else {
+                                    "此目录为空"
+                                },
+                                if is_english() {
+                                    "Drop files here to upload, or create a folder."
+                                } else {
+                                    "拖入文件即可上传到当前目录，也可以新建文件夹。"
+                                },
+                            );
+                            ui.vertical_centered(|ui| {
+                                if widgets::small_button(ui, i18n::tr("新建文件夹"), Btn::Ghost)
+                                    .clicked()
+                                {
+                                    action = Some(TreeAction::NewFolder);
+                                }
+                            });
                         }
                         if let Some(action) = action {
                             match action {
@@ -2257,7 +2295,7 @@ fn format_time_short(epoch_secs: Option<u64>) -> String {
 
 fn file_header(ui: &mut Ui, width: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, TABLE_HEADER_HEIGHT), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, theme::panel());
+    ui.painter().rect_filled(rect, 0.0, theme::panel_alt());
     let columns = FileColumns::new(rect);
     let font = FontId::proportional(10.0);
     let paint = |x: f32, align: Align2, label: &str| {
@@ -2306,13 +2344,24 @@ fn tree_row(
     time: &str,
     selected: bool,
     tooltip: &str,
-) -> Response {
+) -> (Response, bool) {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), Sense::click());
     let hovered = response.hovered();
+    // Row list, not cards: an inset rounded 明度 wash for hover/selected,
+    // plus a slim accent tick on the selected row. No borders, no zebra.
+    let wash = rect.shrink2(Vec2::new(6.0, 1.0));
     if selected {
-        ui.painter().rect_filled(rect, 0.0, theme::selection());
+        ui.painter()
+            .rect_filled(wash, Rounding::same(6.0), theme::selection());
+        let tick = Rect::from_min_size(
+            Pos2::new(wash.left() + 2.0, rect.center().y - 7.0),
+            Vec2::new(2.0, 14.0),
+        );
+        ui.painter()
+            .rect_filled(tick, Rounding::same(1.0), theme::accent());
     } else if hovered {
-        ui.painter().rect_filled(rect, 0.0, theme::hover_bg());
+        ui.painter()
+            .rect_filled(wash, Rounding::same(6.0), theme::hover_bg());
     }
     let columns = FileColumns::new(rect);
     let indent = depth as f32 * INDENT;
@@ -2341,7 +2390,7 @@ fn tree_row(
             ui.painter(),
             Rect::from_center_size(icon_center, Vec2::new(13.0, 13.0)),
             if is_root {
-                theme::accent()
+                theme::alpha(theme::accent(), 200)
             } else {
                 theme::muted()
             },
@@ -2403,29 +2452,98 @@ fn tree_row(
             detail_color,
         );
     }
-    ui.painter().text(
-        Pos2::new(columns.time_right, center_y),
-        Align2::RIGHT_CENTER,
-        time,
-        theme::mono_font(10.0),
-        if selected {
-            theme::text_dim()
-        } else {
-            theme::faint()
-        },
-    );
+    let show_hover_action = hovered && !is_root && rect.width() >= 320.0;
+    if !show_hover_action {
+        ui.painter().text(
+            Pos2::new(columns.time_right, center_y),
+            Align2::RIGHT_CENTER,
+            time,
+            theme::mono_font(10.0),
+            if selected {
+                theme::text_dim()
+            } else {
+                theme::faint()
+            },
+        );
+    }
     let enabled = ui.is_enabled();
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, selected, name)
     });
     if enabled && response.has_focus() {
-        crate::ui::components::focus_ring(ui.painter(), rect, Rounding::ZERO);
+        crate::ui::components::focus_ring(ui.painter(), wash, Rounding::same(6.0));
     }
-    if hovered {
-        response.on_hover_text(tooltip)
+    // Hover quick action replaces the time column: 下载 for files,
+    // 设为上传目标 for folders. The caller maps it to the same actions as
+    // the context menu; clicking it must not also select/toggle the row.
+    let mut hover_action = false;
+    if show_hover_action {
+        let label = if is_dir {
+            i18n::tr("设为上传目标")
+        } else {
+            i18n::tr("下载")
+        };
+        let chip_w = if is_dir { 84.0 } else { 52.0 };
+        let chip = Rect::from_min_size(
+            Pos2::new(columns.time_right - chip_w, center_y - 10.0),
+            Vec2::new(chip_w, 20.0),
+        );
+        ui.painter()
+            .rect_filled(chip, Rounding::same(6.0), theme::input_bg());
+        ui.painter().text(
+            chip.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(10.0),
+            theme::accent_text(),
+        );
+        let chip_response = ui
+            .interact(
+                chip,
+                ui.id().with(("file-hover-action", tooltip)),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        chip_response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+        if enabled && chip_response.has_focus() {
+            crate::ui::components::focus_ring(ui.painter(), chip, Rounding::same(6.0));
+        }
+        hover_action = chip_response.clicked();
+    }
+    if hovered && !hover_action {
+        (response.on_hover_text(tooltip), hover_action)
     } else {
-        response
+        (response, hover_action)
     }
+}
+
+/// Unified empty state: line folder icon + one line + hint. The caller adds
+/// the primary action button (if any) right below, centred the same way.
+fn files_empty_state(ui: &mut Ui, title: &str, hint: &str) {
+    ui.add_space(28.0);
+    ui.vertical_centered(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(12.0),
+            Stroke::new(1.0_f32, theme::alpha(theme::accent(), 90)),
+        );
+        widgets::paint_folder(
+            ui.painter(),
+            Rect::from_center_size(rect.center(), Vec2::new(18.0, 18.0)),
+            theme::alpha(theme::accent(), 200),
+        );
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new(title)
+                .font(theme::heading_font(13.0))
+                .color(theme::text_soft()),
+        );
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(RichText::new(hint).size(11.0).color(theme::muted())).wrap());
+    });
+    ui.add_space(12.0);
 }
 
 fn tree_loading_row(ui: &mut Ui, width: f32, depth: usize, label: &str) {
@@ -2446,12 +2564,12 @@ fn file_icon_color(name: &str) -> Color32 {
         .iter()
         .any(|extension| lower.ends_with(extension))
     {
-        theme::warn()
+        theme::alpha(theme::warn(), 190)
     } else if [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"]
         .iter()
         .any(|extension| lower.ends_with(extension))
     {
-        theme::cyan()
+        theme::alpha(theme::cyan(), 190)
     } else {
         theme::muted()
     }
@@ -2491,7 +2609,11 @@ fn transfer_row(ui: &mut Ui, width: f32, transfer: &Transfer) -> Option<Transfer
     let height = TRANSFER_ROW_HEIGHT;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     if response.hovered() {
-        ui.painter().rect_filled(rect, 0.0, theme::hover_bg());
+        ui.painter().rect_filled(
+            rect.shrink2(Vec2::new(6.0, 1.0)),
+            Rounding::same(6.0),
+            theme::hover_bg(),
+        );
     }
     let running = matches!(transfer.state, TransferState::Running);
     let paused = matches!(transfer.state, TransferState::Paused);
@@ -2520,7 +2642,7 @@ fn transfer_row(ui: &mut Ui, width: f32, transfer: &Transfer) -> Option<Transfer
     } else if transfer.upload {
         ("↑", theme::accent())
     } else {
-        ("↓", theme::warn())
+        ("↓", theme::accent())
     };
     ui.painter().text(
         Pos2::new(rect.left() + 6.0, top_y),
@@ -2557,7 +2679,7 @@ fn transfer_row(ui: &mut Ui, width: f32, transfer: &Transfer) -> Option<Transfer
     } else if paused {
         (i18n::tr("已暂停").to_string(), theme::warn())
     } else if done {
-        (i18n::tr("完成").to_string(), theme::ok())
+        (i18n::tr("完成").to_string(), theme::muted())
     } else if cancelled {
         (i18n::tr("已取消").to_string(), theme::muted())
     } else {
@@ -2572,23 +2694,22 @@ fn transfer_row(ui: &mut Ui, width: f32, transfer: &Transfer) -> Option<Transfer
     );
     let info_w = (rect.width() * 0.5).clamp(140.0, 250.0);
     let bar_w = (content_right - name_x - 8.0 - info_w).max(48.0);
-    let bar_bg = Rect::from_min_size(Pos2::new(name_x, bottom_y - 3.0), Vec2::new(bar_w, 6.0));
+    // Thin 3px progress bar; colour only carries state, at reduced alpha.
+    let bar_bg = Rect::from_min_size(Pos2::new(name_x, bottom_y - 1.5), Vec2::new(bar_w, 3.0));
     ui.painter()
-        .rect_filled(bar_bg, Rounding::same(3.0), theme::soft());
+        .rect_filled(bar_bg, Rounding::same(1.5), theme::soft());
     if fraction > 0.0 {
-        let fill = Rect::from_min_size(bar_bg.min, Vec2::new((bar_w * fraction).max(3.0), 6.0));
+        let fill = Rect::from_min_size(bar_bg.min, Vec2::new((bar_w * fraction).max(3.0), 3.0));
         let color = if failed {
-            theme::danger()
+            theme::alpha(theme::danger(), 210)
         } else if cancelled || paused {
             theme::muted()
         } else if done {
-            theme::ok()
-        } else if transfer.upload {
-            theme::accent()
+            theme::alpha(theme::ok(), 180)
         } else {
-            theme::warn()
+            theme::alpha(theme::accent(), 220)
         };
-        ui.painter().rect_filled(fill, Rounding::same(3.0), color);
+        ui.painter().rect_filled(fill, Rounding::same(1.5), color);
     }
     ui.painter().text(
         Pos2::new(content_right, bottom_y),

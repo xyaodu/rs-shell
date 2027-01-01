@@ -594,6 +594,20 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "让模型基于当前终端回显与已保存记录给出观察和下一步建议；不运行命令，也不会改变待审批状态。" => "Let the model observe the current terminal echo and saved records and suggest next steps; no command runs and pending approval stays unchanged.",
         "批准并执行" => "Approve & run",
         "批准写入" => "Approve write",
+        // density / toast / about
+        "界面密度" => "Interface density",
+        "舒适" => "Comfortable",
+        "标准" => "Standard",
+        "紧凑" => "Compact",
+        "连接行 · 列表行 · 表单间距" => "Connection rows · list rows · form spacing",
+        "关闭提示" => "Dismiss notification",
+        "本地 SSH / SFTP 工作台，内置原生终端与可审计 AI Agent。终端权限由应用强制，逐条审批下每次写入或执行都要你确认。" => "A local SSH / SFTP workbench with a native terminal and an auditable AI Agent. Terminal permissions are enforced by the app; under per-command approval, every write or execution needs your confirmation.",
+        "版本" => "Version",
+        "更新日志" => "Changelog",
+        "查看每个版本的变更记录" => "See what changed in each release",
+        "开源仓库" => "Source repository",
+        "许可证" => "License",
+        "双许可证，可任选其一" => "Dual-licensed; choose either",
         "写入/覆盖文件" => "Write/overwrite file",
         "本机任意路径" => "Any local path",
         "会话工作目录" => "Conversation working directory",
@@ -1420,6 +1434,14 @@ mod tests {
             // help / about
             ("关于 rs-shell", "About rs-shell"),
             ("快捷键与交互", "Shortcuts & interactions"),
+            // density / toast / about rows
+            ("界面密度", "Interface density"),
+            ("舒适", "Comfortable"),
+            ("紧凑", "Compact"),
+            ("关闭提示", "Dismiss notification"),
+            ("更新日志", "Changelog"),
+            ("开源仓库", "Source repository"),
+            ("许可证", "License"),
         ] {
             assert_eq!(lookup(zh), Some(en), "missing/mismatched entry for {zh}");
             assert!(!en.is_empty());

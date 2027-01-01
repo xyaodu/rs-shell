@@ -238,6 +238,235 @@ fn app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+// ---------------------------------------------------------------------------
+// Interface density (presentation only)
+//
+// Mirrors the theme palette pattern: one thread-local set from config each
+// frame, read by the free row/form painters that have no config handle.
+// Standard reproduces the historical heights/spacing exactly.
+
+thread_local! {
+    static DENSITY: std::cell::Cell<config::UiDensity> =
+        const { std::cell::Cell::new(config::UiDensity::Standard) };
+}
+
+fn set_density(density: config::UiDensity) {
+    DENSITY.with(|cell| cell.set(density));
+}
+
+fn density() -> config::UiDensity {
+    DENSITY.with(|cell| cell.get())
+}
+
+struct DensityMetrics {
+    /// Left-rail host row height (historical: 40).
+    host_row_h: f32,
+    /// Connection-list row height.
+    connection_row_h: f32,
+    /// Folder-tree / generic list row height (historical: 28).
+    list_row_h: f32,
+    /// Settings side-tab height (historical: 34).
+    side_tab_h: f32,
+    /// Vertical gap after a settings form row (historical: 8).
+    form_gap: f32,
+    /// Settings form label column height (historical: 28).
+    form_label_h: f32,
+}
+
+fn density_metrics() -> DensityMetrics {
+    match density() {
+        config::UiDensity::Comfortable => DensityMetrics {
+            host_row_h: 48.0,
+            connection_row_h: 68.0,
+            list_row_h: 32.0,
+            side_tab_h: 38.0,
+            form_gap: 12.0,
+            form_label_h: 32.0,
+        },
+        config::UiDensity::Standard => DensityMetrics {
+            host_row_h: 40.0,
+            connection_row_h: 58.0,
+            list_row_h: 28.0,
+            side_tab_h: 34.0,
+            form_gap: 8.0,
+            form_label_h: 28.0,
+        },
+        config::UiDensity::Compact => DensityMetrics {
+            host_row_h: 34.0,
+            connection_row_h: 46.0,
+            list_row_h: 24.0,
+            side_tab_h: 30.0,
+            form_gap: 5.0,
+            form_label_h: 24.0,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Modal entrance motion: 150ms fade + 4px rise, 40% dim veil.
+//
+// `widgets::modal` has no entrance animation, so the app shell wraps its own
+// copy here (same geometry/scroll rules) and drives it with
+// `animate_value_with_time`. A frame counter distinguishes "still open" from
+// "reopened after being closed" so the animation replays on each open but
+// never while the dialog sits idle.
+
+static FRAME_NR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn modal_enter_t(ctx: &egui::Context, id: &str) -> f32 {
+    let frame = FRAME_NR.load(std::sync::atomic::Ordering::Relaxed);
+    let seen_id = egui::Id::new((id, "modal-enter-frame"));
+    let last = ctx.data(|data| data.get_temp::<u64>(seen_id));
+    let anim_id = egui::Id::new((id, "modal-enter"));
+    if last != Some(frame) && last != Some(frame.wrapping_sub(1)) {
+        // (Re)opening: seed the animated value at 0 so the next call
+        // interpolates 0 -> 1 over 150ms instead of snapping to 1.
+        let _ = ctx.animate_value_with_time(anim_id, 0.0, 0.0);
+    }
+    ctx.data_mut(|data| data.insert_temp(seen_id, frame));
+    let t = ctx.animate_value_with_time(anim_id, 1.0, 0.15);
+    // Quadratic ease-out: fast confirmation, soft landing.
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(2)
+}
+
+fn animated_modal<R>(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    animated_modal_impl(ctx, id, width, None, add)
+}
+
+fn animated_modal_compact<R>(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    max_height: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    animated_modal_impl(ctx, id, width, Some(max_height), add)
+}
+
+fn animated_modal_impl<R>(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    max_height: Option<f32>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let t = modal_enter_t(ctx, id);
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new((id, "overlay")))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let _ = ui.allocate_rect(screen, Sense::click());
+            // 40% black veil, fading in with the dialog.
+            let veil = Color32::from_black_alpha((102.0 * t) as u8);
+            ui.painter().rect_filled(screen, Rounding::same(0.0), veil);
+        });
+    let shadow = egui::epaint::Shadow {
+        offset: Vec2::new(0.0, 16.0),
+        blur: 44.0,
+        spread: 0.0,
+        color: Color32::from_black_alpha(95),
+    };
+    egui::Area::new(egui::Id::new((id, "body")))
+        .order(egui::Order::Tooltip)
+        .anchor(Align2::CENTER_CENTER, [0.0, (1.0 - t) * 4.0])
+        .show(ctx, |ui| {
+            ui.set_opacity(t);
+            egui::Frame::none()
+                .fill(theme::modal_bg())
+                .stroke(Stroke::new(1.0_f32, theme::border()))
+                .rounding(Rounding::same(12.0))
+                .shadow(shadow)
+                .show(ui, |ui| {
+                    ui.set_width(width.min((screen.width() - 32.0).max(280.0)));
+                    let scroll_max = max_height
+                        .map(|h| h.min((screen.height() - 32.0).max(240.0)))
+                        .unwrap_or_else(|| (screen.height() - 32.0).max(240.0));
+                    egui::ScrollArea::vertical()
+                        .id_salt((id, "modal-scroll"))
+                        .max_height(scroll_max)
+                        .min_scrolled_height(scroll_max)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| add(ui))
+                        .inner
+                })
+                .inner
+        })
+        .inner
+}
+
+/// Label with case-insensitive search matches highlighted (accent wash +
+/// accent text). Falls back to a plain truncated label when there is no
+/// query or no match in this field.
+fn highlighted_label(
+    ui: &mut Ui,
+    text: &str,
+    query: &str,
+    font: FontId,
+    color: Color32,
+) -> egui::Response {
+    let query = query.trim();
+    if query.is_empty() {
+        return ui.add(egui::Label::new(RichText::new(text).font(font).color(color)).truncate());
+    }
+    // Char-wise matching so byte offsets stay valid for CJK text.
+    let text_chars: Vec<(usize, char)> = text.char_indices().collect();
+    let query_chars: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
+    let lowered: Vec<char> = text.chars().flat_map(|c| c.to_lowercase()).collect();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    if !query_chars.is_empty() && lowered.len() == text_chars.len() {
+        let mut i = 0;
+        while i + query_chars.len() <= lowered.len() {
+            if lowered[i..i + query_chars.len()] == query_chars[..] {
+                let start = text_chars[i].0;
+                let end = if i + query_chars.len() < text_chars.len() {
+                    text_chars[i + query_chars.len()].0
+                } else {
+                    text.len()
+                };
+                spans.push((start, end));
+                i += query_chars.len();
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if spans.is_empty() {
+        return ui.add(egui::Label::new(RichText::new(text).font(font).color(color)).truncate());
+    }
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let plain = egui::text::TextFormat {
+        font_id: font.clone(),
+        color,
+        ..Default::default()
+    };
+    let hit = egui::text::TextFormat {
+        font_id: font,
+        color: theme::accent_text(),
+        background: theme::alpha(theme::accent(), 52),
+        ..Default::default()
+    };
+    let mut cursor = 0;
+    for (start, end) in spans {
+        if start > cursor {
+            job.append(&text[cursor..start], 0.0, plain.clone());
+        }
+        job.append(&text[start..end], 0.0, hit.clone());
+        cursor = end;
+    }
+    if cursor < text.len() {
+        job.append(&text[cursor..], 0.0, plain);
+    }
+    ui.add(egui::Label::new(job).truncate())
+}
+
 /// Human label for a DeepSeek thinking effort, translated without relying on
 /// the shared Chinese fallback dictionary ("关闭" would otherwise read "Close").
 fn reasoning_effort_label(effort: ReasoningEffort) -> &'static str {
@@ -1943,7 +2172,8 @@ pub struct App {
     backdrop: Backdrop,
     applied_ui_font: rs_shell_core::config::UiFont,
     applied_terminal_font: rs_shell_core::config::TerminalFont,
-    toast: Option<(String, Instant)>,
+    /// (message, shown_at, ttl) — one fixed toast slot, bottom-right.
+    toast: Option<(String, Instant, Duration)>,
 }
 
 /// One entry in the "添加供应商" list inside model settings.
@@ -2342,7 +2572,7 @@ impl App {
             backdrop,
             applied_ui_font,
             applied_terminal_font,
-            toast: startup_toast.map(|msg| (msg, Instant::now() + Duration::from_secs(12))),
+            toast: startup_toast.map(|msg| (msg, Instant::now(), Duration::from_secs(12))),
         };
         // Make the default download folder ready before the first transfer.
         // Failures are non-fatal: download/open-folder paths retry the
@@ -2375,8 +2605,10 @@ impl App {
         }
     }
 
+    /// The one feedback channel: bottom-right toast, 3s, manually closable.
+    /// New transient messages go here, not into per-page notice bars.
     fn toast(&mut self, message: impl Into<String>) {
-        self.toast = Some((message.into(), Instant::now()));
+        self.toast = Some((message.into(), Instant::now(), Duration::from_secs(3)));
     }
 
     fn save_config(&mut self) {
@@ -7955,45 +8187,23 @@ impl App {
                                                 });
                                             });
                                     } else {
-                                        let columns = if content_inner_width >= 760.0 {
-                                            2usize
-                                        } else {
-                                            1usize
-                                        };
-                                        let gap = 13.0_f32;
-                                        let card_width = (content_inner_width
-                                            - gap * (columns.saturating_sub(1) as f32))
-                                            / columns as f32;
-                                        let cards_scroll_height = (ui.available_height() - 8.0).max(160.0);
+                                        let rows_scroll_height = (ui.available_height() - 8.0).max(160.0);
                                         egui::ScrollArea::vertical()
-                                            .id_salt("manager-host-cards")
-                                            .max_height(cards_scroll_height)
+                                            .id_salt("manager-host-rows")
+                                            .max_height(rows_scroll_height)
                                             .auto_shrink([false, false])
                                             .show(ui, |ui| {
-                                        for chunk in visible.chunks(columns) {
-                                            ui.horizontal_top(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 0.0;
-                                                for (column, index) in chunk.iter().enumerate() {
-                                                    if column > 0 {
-                                                        ui.add_space(gap);
-                                                    }
-                                                    ui.allocate_ui_with_layout(
-                                                        Vec2::new(card_width, 150.0),
-                                                        Layout::top_down(Align::Min),
-                                                        |ui| {
-                                                            calm_host_card(
-                                                                ui,
-                                                                &all[*index],
-                                                                card_width,
-                                                                states[*index],
-                                                                &mut action,
-                                                            );
-                                                        },
+                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                                for index in &visible {
+                                                    calm_host_row(
+                                                        ui,
+                                                        &all[*index],
+                                                        content_inner_width,
+                                                        states[*index],
+                                                        &query,
+                                                        &mut action,
                                                     );
                                                 }
-                                            });
-                                            ui.add_space(gap);
-                                        }
                                             });
                                     }
                                     ui.add_space(8.0);
@@ -13291,9 +13501,12 @@ impl App {
                                         };
                                         let frame = egui::Frame::none()
                                             .fill(theme::bg())
-                                            .stroke(Stroke::new(1.0_f32, border))
+                                            .stroke(Stroke::new(
+                                                if active { 1.5_f32 } else { 1.0_f32 },
+                                                border,
+                                            ))
                                             .rounding(Rounding::same(5.0));
-                                        frame.show(ui, |ui| {
+                                        let pane = frame.show(ui, |ui| {
                                             ui.set_width((cell_w - 2.0).max(60.0));
                                             ui.set_min_height((cell_h - 2.0).max(60.0));
                                             ui.set_max_height((cell_h - 2.0).max(60.0));
@@ -13344,6 +13557,16 @@ impl App {
                                                 ));
                                             }
                                         });
+                                        if !active {
+                                            // Paint-only veil: drops contrast
+                                            // on unfocused panes, input and
+                                            // selection keep working beneath.
+                                            ui.painter().rect_filled(
+                                                pane.response.rect.shrink(1.0),
+                                                Rounding::same(5.0),
+                                                theme::alpha(theme::bg(), 72),
+                                            );
+                                        }
                                     });
                                 },
                             );
@@ -13732,7 +13955,14 @@ impl App {
             ApprovalKind::LocalWrite => "Agent 请求写入本机文件",
         });
         let width = 680.0;
-        widgets::modal(ctx, "approval", width, |ui| {
+        // Risk colour drives the card's left bar, the risk band and nothing
+        // else; the assessment itself is unchanged.
+        let risk_color = match &risk {
+            safety::Risk::Safe => theme::ok(),
+            safety::Risk::Caution(_) => theme::warn(),
+            safety::Risk::Dangerous(_) => theme::danger(),
+        };
+        animated_modal(ctx, "approval", width, |ui| {
             if modal_header(
                 ui,
                 title,
@@ -13741,10 +13971,10 @@ impl App {
             ) {
                 decision = Some(false);
             }
-            egui::Frame::none()
+            let body = egui::Frame::none()
                 .inner_margin(Margin {
-                    left: 14.0,
-                    right: 14.0,
+                    left: 18.0,
+                    right: 16.0,
                     top: 14.0,
                     bottom: 12.0,
                 })
@@ -13779,9 +14009,12 @@ impl App {
                         .truncate(),
                     )
                     .on_hover_text(&target_line);
-                    ui.add_space(7.0);
+                    ui.add_space(10.0);
                     if matches!(kind, ApprovalKind::Execute | ApprovalKind::LocalExecute) {
-                        for (label, value, color) in [
+                        // Three fixed columns — 解析 / 影响 / 预期 — so the eye
+                        // lands in the same place on every approval. A missing
+                        // explanation stays visible in its column.
+                        let sections = [
                             (
                                 "命令解析 · 这条命令做什么",
                                 purpose.as_deref(),
@@ -13797,27 +14030,68 @@ impl App {
                                 expected.as_deref(),
                                 theme::ok(),
                             ),
-                        ] {
-                            if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
-                                ui.label(RichText::new(label).size(10.0).color(color));
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(value).size(12.0).color(theme::text()),
-                                    )
-                                    .wrap(),
+                        ];
+                        let gap = 14.0;
+                        let col_w = ((ui.available_width() - gap * 2.0) / 3.0).max(120.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for (label, value, color) in sections {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(col_w, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_width(col_w);
+                                        // Short colour tick above the heading
+                                        // ties the column to its meaning.
+                                        let (tick, _) = ui.allocate_exact_size(
+                                            Vec2::new(18.0, 2.5),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            tick,
+                                            Rounding::same(1.0),
+                                            color,
+                                        );
+                                        ui.add_space(5.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(i18n::tr(label))
+                                                    .size(10.5)
+                                                    .color(color),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(3.0);
+                                        if let Some(value) =
+                                            value.filter(|value| !value.trim().is_empty())
+                                        {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(value)
+                                                        .size(12.0)
+                                                        .color(theme::text()),
+                                                )
+                                                .wrap(),
+                                            );
+                                        } else {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(if ui_en() {
+                                                        "The Agent provided no explanation; approve with caution"
+                                                    } else {
+                                                        "Agent 未提供说明，请谨慎批准"
+                                                    })
+                                                    .size(11.0)
+                                                    .color(theme::warn()),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    },
                                 );
-                                ui.add_space(6.0);
-                            } else {
-                                ui.label(
-                                    RichText::new(if ui_en() { format!("{}: the Agent provided no explanation; approve with caution", i18n::tr(label)) } else { format!(
-                                        "{label}：Agent 未提供说明，请谨慎批准"
-                                    ) })
-                                    .size(10.0)
-                                    .color(theme::warn()),
-                                );
-                                ui.add_space(6.0);
                             }
-                        }
+                        });
+                        ui.add_space(10.0);
                     }
                     if let Some(reason) = reason.as_deref().filter(|reason| !reason.trim().is_empty())
                     {
@@ -13842,18 +14116,23 @@ impl App {
                         .color(theme::muted()),
                     );
                     ui.add_space(5.0);
+                    // The command sits on the terminal's own dark surface in
+                    // both themes: what you approve looks like what runs.
                     egui::Frame::none()
-                        .fill(theme::input_bg())
-                        .stroke(Stroke::new(1.0_f32, theme::border()))
-                        .rounding(Rounding::same(7.0))
-                        .inner_margin(Margin::symmetric(11.0, 9.0))
+                        .fill(theme::terminal_bg())
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            theme::alpha(theme::terminal_fg(), 28),
+                        ))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(12.0, 10.0))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&command)
-                                        .font(theme::mono_font(12.0))
-                                        .color(theme::text()),
+                                        .font(theme::mono_font(12.5))
+                                        .color(theme::terminal_fg()),
                                 )
                                 .wrap(),
                             );
@@ -13867,7 +14146,7 @@ impl App {
                                             "文件内容（预览）"
                                         })
                                         .size(10.0)
-                                        .color(theme::muted()),
+                                        .color(theme::alpha(theme::terminal_fg(), 150)),
                                     );
                                     ui.add_space(3.0);
                                     let preview = truncate_chars(content, 1600);
@@ -13875,7 +14154,7 @@ impl App {
                                         egui::Label::new(
                                             RichText::new(preview)
                                                 .font(theme::mono_font(11.0))
-                                                .color(theme::text_dim()),
+                                                .color(theme::alpha(theme::terminal_fg(), 205)),
                                         )
                                         .wrap(),
                                     );
@@ -13885,24 +14164,30 @@ impl App {
                                                 "…preview truncated; the full content will be written"
                                             } else {
                                                 "…预览已截断，审批后将写入完整内容"
-                                            })
-                                            .size(9.0)
-                                            .color(theme::faint()),
+                                                })
+                                                .size(9.0)
+                                                .color(theme::alpha(theme::terminal_fg(), 120)),
                                         );
                                     }
                                 }
                             }
                         });
-                    ui.add_space(8.0);
-                    let (risk_color, risk_text) = match &risk {
-                        safety::Risk::Safe => (theme::ok(), i18n::tr("风险：普通").to_string()),
+                    ui.add_space(10.0);
+                    let risk_text = match &risk {
+                        safety::Risk::Safe => i18n::tr("风险：普通").to_string(),
                         safety::Risk::Caution(reason) => {
-                            (theme::warn(), if ui_en() { format!("Risk: Caution ({})", i18n::tr(reason)) } else { format!("风险：谨慎（{reason}）") })
+                            if ui_en() { format!("Risk: Caution ({})", i18n::tr(reason)) } else { format!("风险：谨慎（{reason}）") }
                         }
                         safety::Risk::Dangerous(reason) => {
-                            (theme::danger(), if ui_en() { format!("Risk: High ({})", i18n::tr(reason)) } else { format!("风险：高危（{reason}）") })
+                            if ui_en() { format!("Risk: High ({})", i18n::tr(reason)) } else { format!("风险：高危（{reason}）") }
                         }
                     };
+                    // Risk band: tinted wash in the risk colour, full width.
+                    egui::Frame::none()
+                        .fill(theme::alpha(risk_color, 18))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(10.0, 7.0))
+                        .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         let (icon_rect, _) =
@@ -13944,12 +14229,13 @@ impl App {
                         }
                         ui.add(
                             egui::Label::new(
-                                RichText::new(risk_text).size(11.0).color(risk_color),
+                                RichText::new(risk_text).size(11.5).color(risk_color),
                             )
                             .wrap(),
                         );
                     });
-                    ui.add_space(4.0);
+                        });
+                    ui.add_space(8.0);
                     let note = match kind {
                         ApprovalKind::Execute => {
                             "批准后会把这行命令填入左侧终端并按回车，效果如同你手动输入。Agent 会读取终端输出并继续判断（最长等待约 2 分钟，不单独返回退出码）；拒绝后不能重试或绕过。"
@@ -13977,10 +14263,27 @@ impl App {
                         );
                     }
                 });
+            // Left risk bar: the card's brand mark, colour = risk level.
+            let bar = Rect::from_min_size(
+                Pos2::new(
+                    body.response.rect.left() + 5.0,
+                    body.response.rect.top() + 12.0,
+                ),
+                Vec2::new(3.5, (body.response.rect.height() - 24.0).max(24.0)),
+            );
+            ui.painter()
+                .rect_filled(bar, Rounding::same(2.0), risk_color);
             modal_footer(ui, width, |ui| {
                 ui.horizontal(|ui| {
                     let _ = widgets::kbd(ui, "Esc");
-                    ui.label(RichText::new("拒绝").size(10.0).color(theme::faint()));
+                    ui.label(
+                        RichText::new(i18n::tr("拒绝")).size(10.0).color(theme::faint()),
+                    );
+                    ui.add_space(4.0);
+                    let _ = widgets::kbd(ui, "Ctrl+Enter");
+                    ui.label(
+                        RichText::new(i18n::tr("批准")).size(10.0).color(theme::faint()),
+                    );
                     ui.add_space(6.0);
                     let ttl_label = if ui_en() {
                         format!("TTL {}:{:02}", remaining_secs / 60, remaining_secs % 60)
@@ -14006,17 +14309,26 @@ impl App {
                     {
                         readonly_review = true;
                     }
+                    // Fixed slots, fixed colours on every approval: reject
+                    // (danger tint) left, approve (primary) rightmost.
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         let approve_label = match kind {
                             ApprovalKind::Execute => i18n::tr("批准并执行"),
                             ApprovalKind::Type => i18n::tr("批准写入"),
                             ApprovalKind::LocalExecute => i18n::tr("批准并执行"),
                             ApprovalKind::LocalWrite => i18n::tr("批准写入"),
                         };
-                        if widgets::button_sized(ui, approve_label, Btn::Primary, 28.0, 11.5).clicked() {
+                        if widgets::button_sized(ui, approve_label, Btn::Primary, 34.0, 12.0)
+                            .on_hover_text("Ctrl+Enter")
+                            .clicked()
+                        {
                             decision = Some(true);
                         }
-                        if widgets::small_button(ui, i18n::tr("拒绝"), Btn::Ghost).clicked() {
+                        if widgets::button_sized(ui, i18n::tr("拒绝"), Btn::Danger, 34.0, 12.0)
+                            .on_hover_text("Esc")
+                            .clicked()
+                        {
                             decision = Some(false);
                         }
                     });
@@ -14030,6 +14342,13 @@ impl App {
         let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
         if decision.is_none() && escape {
             decision = Some(false);
+        }
+        // Deliberate two-key approve, matching the footer label. Plain Enter
+        // never approves.
+        let approve_key =
+            ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::Enter));
+        if decision.is_none() && approve_key {
+            decision = Some(true);
         }
         if let Some(approve) = decision {
             self.answer_approval(approve);
@@ -14079,7 +14398,7 @@ impl App {
         let mut save = false;
         let mut test = false;
         let width = 680.0;
-        widgets::modal(ctx, "profile-editor", width, |ui| {
+        animated_modal(ctx, "profile-editor", width, |ui| {
             let title = if editor.is_new {
                 "新建连接"
             } else {
@@ -14391,7 +14710,7 @@ impl App {
         let mut submit = false;
         let width = 440.0;
         let is_key = matches!(prompt.profile.auth, AuthMethod::PrivateKey { .. });
-        widgets::modal(ctx, "connect-prompt", width, |ui| {
+        animated_modal(ctx, "connect-prompt", width, |ui| {
             if modal_header(ui, "连接", None, width) {
                 cancel = true;
             }
@@ -15072,7 +15391,7 @@ impl App {
         let list_height = (ctx.screen_rect().height() - 340.0).clamp(180.0, 560.0);
         let mut close = false;
         let mut picked: Option<String> = None;
-        widgets::modal(ctx, "conversation-picker", width, |ui| {
+        animated_modal(ctx, "conversation-picker", width, |ui| {
             if modal_header(
                 ui,
                 "引用其他对话记录",
@@ -15378,7 +15697,7 @@ impl App {
         }
         let width = 470.0;
         let current = rs_shell_core::update::current_version();
-        widgets::modal(ctx, "update-confirm", width, |ui| {
+        animated_modal(ctx, "update-confirm", width, |ui| {
             if modal_header(ui, i18n::tr("发现新版本"), None, width) {
                 answer = Some(false);
             }
@@ -16196,6 +16515,7 @@ impl App {
         let Some(mut draft) = self.settings.take() else {
             return;
         };
+        set_density(draft.ui.density);
         let mut cancel = false;
         let mut save = false;
         let mut test = false;
@@ -18100,6 +18420,25 @@ impl App {
                                     draft.ui.theme = theme_mode;
                                 }
                             });
+                            form_row(ui, "界面密度", label_width, |ui| {
+                                let mut density_mode = draft.ui.density;
+                                if widgets::segmented(
+                                    ui,
+                                    &mut density_mode,
+                                    &[
+                                        (config::UiDensity::Comfortable, i18n::tr("舒适")),
+                                        (config::UiDensity::Standard, i18n::tr("标准")),
+                                        (config::UiDensity::Compact, i18n::tr("紧凑")),
+                                    ],
+                                ) {
+                                    draft.ui.density = density_mode;
+                                }
+                                ui.label(
+                                    RichText::new("连接行 · 列表行 · 表单间距")
+                                        .size(10.0)
+                                        .color(theme::faint()),
+                                );
+                            });
                             form_row(ui, "界面字号", label_width, |ui| {
                                 ui.spacing_mut().slider_width = 128.0;
                                 ui.add(
@@ -18616,9 +18955,6 @@ impl App {
                                 });
                                 ui.add_space(8.0);
                             }
-                            if let Some(note) = &draft.note {
-                                ui.label(RichText::new(note).size(10.0).color(theme::warn()));
-                            }
                         });
                 });
             modal_footer(ui, right_width, |ui| {
@@ -18653,7 +18989,7 @@ impl App {
         if self.add_connector_open {
             let mut chosen: Option<(config::ConnectorKind, bool)> = None;
             let mut close_picker = false;
-            widgets::modal_compact(ctx, "add-connector-picker", 560.0, 460.0, |ui| {
+            animated_modal_compact(ctx, "add-connector-picker", 560.0, 460.0, |ui| {
                 if modal_header(
                     ui,
                     i18n::tr("添加连接器"),
@@ -18813,6 +19149,13 @@ impl App {
             }
         }
 
+        // Transient settings notes go through the toast, like everything else.
+        if let Some(note) = draft.note.take() {
+            pending_toasts.push(note);
+        }
+        for message in std::mem::take(&mut pending_toasts) {
+            self.toast(message);
+        }
         if fetch_models {
             let mut current = draft;
             if current.ai.model_choices.is_none() {
@@ -19107,11 +19450,14 @@ impl App {
         let Some(mut manager) = self.command_manager.take() else {
             return;
         };
+        if let Some(notice) = manager.notice.take() {
+            self.toast(notice);
+        }
         let mut cancel = false;
         let mut save = false;
         let width = (ctx.screen_rect().width() - 96.0).clamp(540.0, 720.0);
         let body_max_height = (ctx.screen_rect().height() - 280.0).clamp(220.0, 520.0);
-        widgets::modal(ctx, "command-manager", width, |ui| {
+        animated_modal(ctx, "command-manager", width, |ui| {
             if modal_header(
                 ui,
                 "自定义命令",
@@ -19139,15 +19485,6 @@ impl App {
                         )
                         .wrap(),
                     );
-                    if let Some(notice) = &manager.notice {
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(notice).size(10.0).color(theme::accent_text()),
-                            )
-                            .wrap(),
-                        );
-                    }
                     ui.add_space(8.0);
                     let focus_index = manager.focus_index;
                     let mut added_now = false;
@@ -19286,7 +19623,7 @@ impl App {
         let mut cancel = false;
         let mut confirmed = false;
         let width = 430.0;
-        widgets::modal(ctx, "confirm-delete", width, |ui| {
+        animated_modal(ctx, "confirm-delete", width, |ui| {
             if modal_header(ui, "删除连接", None, width) {
                 cancel = true;
             }
@@ -19396,7 +19733,7 @@ impl App {
         let mut cancel = false;
         let mut confirmed = false;
         let width = 450.0;
-        widgets::modal(ctx, "confirm-delete-folder", width, |ui| {
+        animated_modal(ctx, "confirm-delete-folder", width, |ui| {
             if modal_header(ui, i18n::tr("删除文件夹"), None, width) {
                 cancel = true;
             }
@@ -20610,7 +20947,7 @@ impl App {
         }
         let busy = state.busy;
         let reviewing = state.review.is_some();
-        widgets::modal(ctx, "skill-import", 720.0, |ui| {
+        animated_modal(ctx, "skill-import", 720.0, |ui| {
             egui::Frame::none()
                 .inner_margin(Margin::symmetric(22.0, 20.0))
                 .show(ui, |ui| {
@@ -22257,7 +22594,7 @@ impl App {
                 ],
             ),
         ];
-        widgets::modal(ctx, "help", width, |ui| {
+        animated_modal(ctx, "help", width, |ui| {
             if modal_header(
                 ui,
                 "快捷键与交互",
@@ -22340,61 +22677,118 @@ impl App {
         }
         let mut open = true;
         let width = 520.0;
-        widgets::modal(ctx, "about", width, |ui| {
+        animated_modal(ctx, "about", width, |ui| {
             if modal_header(ui, "关于 rs-shell", None, width) {
                 open = false;
             }
             egui::Frame::none()
-                .inner_margin(Margin::symmetric(16.0, 14.0))
+                .inner_margin(Margin {
+                    left: 20.0,
+                    right: 20.0,
+                    top: 18.0,
+                    bottom: 16.0,
+                })
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(format!("rs-shell {}", app_version()))
-                            .font(theme::heading_font(18.0))
-                            .color(theme::accent_text()),
-                    );
-                    ui.label(
-                        RichText::new("一个用 Rust 编写的本地 SSH / SFTP 工作台，内置原生终端与可审计 AI Agent。")
+                    // Brand block: logo, name, version, one-line positioning.
+                    ui.horizontal(|ui| {
+                        let (logo_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            logo_rect,
+                            Rounding::same(14.0),
+                            theme::accent(),
+                        );
+                        paint_logo_glyph(ui.painter(), logo_rect, 2.4);
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new("rs-shell")
+                                    .font(theme::heading_font(22.0))
+                                    .color(theme::text()),
+                            );
+                            ui.label(
+                                RichText::new(format!("v{}", app_version()))
+                                    .font(theme::mono_font(11.0))
+                                    .color(theme::muted()),
+                            );
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "本地 SSH / SFTP 工作台，内置原生终端与可审计 AI Agent。终端权限由应用强制，逐条审批下每次写入或执行都要你确认。",
+                            )
                             .size(12.0)
                             .color(theme::text_dim()),
-                    );
-                    ui.add_space(8.0);
-                    let lines: Vec<String> = vec![
-                        "智能体与安全边界：".to_string(),
-                        "· 原生 Agent：支持 OpenAI 兼容的流式模型、工具调用与技能加载，全部在应用进程内运行".to_string(),
-                        "· 终端权限：禁止访问 / 仅查看 / 逐条审批 / 完全权限".to_string(),
-                        "· 「逐条审批」下每次写入或执行都要你确认；「完全权限」跳过确认，但每步仍记入审批记录".to_string(),
-                        "· 权限设置由应用强制，模型无法绕过；请仅在可信任务中启用「完全权限」".to_string(),
-                        if ui_en() {
-                            format!(
-                                "· Config, host fingerprints, and indexes live in the local config folder; passwords, passphrases, and API keys are encrypted with {}",
-                                credential_backend_label()
-                            )
-                        } else {
-                            format!(
-                                "· 配置、主机指纹与索引保存在本机配置目录；密码、私钥口令与 API Key 经 {} 加密保存",
-                                credential_backend_label()
-                            )
-                        },
-                        "· 首次连接会记录主机指纹；指纹发生变化时会阻止连接".to_string(),
-                        "· SFTP：浏览服务器 `/` 根目录，支持拖入上传、下载与文本编辑（保存后读回校验）".to_string(),
-                        "· 界面：明/暗中性主题、字体与背景图、自定义命令、连接导入/导出".to_string(),
-                    ];
-                    for line in lines {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(line).size(11.0).color(theme::text_soft()),
-                            )
-                            .wrap(),
-                        );
-                    }
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(
-                            "SSH: russh · SFTP: russh-sftp · UI: egui · Agent: native Rust",
                         )
-                        .size(10.0)
-                        .color(theme::faint()),
+                        .wrap(),
+                    );
+                    ui.add_space(14.0);
+                    let (line, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 1.0),
+                        Sense::hover(),
+                    );
+                    ui.painter().rect_filled(line, 0.0, theme::soft());
+                    ui.add_space(12.0);
+                    // Same label/value rows as the settings form.
+                    form_row(ui, "版本", 96.0, |ui| {
+                        ui.label(
+                            RichText::new(format!("rs-shell v{}", app_version()))
+                                .font(theme::mono_font(11.5))
+                                .color(theme::text()),
+                        );
+                    });
+                    form_row(ui, "更新日志", 96.0, |ui| {
+                        ui.hyperlink_to(
+                            RichText::new(i18n::tr("查看每个版本的变更记录"))
+                                .size(11.5)
+                                .color(theme::accent_text()),
+                            "https://github.com/xyaodu/rs-shell/blob/main/CHANGELOG.md",
+                        );
+                    });
+                    form_row(ui, "开源仓库", 96.0, |ui| {
+                        ui.hyperlink_to(
+                            RichText::new("github.com/xyaodu/rs-shell")
+                                .font(theme::mono_font(11.5))
+                                .color(theme::accent_text()),
+                            "https://github.com/xyaodu/rs-shell",
+                        );
+                    });
+                    form_row(ui, "许可证", 96.0, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("MIT OR Apache-2.0")
+                                    .font(theme::mono_font(11.5))
+                                    .color(theme::text()),
+                            );
+                            ui.label(
+                                RichText::new("双许可证，可任选其一")
+                                    .size(10.5)
+                                    .color(theme::faint()),
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(if ui_en() {
+                                format!(
+                                    "Config, host fingerprints, and indexes live in the local config folder; passwords, passphrases, and API keys are encrypted with {}. A changed host fingerprint blocks the connection.",
+                                    credential_backend_label()
+                                )
+                            } else {
+                                format!(
+                                    "配置、主机指纹与索引保存在本机配置目录；密码、私钥口令与 API Key 经 {} 加密保存。主机指纹发生变化时会阻止连接。",
+                                    credential_backend_label()
+                                )
+                            })
+                            .size(10.5)
+                            .color(theme::faint()),
+                        )
+                        .wrap(),
                     );
                 });
         });
@@ -22404,34 +22798,81 @@ impl App {
     }
 
     fn draw_toast(&mut self, ctx: &egui::Context) {
-        let Some((message, at)) = &self.toast else {
+        let Some((message, at, ttl)) = self.toast.clone() else {
             return;
         };
-        if at.elapsed() > Duration::from_secs(4) {
+        let elapsed = at.elapsed();
+        if elapsed > ttl {
             self.toast = None;
             return;
         }
-        let alpha = (1.0 - (at.elapsed().as_secs_f32() - 3.0).max(0.0)).clamp(0.0, 1.0);
+        // 150ms slide/fade in from the right edge, fade out over the last
+        // 400ms. Position is fixed: bottom-right, above the status bar.
+        let enter = (elapsed.as_secs_f32() / 0.15).clamp(0.0, 1.0);
+        let enter = 1.0 - (1.0 - enter).powi(2);
+        let remaining = (ttl - elapsed).as_secs_f32();
+        let alpha = enter * (remaining / 0.4).clamp(0.0, 1.0);
+        let mut close = false;
         egui::Area::new(egui::Id::new("toast"))
             .order(egui::Order::Tooltip)
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, -40.0))
+            .anchor(
+                egui::Align2::RIGHT_BOTTOM,
+                egui::vec2(-18.0 + (1.0 - enter) * 32.0, -40.0),
+            )
             .show(ctx, |ui| {
-                egui::Frame::none()
-                    .fill(theme::alpha(theme::panel_alt(), (245.0 * alpha) as u8))
+                ui.set_opacity(alpha);
+                let frame = egui::Frame::none()
+                    .fill(theme::panel_alt())
                     .stroke(Stroke::new(1.0_f32, theme::border()))
-                    .rounding(Rounding::same(6.0))
-                    .inner_margin(Margin::symmetric(12.0, 8.0))
+                    .rounding(Rounding::same(10.0))
+                    .shadow(egui::epaint::Shadow {
+                        offset: Vec2::new(0.0, 8.0),
+                        blur: 24.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(70),
+                    })
+                    .inner_margin(Margin {
+                        left: 14.0,
+                        right: 6.0,
+                        top: 9.0,
+                        bottom: 9.0,
+                    })
                     .show(ui, |ui| {
                         ui.set_max_width(420.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(message).size(11.0).color(theme::text()),
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&message).size(11.5).color(theme::text()),
+                                )
+                                .wrap(),
+                            );
+                            if widgets::icon_button(
+                                ui,
+                                widgets::ButtonIcon::Close,
+                                i18n::tr("关闭提示"),
                             )
-                            .wrap(),
-                        );
+                            .clicked()
+                            {
+                                close = true;
+                            }
+                        });
                     });
+                // Accent tick on the left edge, same mark as the approval bar.
+                let rect = frame.response.rect;
+                ui.painter().rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(rect.left() + 4.0, rect.top() + 8.0),
+                        Vec2::new(3.0, (rect.height() - 16.0).max(8.0)),
+                    ),
+                    Rounding::same(1.5),
+                    theme::accent(),
+                );
             });
-        ctx.request_repaint_after(Duration::from_millis(200));
+        if close {
+            self.toast = None;
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(50));
     }
     /// Search-or-jump palette matching the Calm Desk titlebar field and Ctrl K.
     /// It is a small, fully local list of existing pages/actions; it never
@@ -22487,13 +22928,15 @@ impl App {
             None
         };
         let mut close = escape;
+        let enter_t = modal_enter_t(ctx, "command-palette");
         let response = egui::Area::new(egui::Id::new("calm-command-palette"))
             .order(egui::Order::Foreground)
             .fixed_pos(Pos2::new(
                 screen.left() + ((screen.width() - width) / 2.0).max(12.0),
-                screen.top() + 72.0,
+                screen.top() + 72.0 + (1.0 - enter_t) * 4.0,
             ))
             .show(ctx, |ui| {
+                ui.set_opacity(enter_t);
                 egui::Frame::none()
                     .fill(theme::panel())
                     .stroke(Stroke::new(1.0_f32, theme::border()))
@@ -23475,6 +23918,8 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        FRAME_NR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        set_density(self.cfg.ui.density);
         self.poll_background_tests();
         self.drain_events();
         self.drain_agent();
@@ -23780,7 +24225,10 @@ fn calm_recent_row(ui: &mut Ui, title: &str, meta: &str, active: bool) -> egui::
 
 fn settings_side_tab(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width().max(120.0), 34.0),
+        Vec2::new(
+            ui.available_width().max(120.0),
+            density_metrics().side_tab_h,
+        ),
         Sense::click(),
     );
     if active {
@@ -23828,8 +24276,10 @@ fn calm_folder_tree_all_row(
     selected: bool,
     width: f32,
 ) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(width, theme::control::MD), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(width, density_metrics().list_row_h),
+        Sense::click(),
+    );
     let hovered = response.hovered();
     if selected {
         ui.painter().rect_filled(
@@ -23900,8 +24350,10 @@ fn calm_folder_tree_row(
     collapsed: bool,
     width: f32,
 ) -> (egui::Response, bool) {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(width, theme::control::MD), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(width, density_metrics().list_row_h),
+        Sense::click(),
+    );
     let hovered = response.hovered();
     if selected {
         ui.painter().rect_filled(
@@ -23997,143 +24449,213 @@ fn calm_folder_tree_row(
     (response, chevron_hit)
 }
 
-fn calm_host_card(
+/// One connection as a list row (not a card): status dot, name + endpoint,
+/// state text at rest, actions revealed on hover/focus. Search matches in
+/// the name and endpoint are highlighted. Row height follows density.
+fn calm_host_row(
     ui: &mut Ui,
     profile: &ServerProfile,
     width: f32,
     state: u8,
+    query: &str,
     action: &mut Option<SidebarAction>,
 ) {
-    egui::Frame::none()
-        .fill(theme::panel())
-        .stroke(Stroke::new(1.0_f32, theme::border()))
-        .rounding(Rounding::same(12.0))
-        .inner_margin(Margin {
-            left: 18.0,
-            right: 18.0,
-            top: 17.0,
-            bottom: 14.0,
-        })
-        .show(ui, |ui| {
-            ui.set_width((width - 36.0).max(120.0));
-            ui.horizontal(|ui| {
-                let (symbol, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
-                ui.painter().rect_filled(
-                    symbol,
-                    Rounding::same(11.0),
-                    if state == 0 {
-                        theme::soft()
+    let height = density_metrics().connection_row_h;
+    let (rect, _response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let hovered = ui
+        .input(|input| input.pointer.hover_pos())
+        .map(|pos| rect.contains(pos))
+        .unwrap_or(false);
+    if hovered {
+        ui.painter().rect_filled(
+            rect.shrink2(Vec2::new(2.0, 1.0)),
+            Rounding::same(8.0),
+            theme::hover_bg(),
+        );
+    }
+    // Hairline separator instead of a card border.
+    ui.painter().rect_filled(
+        Rect::from_min_size(
+            Pos2::new(rect.left() + 12.0, rect.bottom() - 1.0),
+            Vec2::new((rect.width() - 24.0).max(0.0), 1.0),
+        ),
+        0.0,
+        theme::soft(),
+    );
+    let (state_label, state_color) = match state {
+        2 => (i18n::tr("已连接"), theme::ok()),
+        1 => (i18n::tr("连接中"), theme::warn()),
+        _ => (i18n::tr("未连接"), theme::faint()),
+    };
+    let auth_label = match profile.auth {
+        AuthMethod::Password => i18n::tr("密码认证"),
+        AuthMethod::PrivateKey { .. } => i18n::tr("私钥认证"),
+    };
+    let endpoint = format!(
+        "{}@{} : {} · {}",
+        profile.username, profile.host, profile.port, auth_label
+    );
+    let group = normalize_folder_path(&profile.group);
+    // Actions fade in on hover; they stay in the layout (and keyboard
+    // focusable) at rest, but clicks only count while visible.
+    let actions_id = egui::Id::new(("host-row-actions", &profile.id));
+    let focused_last = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(actions_id))
+        .unwrap_or(false);
+    let reveal =
+        ui.ctx()
+            .animate_bool_with_time(actions_id.with("reveal"), hovered || focused_last, 0.12);
+    let actions_w = if width >= 700.0 { 252.0 } else { 216.0 };
+    let content = rect.shrink2(Vec2::new(12.0, 0.0));
+    ui.allocate_new_ui(
+        egui::UiBuilder::new()
+            .max_rect(content)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.set_width(content.width());
+            ui.spacing_mut().item_spacing.x = 0.0;
+            // Status dot with a soft halo when connected.
+            let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(14.0, height), Sense::hover());
+            if state == 2 {
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 6.0, theme::alpha(state_color, 36));
+            }
+            widgets::paint_dot(ui.painter(), dot_rect.center(), 3.0, state_color);
+            ui.add_space(2.0);
+            let text_w = (content.width() - 16.0 - actions_w).max(80.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(text_w, height),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(text_w);
+                    let lines = if height >= 64.0
+                        && (!group.is_empty() || !profile.note.trim().is_empty())
+                    {
+                        3.0
                     } else {
-                        theme::alpha(theme::accent(), 22)
-                    },
-                );
-                calm_nav_icon(
-                    ui.painter(),
-                    symbol.center(),
-                    1,
-                    if state == 0 {
-                        theme::muted()
-                    } else {
-                        theme::accent()
-                    },
-                );
-                ui.add_space(7.0);
-                ui.vertical(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&profile.name)
-                                .font(theme::heading_font(14.0))
-                                .color(theme::text()),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&profile.name);
-                    let auth = match profile.auth {
-                        AuthMethod::Password => i18n::tr("密码认证"),
-                        AuthMethod::PrivateKey { .. } => i18n::tr("私钥认证"),
+                        2.0
                     };
-                    let endpoint = format!(
-                        "{}@{} : {} · {}",
-                        profile.username, profile.host, profile.port, auth
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&endpoint)
-                                .font(theme::mono_font(10.0))
-                                .color(theme::muted()),
+                    ui.add_space(((height - lines * 17.0) * 0.5).max(2.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let _ = highlighted_label(
+                            ui,
+                            &profile.name,
+                            query,
+                            theme::heading_font(13.5),
+                            theme::text(),
                         )
-                        .truncate(),
+                        .on_hover_text(&profile.name);
+                        if !group.is_empty() && lines < 3.0 {
+                            ui.label(
+                                RichText::new(group.replace('/', " / "))
+                                    .size(10.0)
+                                    .color(theme::faint()),
+                            );
+                        }
+                    });
+                    let _ = highlighted_label(
+                        ui,
+                        &endpoint,
+                        query,
+                        theme::mono_font(10.5),
+                        theme::muted(),
                     )
                     .on_hover_text(&endpoint);
-                });
-                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    let (label, color) = match state {
-                        2 => (i18n::tr("已连接"), theme::ok()),
-                        1 => (i18n::tr("连接中"), theme::warn()),
-                        _ => (i18n::tr("未连接"), theme::muted()),
+                    if lines >= 3.0 {
+                        let meta = if profile.note.trim().is_empty() {
+                            group.replace('/', " / ")
+                        } else if group.is_empty() {
+                            ellipsize_chars(profile.note.trim(), 70)
+                        } else {
+                            format!(
+                                "{} · {}",
+                                group.replace('/', " / "),
+                                ellipsize_chars(profile.note.trim(), 48)
+                            )
+                        };
+                        ui.add(
+                            egui::Label::new(RichText::new(meta).size(10.5).color(theme::faint()))
+                                .truncate(),
+                        );
+                    }
+                },
+            );
+            // Right zone: state text at rest, actions on hover/focus. Fixed
+            // width so revealing actions never shifts the text column.
+            ui.allocate_ui_with_layout(
+                Vec2::new(actions_w, height),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.set_width(actions_w);
+                    if reveal < 0.98 {
+                        let rest = format!("{state_label} · {auth_label}");
+                        ui.painter().text(
+                            Pos2::new(rect.right() - 12.0, rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            rest,
+                            FontId::proportional(10.5),
+                            theme::alpha(
+                                if state == 0 {
+                                    theme::faint()
+                                } else {
+                                    state_color
+                                },
+                                ((1.0 - reveal) * 255.0) as u8,
+                            ),
+                        );
+                    }
+                    ui.set_opacity(reveal);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let visible = hovered || focused_last;
+                    let mut any_focus = false;
+                    let mut check = |response: egui::Response| -> bool {
+                        any_focus |= response.has_focus();
+                        visible && response.clicked()
                     };
-                    let _ = widgets::badge(
+                    if check(widgets::button_sized(
                         ui,
-                        label,
-                        color,
-                        theme::alpha(color, 16),
-                        theme::alpha(color, 48),
-                    );
-                });
-            });
-            ui.add_space(9.0);
-            let group = normalize_folder_path(&profile.group);
-            if !group.is_empty() {
-                let group_label = if ui_en() {
-                    format!("Group · {}", group.replace('/', " / "))
-                } else {
-                    format!("分组 · {}", group.replace('/', " / "))
-                };
-                ui.add(
-                    egui::Label::new(RichText::new(&group_label).size(11.0).color(theme::muted()))
-                        .truncate(),
-                )
-                .on_hover_text(&group_label);
-            }
-            if !profile.note.trim().is_empty() {
-                ui.add_space(3.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(ellipsize_chars(profile.note.trim(), 70))
-                            .size(11.0)
-                            .color(theme::text_dim()),
-                    )
-                    .truncate(),
-                );
-            }
-            ui.add_space(9.0);
-            let (line, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-            ui.painter().rect_filled(line, 0.0, theme::soft());
-            ui.add_space(7.0);
-            ui.horizontal(|ui| {
-                let auth_tag = match profile.auth {
-                    AuthMethod::Password => i18n::tr("密码"),
-                    AuthMethod::PrivateKey { .. } => i18n::tr("私钥"),
-                };
-                let _ =
-                    widgets::badge(ui, auth_tag, theme::muted(), theme::soft(), theme::border());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::small_button(ui, i18n::tr("删除"), Btn::Danger).clicked() {
+                        i18n::tr("删除"),
+                        Btn::Danger,
+                        26.0,
+                        11.0,
+                    )) {
                         *action = Some(SidebarAction::Delete(profile.id.clone()));
                     }
-                    if widgets::small_button(ui, i18n::tr("编辑"), Btn::Subtle).clicked() {
+                    if check(widgets::button_sized(
+                        ui,
+                        i18n::tr("编辑"),
+                        Btn::Subtle,
+                        26.0,
+                        11.0,
+                    )) {
                         *action = Some(SidebarAction::Edit(profile.id.clone()));
                     }
-                    if widgets::small_button(ui, i18n::tr("仅 SFTP"), Btn::Outline).clicked() {
+                    if check(widgets::button_sized(
+                        ui,
+                        i18n::tr("仅 SFTP"),
+                        Btn::Outline,
+                        26.0,
+                        11.0,
+                    )) {
                         *action = Some(SidebarAction::ConnectSftp(profile.clone()));
                     }
-                    if widgets::small_button(ui, i18n::tr("连接"), Btn::Accent).clicked() {
+                    if check(widgets::button_sized(
+                        ui,
+                        i18n::tr("连接"),
+                        Btn::Accent,
+                        26.0,
+                        11.0,
+                    )) {
                         *action = Some(SidebarAction::Connect(profile.clone()));
                     }
-                });
-            });
-        });
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(actions_id, any_focus));
+                },
+            );
+        },
+    );
 }
 
 /// Left-rail navigation glyphs, all drawn on a shared 16px optical box with
@@ -24868,9 +25390,10 @@ fn parse_context_window_text(raw: &str) -> Option<u32> {
 }
 
 fn form_row(ui: &mut Ui, label: &str, label_width: f32, add: impl FnOnce(&mut Ui)) {
+    let metrics = density_metrics();
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
-            Vec2::new(label_width, 28.0),
+            Vec2::new(label_width, metrics.form_label_h),
             Layout::right_to_left(Align::Center),
             |ui| {
                 ui.label(RichText::new(label).size(12.0).color(theme::muted()));
@@ -24881,7 +25404,7 @@ fn form_row(ui: &mut Ui, label: &str, label_width: f32, add: impl FnOnce(&mut Ui
             add(ui);
         });
     });
-    ui.add_space(8.0);
+    ui.add_space(metrics.form_gap);
 }
 
 /// Form row for the connector editor: side-by-side label/control on wide
@@ -25170,8 +25693,10 @@ fn search_field(ui: &mut Ui, value: &mut String) -> egui::Response {
 }
 
 fn group_row(ui: &mut Ui, name: &str, count: usize, collapsed: bool, width: f32) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(width, theme::control::MD), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(width, density_metrics().list_row_h),
+        Sense::click(),
+    );
     let hovered = response.hovered();
     if hovered {
         ui.painter()
@@ -25233,7 +25758,10 @@ fn host_row(
     selected: bool,
     width: f32,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(width, density_metrics().host_row_h),
+        Sense::click(),
+    );
     let hovered = response.hovered();
     if highlighted {
         ui.painter()
@@ -25290,7 +25818,7 @@ fn host_row(
         Pos2::new(rect.right() - 6.0, rect.bottom()),
     );
     ui.painter().with_clip_rect(name_clip).text(
-        Pos2::new(text_x, rect.top() + 12.5),
+        Pos2::new(text_x, rect.center().y - 8.0),
         Align2::LEFT_CENTER,
         &profile.name,
         FontId::proportional(12.0),
@@ -25301,7 +25829,7 @@ fn host_row(
         },
     );
     ui.painter().with_clip_rect(name_clip).text(
-        Pos2::new(text_x, rect.bottom() - 11.0),
+        Pos2::new(text_x, rect.center().y + 9.5),
         Align2::LEFT_CENTER,
         profile.endpoint(),
         theme::mono_font(9.0),
@@ -25396,7 +25924,10 @@ fn manager_folder_row(
     selected: bool,
     width: f32,
 ) -> (egui::Response, bool) {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(width, density_metrics().list_row_h + 4.0),
+        Sense::click_and_drag(),
+    );
     let enabled = ui.is_enabled();
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, selected, name)
@@ -25498,7 +26029,10 @@ fn manager_host_row(
     depth: usize,
     width: f32,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(width, density_metrics().host_row_h - 4.0),
+        Sense::click_and_drag(),
+    );
     let enabled = ui.is_enabled();
     response.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -26243,15 +26777,13 @@ fn paint_tab(ui: &mut Ui, tab: &Tab, active: bool) -> egui::Response {
     let rounding = Rounding::same(theme::radius::SM);
     if active {
         ui.painter().rect_filled(rect, rounding, theme::input_bg());
-        ui.painter().rect_stroke(
-            rect,
-            rounding,
-            Stroke::new(1.0_f32, theme::alpha(theme::accent(), 135)),
-        );
+        ui.painter()
+            .rect_stroke(rect, rounding, Stroke::new(1.0_f32, theme::border()));
+        // Indicator bar along the bottom edge, inset to the tab's padding.
         ui.painter().rect_filled(
             Rect::from_min_size(
-                Pos2::new(rect.left() + 6.0, rect.top()),
-                Vec2::new(rect.width() - 12.0, 2.0),
+                Pos2::new(rect.left() + 8.0, rect.bottom() - 2.5),
+                Vec2::new(rect.width() - 16.0, 2.5),
             ),
             Rounding::same(1.0),
             theme::accent(),
@@ -26286,8 +26818,10 @@ fn paint_tab(ui: &mut Ui, tab: &Tab, active: bool) -> egui::Response {
         font_name,
         if active {
             theme::text()
-        } else {
+        } else if hovered {
             theme::text_dim()
+        } else {
+            theme::muted()
         },
     );
     let pointer_near_close = ui
@@ -26307,24 +26841,26 @@ fn paint_tab(ui: &mut Ui, tab: &Tab, active: bool) -> egui::Response {
     } else {
         theme::muted()
     };
-    let close_half = 3.4;
-    let close_stroke = Stroke::new(widgets::icon_stroke(13.0), close_color);
-    widgets::paint_icon_line(
-        ui.painter(),
-        &[
-            close_center + Vec2::new(-close_half, -close_half),
-            close_center + Vec2::new(close_half, close_half),
-        ],
-        close_stroke,
-    );
-    widgets::paint_icon_line(
-        ui.painter(),
-        &[
-            close_center + Vec2::new(close_half, -close_half),
-            close_center + Vec2::new(-close_half, close_half),
-        ],
-        close_stroke,
-    );
+    if active || hovered {
+        let close_half = 3.4;
+        let close_stroke = Stroke::new(widgets::icon_stroke(13.0), close_color);
+        widgets::paint_icon_line(
+            ui.painter(),
+            &[
+                close_center + Vec2::new(-close_half, -close_half),
+                close_center + Vec2::new(close_half, close_half),
+            ],
+            close_stroke,
+        );
+        widgets::paint_icon_line(
+            ui.painter(),
+            &[
+                close_center + Vec2::new(close_half, -close_half),
+                close_center + Vec2::new(-close_half, close_half),
+            ],
+            close_stroke,
+        );
+    }
     if ui.is_enabled() && response.has_focus() {
         crate::ui::components::focus_ring(ui.painter(), rect, rounding);
     }
@@ -26407,7 +26943,7 @@ fn split_terminal_header(ui: &mut Ui, tab: &Tab, active: bool) -> bool {
                     egui::Label::new(RichText::new(&tab.title).size(11.0).color(if active {
                         theme::text()
                     } else {
-                        theme::text_dim()
+                        theme::muted()
                     }))
                     .truncate(),
                 );
@@ -28358,28 +28894,29 @@ impl App {
             || (ctx.input(|input| input.key_pressed(egui::Key::Escape))
                 && ctx.memory(|memory| memory.focused().is_none()));
 
-        // Dimming veil, same treatment as widgets::modal.
+        // 40% dim veil + 150ms fade/rise, same treatment as animated_modal.
+        let enter_t = modal_enter_t(ctx, "tools");
         egui::Area::new(egui::Id::new("tools-overlay"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let _ = ui.allocate_rect(screen, Sense::click());
-                let veil = if theme::is_light() {
-                    Color32::from_rgba_premultiplied(0, 0, 0, 96)
-                } else {
-                    theme::overlay()
-                };
+                let veil = Color32::from_black_alpha((102.0 * enter_t) as u8);
                 ui.painter().rect_filled(screen, Rounding::same(0.0), veil);
             });
 
         // Fixed centred rect: an anchored Area sizes itself from its
         // content, so any oversized child pushes the modal off-screen.
-        let modal_rect = Rect::from_center_size(screen.center(), Vec2::new(width, height));
+        let modal_rect = Rect::from_center_size(
+            screen.center() + Vec2::new(0.0, (1.0 - enter_t) * 4.0),
+            Vec2::new(width, height),
+        );
         egui::Area::new(egui::Id::new("tools-body"))
             .order(egui::Order::Tooltip)
             .fixed_pos(modal_rect.min)
             .constrain_to(screen)
             .show(ctx, |ui| {
+                ui.set_opacity(enter_t);
                 egui::Frame::none()
                     .fill(theme::modal_bg())
                     .stroke(Stroke::new(1.0_f32, theme::border()))
@@ -28441,8 +28978,8 @@ impl App {
                                         );
                                     },
                                 );
-                                let (line, _) = ui
-                                    .allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
+                                let (line, _) =
+                                    ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
                                 ui.painter().rect_filled(line, 0.0, theme::border());
                                 let body_height = (height - 57.0).max(200.0);
                                 let nav_width = if width < 760.0 { 196.0 } else { 236.0 };
@@ -28470,8 +29007,7 @@ impl App {
                                             Vec2::new(1.0, body_height),
                                             Sense::hover(),
                                         );
-                                        ui.painter()
-                                            .rect_filled(divider, 0.0, theme::border());
+                                        ui.painter().rect_filled(divider, 0.0, theme::border());
                                         ui.allocate_ui_with_layout(
                                             Vec2::new(content_width, body_height),
                                             Layout::top_down(Align::Min),

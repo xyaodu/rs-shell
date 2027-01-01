@@ -276,7 +276,7 @@ impl MonitorPanel {
         let avail_height = ui.available_height();
         egui::Frame::none()
             .fill(theme::bg())
-            .inner_margin(Margin::symmetric(16.0, 14.0))
+            .inner_margin(Margin::symmetric(16.0, 12.0))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("monitor-scroll")
@@ -296,8 +296,7 @@ impl MonitorPanel {
                         }
                         if let Some(error) = &self.error {
                             egui::Frame::none()
-                                .fill(theme::alpha(theme::danger(), 14))
-                                .stroke(Stroke::new(1.0_f32, theme::alpha(theme::danger(), 90)))
+                                .fill(theme::alpha(theme::danger(), 12))
                                 .rounding(Rounding::same(8.0))
                                 .inner_margin(Margin::symmetric(10.0, 7.0))
                                 .show(ui, |ui| {
@@ -326,13 +325,13 @@ impl MonitorPanel {
                             return;
                         };
                         self.draw_cards(ui, &metrics);
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         self.draw_charts(ui, &metrics);
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         draw_probe_tags(ui);
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         self.draw_detail_blocks(ui, &metrics);
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         self.draw_history(ui);
                     });
             });
@@ -402,8 +401,10 @@ impl MonitorPanel {
                     (Some(_), Some(age)) => format!("上次采样 {age:.1} 秒前"),
                     _ => i18n::tr("等待首次采样").to_string(),
                 };
+                // Stale is weakened to warn (not danger): the text itself
+                // says 数据已过期, colour only needs to catch the eye.
                 ui.label(RichText::new(label).size(10.0).color(if stale {
-                    theme::danger()
+                    theme::warn()
                 } else {
                     theme::faint()
                 }));
@@ -519,7 +520,7 @@ impl MonitorPanel {
 
     fn draw_charts(&self, ui: &mut Ui, metrics: &Metrics) {
         let total = ui.available_width();
-        let gap = 10.0;
+        let gap = 8.0;
         let side = if total > 760.0 {
             210.0
         } else {
@@ -545,7 +546,7 @@ impl MonitorPanel {
             ui.horizontal(|ui| {
                 for (index, width) in widths.iter().enumerate() {
                     ui.allocate_ui_with_layout(
-                        Vec2::new(*width, 146.0),
+                        Vec2::new(*width, 138.0),
                         Layout::top_down(Align::Min),
                         |ui| match index {
                             0 => line_chart_card(
@@ -582,7 +583,7 @@ impl MonitorPanel {
 
     fn draw_detail_blocks(&self, ui: &mut Ui, metrics: &Metrics) {
         let total = ui.available_width();
-        let gap = 10.0;
+        let gap = 8.0;
         let right = if total > 760.0 {
             350.0
         } else {
@@ -709,7 +710,15 @@ impl MonitorPanel {
             ];
             table_row(ui, width, &fracs, &headers, true);
             if self.history.is_empty() {
-                crate::ui::components::empty_state(ui, "暂无采样记录", "");
+                monitor_empty_state(
+                    ui,
+                    i18n::tr("暂无采样记录"),
+                    if is_english() {
+                        "Samples will appear here after the first probe."
+                    } else {
+                        "首次采样后，记录会出现在这里。"
+                    },
+                );
             } else {
                 egui::ScrollArea::vertical()
                     .id_salt("monitor-history")
@@ -745,22 +754,49 @@ impl MonitorPanel {
 }
 
 fn placeholder(ui: &mut Ui, title: &str, hint: &str) {
-    ui.add_space(26.0);
+    ui.add_space(24.0);
     egui::Frame::none()
-        .fill(theme::panel())
-        .stroke(Stroke::new(1.0_f32, theme::border()))
-        .rounding(Rounding::same(12.0))
-        .inner_margin(Margin::symmetric(16.0, 16.0))
+        .fill(theme::panel_alt())
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(16.0, 20.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(title)
-                    .font(theme::heading_font(13.0))
-                    .color(theme::text_soft()),
-            );
-            ui.add_space(4.0);
-            ui.label(RichText::new(hint).size(11.0).color(theme::muted()));
+            monitor_empty_state(ui, title, hint);
         });
+}
+
+/// Unified empty state: line pulse icon + one line + hint, centred.
+/// (No primary action here: connecting / waiting happens in the header.)
+fn monitor_empty_state(ui: &mut Ui, title: &str, hint: &str) {
+    ui.vertical_centered(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(12.0),
+            Stroke::new(1.0_f32, theme::alpha(theme::accent(), 90)),
+        );
+        let c = rect.center();
+        widgets::paint_icon_line(
+            ui.painter(),
+            &[
+                Pos2::new(c.x - 9.0, c.y),
+                Pos2::new(c.x - 3.5, c.y),
+                Pos2::new(c.x - 1.0, c.y - 6.0),
+                Pos2::new(c.x + 2.0, c.y + 6.0),
+                Pos2::new(c.x + 4.0, c.y),
+                Pos2::new(c.x + 9.0, c.y),
+            ],
+            Stroke::new(1.3_f32, theme::alpha(theme::accent(), 200)),
+        );
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new(title)
+                .font(theme::heading_font(13.0))
+                .color(theme::text_soft()),
+        );
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(RichText::new(hint).size(11.0).color(theme::muted())).wrap());
+    });
 }
 
 fn metric_card(
@@ -774,26 +810,28 @@ fn metric_card(
     warn: bool,
 ) {
     let critical = progress.is_some_and(|fraction| fraction * 100.0 >= CRITICAL_PERCENT);
+    // 明度分层去描边; critical only tints the card and colours value + bar.
     egui::Frame::none()
-        .fill(theme::panel_alt())
-        .stroke(Stroke::new(
-            1.0_f32,
-            if critical {
-                theme::alpha(theme::danger(), 160)
-            } else {
-                theme::border()
-            },
-        ))
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::symmetric(11.0, 9.0))
+        .fill(if critical {
+            theme::alpha(theme::danger(), 10)
+        } else {
+            theme::panel_alt()
+        })
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(12.0, 8.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.set_min_height(84.0);
+            ui.set_min_height(80.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).size(11.0).color(theme::muted()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let _ =
-                        widgets::badge(ui, pill, theme::muted(), theme::input_bg(), theme::soft());
+                    let _ = widgets::badge(
+                        ui,
+                        pill,
+                        theme::muted(),
+                        theme::input_bg(),
+                        Color32::TRANSPARENT,
+                    );
                 });
             });
             let value_font = if title == "网络" {
@@ -804,6 +842,8 @@ fn metric_card(
             ui.horizontal(|ui| {
                 ui.label(RichText::new(value).font(value_font).color(if critical {
                     theme::danger()
+                } else if warn {
+                    theme::warn()
                 } else {
                     theme::text()
                 }));
@@ -828,22 +868,32 @@ fn progress_bar(ui: &mut Ui, fraction: f32, warn: bool) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 3.0), egui::Sense::hover());
     ui.painter()
-        .rect_filled(rect, Rounding::same(1.5), theme::input_bg());
+        .rect_filled(rect, Rounding::same(1.5), theme::soft());
     let fraction = fraction.clamp(0.0, 1.0);
     if fraction > 0.0 {
         let fill = Rect::from_min_size(
             rect.min,
             Vec2::new((rect.width() * fraction).max(1.5), rect.height()),
         );
+        // Threshold colours at reduced alpha: state, not decoration.
         let color = if critical {
-            theme::danger()
+            theme::alpha(theme::danger(), 220)
         } else if warn {
-            theme::warn()
+            theme::alpha(theme::warn(), 210)
         } else {
-            theme::accent()
+            theme::alpha(theme::accent(), 200)
         };
         ui.painter().rect_filled(fill, Rounding::same(1.5), color);
     }
+    // Warn-threshold tick so the bar reads against a known mark.
+    let tick_x = rect.left() + rect.width() * (WARN_PERCENT / 100.0);
+    ui.painter().line_segment(
+        [
+            Pos2::new(tick_x, rect.top() - 1.0),
+            Pos2::new(tick_x, rect.bottom() + 1.0),
+        ],
+        Stroke::new(1.0_f32, theme::alpha(theme::faint(), 160)),
+    );
 }
 
 fn line_chart_card(
@@ -856,12 +906,11 @@ fn line_chart_card(
 ) {
     egui::Frame::none()
         .fill(theme::panel_alt())
-        .stroke(Stroke::new(1.0_f32, theme::border()))
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::symmetric(10.0, 8.0))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(12.0, 8.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.set_min_height(122.0);
+            ui.set_min_height(114.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).size(11.0).color(theme::muted()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -869,7 +918,7 @@ fn line_chart_card(
                 });
             });
             let width = ui.available_width();
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 82.0), egui::Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 76.0), egui::Sense::hover());
             let painter = ui.painter();
             draw_grid(painter, rect);
             if values.len() >= 2 {
@@ -884,8 +933,11 @@ fn line_chart_card(
                     .enumerate()
                     .map(|(index, value)| chart_point(rect, index, *value, max))
                     .collect();
-                fill_under_curve(painter, &points, rect.bottom(), theme::alpha(color, 26));
-                painter.add(egui::Shape::line(points, Stroke::new(1.6_f32, color)));
+                fill_under_curve(painter, &points, rect.bottom(), theme::alpha(color, 18));
+                painter.add(egui::Shape::line(
+                    points,
+                    Stroke::new(1.5_f32, theme::alpha(color, 220)),
+                ));
             }
         });
 }
@@ -893,21 +945,28 @@ fn line_chart_card(
 fn dual_chart_card(ui: &mut Ui, incoming: &VecDeque<f32>, outgoing: &VecDeque<f32>) {
     egui::Frame::none()
         .fill(theme::panel_alt())
-        .stroke(Stroke::new(1.0_f32, theme::border()))
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::symmetric(10.0, 8.0))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(12.0, 8.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.set_min_height(122.0);
+            ui.set_min_height(114.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("网络 B/s").size(11.0).color(theme::muted()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new("↑ 出").size(10.0).color(theme::warn()));
-                    ui.label(RichText::new("↓ 入").size(10.0).color(theme::ok()));
+                    ui.label(
+                        RichText::new("↑ 出")
+                            .size(10.0)
+                            .color(theme::alpha(theme::warn(), 210)),
+                    );
+                    ui.label(
+                        RichText::new("↓ 入")
+                            .size(10.0)
+                            .color(theme::alpha(theme::ok(), 210)),
+                    );
                 });
             });
             let width = ui.available_width();
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 82.0), egui::Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 76.0), egui::Sense::hover());
             let painter = ui.painter();
             draw_grid(painter, rect);
             let count = incoming.len().max(outgoing.len());
@@ -926,7 +985,10 @@ fn dual_chart_card(ui: &mut Ui, incoming: &VecDeque<f32>, outgoing: &VecDeque<f3
                         .enumerate()
                         .map(|(index, value)| chart_point(rect, index, *value, max))
                         .collect();
-                    painter.add(egui::Shape::line(points, Stroke::new(1.5_f32, color)));
+                    painter.add(egui::Shape::line(
+                        points,
+                        Stroke::new(1.5_f32, theme::alpha(color, 210)),
+                    ));
                 }
             }
         });
@@ -948,7 +1010,7 @@ fn draw_grid(painter: &egui::Painter, rect: Rect) {
         let y = rect.top() + rect.height() * fraction;
         painter.line_segment(
             [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
-            Stroke::new(1.0_f32, theme::soft()),
+            Stroke::new(1.0_f32, theme::alpha(theme::soft(), 130)),
         );
     }
 }
@@ -973,12 +1035,11 @@ fn fill_under_curve(painter: &egui::Painter, points: &[Pos2], bottom: f32, color
 fn side_info_card(ui: &mut Ui, metrics: &Metrics) {
     egui::Frame::none()
         .fill(theme::panel_alt())
-        .stroke(Stroke::new(1.0_f32, theme::border()))
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::symmetric(11.0, 9.0))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(12.0, 8.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.set_min_height(122.0);
+            ui.set_min_height(114.0);
             let days = metrics.uptime_secs / 86400;
             let hours = (metrics.uptime_secs % 86400) / 3600;
             let mins = (metrics.uptime_secs % 3600) / 60;
@@ -1001,7 +1062,8 @@ fn side_info_card(ui: &mut Ui, metrics: &Metrics) {
                         Vec2::new(ui.available_width(), 1.0),
                         egui::Sense::hover(),
                     );
-                    ui.painter().rect_filled(line, 0.0, theme::soft());
+                    ui.painter()
+                        .rect_filled(line, 0.0, theme::alpha(theme::soft(), 140));
                 }
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
@@ -1010,7 +1072,7 @@ fn side_info_card(ui: &mut Ui, metrics: &Metrics) {
                         ui.label(
                             RichText::new(value)
                                 .font(theme::mono_font(11.0))
-                                .color(theme::text()),
+                                .color(theme::text_soft()),
                         );
                     });
                 });
@@ -1030,13 +1092,7 @@ fn draw_probe_tags(ui: &mut Ui) {
             "/proc/uptime",
             "df -P /",
         ] {
-            let _ = widgets::pill(
-                ui,
-                tag,
-                theme::text_dim(),
-                theme::input_bg(),
-                Some(theme::soft()),
-            );
+            let _ = widgets::pill(ui, tag, theme::muted(), theme::input_bg(), None);
         }
         ui.label(
             RichText::new("速率按两次采样计算 · 不统计回环接口 · 仅支持 Linux")
@@ -1049,19 +1105,18 @@ fn draw_probe_tags(ui: &mut Ui) {
 fn block(ui: &mut Ui, title: &str, note: &str, add: impl FnOnce(&mut Ui)) {
     egui::Frame::none()
         .fill(theme::panel_alt())
-        .stroke(Stroke::new(1.0_f32, theme::border()))
-        .rounding(Rounding::same(10.0))
+        .rounding(Rounding::same(8.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::Frame::none()
                 .fill(theme::panel3())
                 .rounding(Rounding {
-                    nw: 10.0,
-                    ne: 10.0,
+                    nw: 8.0,
+                    ne: 8.0,
                     sw: 0.0,
                     se: 0.0,
                 })
-                .inner_margin(Margin::symmetric(10.0, 6.0))
+                .inner_margin(Margin::symmetric(12.0, 6.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -1075,11 +1130,8 @@ fn block(ui: &mut Ui, title: &str, note: &str, add: impl FnOnce(&mut Ui)) {
                         });
                     });
                 });
-            let (rect, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, 0.0, theme::soft());
             egui::Frame::none()
-                .inner_margin(Margin::symmetric(10.0, 8.0))
+                .inner_margin(Margin::symmetric(12.0, 8.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     add(ui);
@@ -1088,10 +1140,14 @@ fn block(ui: &mut Ui, title: &str, note: &str, add: impl FnOnce(&mut Ui)) {
 }
 
 fn table_row(ui: &mut Ui, width: f32, fracs: &[f32; 6], cells: &[&str], header: bool) {
-    let height = if header { 22.0 } else { 21.0 };
+    let height = if header { 20.0 } else { 20.0 };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
     if header {
-        ui.painter().rect_filled(rect, 0.0, theme::panel_alt());
+        ui.painter().rect_filled(
+            rect.shrink2(Vec2::new(4.0, 0.0)),
+            Rounding::same(4.0),
+            theme::panel3(),
+        );
     }
     let font = if header {
         FontId::proportional(10.0)
@@ -1127,10 +1183,7 @@ fn table_row(ui: &mut Ui, width: f32, fracs: &[f32; 6], cells: &[&str], header: 
         }
         x += w;
     }
-    if header {
-        let (line, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), egui::Sense::hover());
-        ui.painter().rect_filled(line, 0.0, theme::soft());
-    }
+    // No divider line: header 明度 wash separates it from the rows.
 }
 
 #[cfg(test)]
