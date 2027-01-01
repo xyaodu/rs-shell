@@ -926,7 +926,7 @@ impl FilesPanel {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(shown)
-                                        .font(theme::mono_font(10.7))
+                                        .font(theme::mono_font(11.0))
                                         .color(theme::text_dim()),
                                 )
                                 .truncate(),
@@ -1375,7 +1375,7 @@ impl FilesPanel {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(truncate_chars(&message, 120))
-                                    .size(10.4)
+                                    .size(10.0)
                                     .color(color),
                             )
                             .truncate(),
@@ -1385,7 +1385,7 @@ impl FilesPanel {
                         ui.add(
                             egui::Label::new(
                                 RichText::new("双击文件可预览或编辑；拖入文件可上传到当前目录。")
-                                    .size(10.4)
+                                    .size(10.0)
                                     .color(theme::faint()),
                             )
                             .truncate(),
@@ -1395,7 +1395,7 @@ impl FilesPanel {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(format!("↓ {}", self.download_dir.display()))
-                                    .size(10.2)
+                                    .size(10.0)
                                     .color(theme::faint()),
                             )
                             .truncate(),
@@ -1441,7 +1441,7 @@ impl FilesPanel {
                             let counts = transfer_summary(running, done, failed, is_english());
                             ui.label(
                                 RichText::new(counts)
-                                    .font(theme::heading_font(10.5))
+                                    .font(theme::heading_font(10.0))
                                     .color(theme::text_dim()),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1552,7 +1552,7 @@ impl FilesPanel {
                                     delete.is_dir,
                                     is_english(),
                                 ))
-                                .size(11.2)
+                                .size(11.0)
                                 .color(theme::warn()),
                             )
                             .truncate(),
@@ -1637,7 +1637,7 @@ impl FilesPanel {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(&path)
-                                    .font(theme::mono_font(10.5))
+                                    .font(theme::mono_font(10.0))
                                     .color(theme::muted()),
                             )
                             .truncate(),
@@ -1647,29 +1647,29 @@ impl FilesPanel {
                             if editor.loading {
                                 ui.label(
                                     RichText::new("正在读取远端文件…")
-                                        .size(10.5)
+                                        .size(10.0)
                                         .color(theme::warn()),
                                 );
                             } else if editor.saving {
                                 ui.label(
                                     RichText::new("正在写回服务器…")
-                                        .size(10.5)
+                                        .size(10.0)
                                         .color(theme::warn()),
                                 );
                             } else if editor.dirty() {
                                 ui.label(
                                     RichText::new("● 有未保存的修改")
-                                        .size(10.5)
+                                        .size(10.0)
                                         .color(theme::warn()),
                                 );
                             } else if editor.loaded {
                                 if editor.notice.is_some() {
                                     ui.label(
-                                        RichText::new("已保存并生效").size(10.5).color(theme::ok()),
+                                        RichText::new("已保存并生效").size(10.0).color(theme::ok()),
                                     );
                                 } else {
                                     ui.label(
-                                        RichText::new("未修改").size(10.5).color(theme::muted()),
+                                        RichText::new("未修改").size(10.0).color(theme::muted()),
                                     );
                                 }
                             }
@@ -1740,7 +1740,7 @@ impl FilesPanel {
                                             egui::TextEdit::multiline(&mut editor.content)
                                                 .frame(false)
                                                 .lock_focus(true)
-                                                .font(theme::mono_font(11.8))
+                                                .font(theme::mono_font(12.0))
                                                 .margin(Margin::symmetric(0.0, 0.0))
                                                 .desired_width(f32::INFINITY)
                                                 .desired_rows(20),
@@ -1767,7 +1767,7 @@ impl FilesPanel {
                             } else {
                                 "SFTP 已断开，无法读取或保存该文件。"
                             })
-                            .size(11.5)
+                            .size(11.0)
                             .color(theme::muted()),
                         );
                         ui.add_space(12.0);
@@ -1800,7 +1800,7 @@ impl FilesPanel {
                     } else {
                         ui.label(
                 RichText::new("Ctrl+S 保存；保存后会写回服务器并读回校验。")
-                                .size(10.5)
+                                .size(10.0)
                                 .color(theme::faint()),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2220,11 +2220,11 @@ fn tree_row(
         Align2::LEFT_CENTER,
         name,
         if is_root {
-            theme::mono_font(11.2)
+            theme::mono_font(11.0)
         } else if is_dir {
-            FontId::proportional(11.4)
+            FontId::proportional(11.0)
         } else {
-            theme::mono_font(11.1)
+            theme::mono_font(11.0)
         },
         fg,
     );
@@ -2232,7 +2232,7 @@ fn tree_row(
         Pos2::new(columns.size_right, center_y),
         Align2::RIGHT_CENTER,
         size,
-        theme::mono_font(10.5),
+        theme::mono_font(10.0),
         if selected {
             theme::text_dim()
         } else {
@@ -2256,7 +2256,7 @@ fn tree_row(
             Pos2::new(columns.permissions_right, center_y),
             Align2::RIGHT_CENTER,
             permissions,
-            theme::mono_font(9.4),
+            theme::mono_font(9.0),
             detail_color,
         );
     }
@@ -2264,7 +2264,7 @@ fn tree_row(
         Pos2::new(columns.time_right, center_y),
         Align2::RIGHT_CENTER,
         time,
-        theme::mono_font(10.1),
+        theme::mono_font(10.0),
         if selected {
             theme::text_dim()
         } else {
@@ -2297,7 +2297,7 @@ fn tree_loading_row(ui: &mut Ui, width: f32, depth: usize, label: &str) {
         Pos2::new(x, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(10.3),
+        FontId::proportional(10.0),
         theme::faint(),
     );
 }
@@ -2388,7 +2388,7 @@ fn transfer_row(ui: &mut Ui, width: f32, transfer: &Transfer) {
         Pos2::new(name_x, top_y),
         Align2::LEFT_CENTER,
         name_text,
-        theme::mono_font(10.4),
+        theme::mono_font(10.0),
         if done {
             theme::muted()
         } else {
@@ -2407,7 +2407,7 @@ fn transfer_row(ui: &mut Ui, width: f32, transfer: &Transfer) {
         Pos2::new(rect.right(), top_y),
         Align2::RIGHT_CENTER,
         status_text,
-        theme::mono_font(10.6),
+        theme::mono_font(11.0),
         status_color,
     );
     let info_w = (rect.width() * 0.5).clamp(140.0, 250.0);
@@ -2435,7 +2435,7 @@ fn transfer_row(ui: &mut Ui, width: f32, transfer: &Transfer) {
         Pos2::new(rect.right(), bottom_y),
         Align2::RIGHT_CENTER,
         transfer_detail_text(transfer),
-        theme::mono_font(9.4),
+        theme::mono_font(9.0),
         if running {
             theme::text_dim()
         } else {
@@ -2481,7 +2481,7 @@ fn modal_header(ui: &mut Ui, title: &str, badge: Option<(&str, Color32)>, width:
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(title)
-                        .font(theme::heading_font(13.5))
+                        .font(theme::heading_font(13.0))
                         .color(theme::text()),
                 );
                 if let Some((text, color)) = badge {

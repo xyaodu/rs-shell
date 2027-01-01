@@ -336,6 +336,12 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "显示内容" => "Show content",
         "关闭 (Esc)" => "Close (Esc)",
 
+        "未配置模型" => "No model configured",
+        "缓存命中率：暂无（模型未上报缓存用量）" => "Cache hit rate: n/a (the model did not report cache usage)",
+        "输出速率：暂无（上一轮没有模型用量或耗时）" => "Output rate: n/a (no model usage or timing from the last turn)",
+        "约 " => "About ",
+        "写入输入行（不回车）" => "Type into input line (no Enter)",
+        "错误" => "Error",
         _ => return None,
     })
 }

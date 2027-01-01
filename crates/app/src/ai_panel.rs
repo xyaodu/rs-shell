@@ -947,14 +947,14 @@ impl AiPanel {
                     // conversation (especially at the minimum drawer width).
                     ui.spacing_mut().item_spacing.x = 5.0;
                     ui.spacing_mut().button_padding = egui::vec2(7.0, 2.5);
-                    let menu = ui.menu_button(RichText::new(&label).size(11.2), |ui| {
+                    let menu = ui.menu_button(RichText::new(&label).size(11.0), |ui| {
                         ui.set_min_width(300.0);
                         // The full rules stay one hover away instead of taking
                         // four lines in the popup; the popup itself only keeps
                         // the decision-relevant text.
                         let title = ui.label(
                             RichText::new(i18n::tr("目标终端"))
-                                .font(theme::heading_font(12.5))
+                                .font(theme::heading_font(12.0))
                                 .color(theme::text()),
                         );
                         let _ = title.on_hover_text(format!(
@@ -967,13 +967,13 @@ impl AiPanel {
                             RichText::new(i18n::tr(
                                 "可多选 · Agent 仅能读取/执行勾选的终端",
                             ))
-                            .size(9.6)
+                            .size(10.0)
                             .color(theme::faint()),
                         );
                         if locked {
                             ui.label(
                                 RichText::new(i18n::tr("本轮运行中，目标已锁定"))
-                                    .size(9.6)
+                                    .size(10.0)
                                     .color(theme::warn()),
                             );
                         }
@@ -1026,7 +1026,7 @@ impl AiPanel {
                                 !locked,
                                 egui::Checkbox::new(
                                     &mut on,
-                                    RichText::new(text).size(11.5),
+                                    RichText::new(text).size(11.0),
                                 ),
                             );
                             if response.changed() {
@@ -1046,7 +1046,7 @@ impl AiPanel {
                     if changed {
                         actions.push(AiAction::SetTerminalTargets(selected_ids.clone()));
                     }
-                    ui.menu_button(RichText::new(connector_menu_label()).size(11.2), |ui| {
+                    ui.menu_button(RichText::new(connector_menu_label()).size(11.0), |ui| {
                         if connector_menu_contents(ui, &connectors, &mut connector_ids, locked) {
                             connectors_changed = true;
                         }
@@ -1102,7 +1102,7 @@ impl AiPanel {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(id_display)
-                                    .font(theme::mono_font(9.4))
+                                    .font(theme::mono_font(9.0))
                                     .color(theme::text_dim()),
                             )
                             .wrap(),
@@ -1125,7 +1125,7 @@ impl AiPanel {
                             }
                             ui.label(
                                 RichText::new("当前对话已归档")
-                                    .size(9.5)
+                                    .size(9.0)
                                     .color(theme::warn()),
                             );
                         } else if widgets::small_button(ui, i18n::tr("归档对话"), Btn::Ghost)
@@ -1160,7 +1160,7 @@ impl AiPanel {
                     RichText::new(i18n::tr(
                         "有已连接终端尚未选为 Agent 目标：点击上方「目标终端」可多选。",
                     ))
-                    .size(9.2)
+                    .size(9.0)
                     .color(theme::warn()),
                 );
             });
@@ -1260,7 +1260,7 @@ impl AiPanel {
                             .color(theme::danger()),
                     );
                     ui.add(
-                        egui::Label::new(RichText::new(message).size(11.5).color(theme::text()))
+                        egui::Label::new(RichText::new(message).size(11.0).color(theme::text()))
                             .wrap(),
                     );
                     ui.add_space(4.0);
@@ -1285,7 +1285,7 @@ impl AiPanel {
                     ui.set_width((panel_width - 52.0).max(100.0));
                     ui.label(
                         RichText::new("AI 已在设置中关闭。启用后即可使用原生 Agent。")
-                            .size(11.5)
+                            .size(11.0)
                             .color(theme::text_dim()),
                     );
                     if widgets::small_button(ui, i18n::tr("打开设置"), Btn::Ghost).clicked() {
@@ -1515,7 +1515,7 @@ impl AiPanel {
                                         index + 1,
                                         truncate_chars(preview, 42)
                                     ))
-                                    .size(10.2)
+                                    .size(10.0)
                                     .color(theme::text_dim()),
                                 )
                                 .truncate(),
@@ -1523,7 +1523,7 @@ impl AiPanel {
                             if !item.references.is_empty() {
                                 ui.label(
                                     RichText::new(format!("+{}", item.references.len()))
-                                        .size(9.2)
+                                        .size(9.0)
                                         .color(theme::faint()),
                                 );
                             }
@@ -1577,7 +1577,7 @@ impl AiPanel {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(&reference.title)
-                                                .size(10.2)
+                                                .size(10.0)
                                                 .color(theme::accent_text()),
                                         )
                                         .truncate(),
@@ -1588,7 +1588,7 @@ impl AiPanel {
                                             reference.lines,
                                             reference.chars,
                                         ))
-                                        .size(9.4)
+                                        .size(9.0)
                                         .color(theme::faint()),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1602,7 +1602,7 @@ impl AiPanel {
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(reference.preview())
-                                            .font(theme::mono_font(9.5))
+                                            .font(theme::mono_font(9.0))
                                             .color(theme::text_dim()),
                                     )
                                     .truncate(),
@@ -1638,7 +1638,7 @@ impl AiPanel {
                         let _ = widgets::dot(ui, theme::accent(), 2.2);
                         ui.label(
                             RichText::new(working_label)
-                                .size(10.5)
+                                .size(10.0)
                                 .color(theme::accent_text()),
                         );
                         if let Some(detail) = self
@@ -1650,7 +1650,7 @@ impl AiPanel {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(format!("· {detail}"))
-                                        .size(9.8)
+                                        .size(10.0)
                                         .color(theme::muted()),
                                 )
                                 .truncate(),
@@ -1679,7 +1679,7 @@ impl AiPanel {
                                 RichText::new("描述你想完成的任务，或补充约束…")
                                     .color(theme::faint()),
                             )
-                            .font(FontId::proportional(12.5))
+                            .font(FontId::proportional(12.0))
                             .desired_width(f32::INFINITY)
                             .desired_rows(2)
                             // Enter sends (handled after the widget below);
@@ -1709,7 +1709,7 @@ impl AiPanel {
                                 let _ = widgets::dot(ui, theme::accent(), 1.9);
                                 ui.label(
                                     RichText::new(i18n::tr("AI 正在运行"))
-                                        .size(9.6)
+                                        .size(10.0)
                                         .color(theme::muted()),
                                 );
                                 if widgets::small_button(ui, i18n::tr("插话"), Btn::Accent)
@@ -1854,18 +1854,35 @@ impl AiPanel {
                                     base_fill
                                 };
                                 ui.painter().rect_filled(send_rect, Rounding::same(10.0), fill);
-                                let glyph = if self.busy { "■" } else { "↑" };
-                                ui.painter().text(
-                                    send_rect.center(),
-                                    Align2::CENTER_CENTER,
-                                    glyph,
-                                    FontId::proportional(21.0),
-                                    if armed {
-                                        theme::on_accent()
-                                    } else {
-                                        theme::faint()
-                                    },
-                                );
+                                let glyph_color = if armed {
+                                    theme::on_accent()
+                                } else {
+                                    theme::faint()
+                                };
+                                let c = send_rect.center();
+                                if self.busy {
+                                    ui.painter().rect_filled(
+                                        Rect::from_center_size(c, Vec2::splat(11.0)),
+                                        Rounding::same(2.5),
+                                        glyph_color,
+                                    );
+                                } else {
+                                    let stroke = Stroke::new(2.0_f32, glyph_color);
+                                    widgets::paint_icon_line(
+                                        ui.painter(),
+                                        &[Pos2::new(c.x, c.y + 6.5), Pos2::new(c.x, c.y - 6.0)],
+                                        stroke,
+                                    );
+                                    widgets::paint_icon_line(
+                                        ui.painter(),
+                                        &[
+                                            Pos2::new(c.x - 5.0, c.y - 1.5),
+                                            Pos2::new(c.x, c.y - 6.5),
+                                            Pos2::new(c.x + 5.0, c.y - 1.5),
+                                        ],
+                                        stroke,
+                                    );
+                                }
                                 let enabled = ui.is_enabled() && armed;
                                 send_response.widget_info(|| {
                                     egui::WidgetInfo::labeled(
@@ -1976,7 +1993,7 @@ impl AiPanel {
                         } else {
                             "Enter 发送 · Ctrl+Enter 换行 · 写入与执行是否需审批，取决于当前终端权限"
                         })
-                        .size(9.5)
+                        .size(9.0)
                         .color(theme::muted()),
                     );
                 });
@@ -2089,7 +2106,7 @@ fn draw_composer_menu(
                             ui.separator();
                             ui.label(
                                 RichText::new("完全权限：任意路径读写，并可直接执行本机 PowerShell 命令（仍记入审批记录）；工作区内修改下每次写入/命令都会弹审批。只建议在可信任务中开启。")
-                                    .size(9.5)
+                                    .size(9.0)
                                     .color(theme::faint()),
                             );
                         }
@@ -2133,7 +2150,7 @@ fn draw_composer_menu(
                                         if !active_name.is_empty() {
                                             ui.label(
                                                 RichText::new(active_name)
-                                                    .size(9.5)
+                                                    .size(9.0)
                                                     .color(theme::accent_text()),
                                             );
                                         }
@@ -2148,7 +2165,7 @@ fn draw_composer_menu(
                                         };
                                         ui.label(
                                             RichText::new(count_label)
-                                            .size(9.5)
+                                            .size(9.0)
                                             .color(theme::faint()),
                                         );
                                     }
@@ -2175,7 +2192,7 @@ fn draw_composer_menu(
                                                 );
                                                 ui.label(
                                                     RichText::new(&group.name)
-                                                        .size(9.8)
+                                                        .size(10.0)
                                                         .color(if active {
                                                             theme::text()
                                                         } else {
@@ -2200,7 +2217,7 @@ fn draw_composer_menu(
                                                     RichText::new(
                                                         "暂无模型，请在设置中添加",
                                                     )
-                                                    .size(9.5)
+                                                    .size(9.0)
                                                     .color(theme::faint()),
                                                 );
                                             }
@@ -2225,7 +2242,7 @@ fn draw_composer_menu(
                                     });
                                 ui.label(
                                     RichText::new("切换供应商或模型不会清空当前对话")
-                                        .size(9.2)
+                                        .size(9.0)
                                         .color(theme::faint()),
                                 );
                             } else if choices.is_empty() {
@@ -2300,7 +2317,7 @@ fn draw_composer_menu(
                                 };
                                 ui.label(
                                     RichText::new(custom_budget)
-                                    .size(9.5)
+                                    .size(9.0)
                                     .color(theme::faint()),
                                 );
                             }
@@ -2312,7 +2329,7 @@ fn draw_composer_menu(
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.label(
                                             RichText::new("仅 DeepSeek / GLM 生效")
-                                                .size(9.5)
+                                                .size(9.0)
                                                 .color(theme::faint()),
                                         );
                                     });
@@ -2347,7 +2364,7 @@ fn draw_composer_menu(
                                     RichText::new(
                                         "部分新版 GLM 模型要求开启思考；若「关闭」报错，请改选 Low。调低强度可明显缩短等待时间。",
                                     )
-                                    .size(9.2)
+                                    .size(9.0)
                                     .color(theme::faint()),
                                 );
                             } else {
@@ -2355,7 +2372,7 @@ fn draw_composer_menu(
                                     RichText::new(
                                         "当前接口不发送思考强度参数；切换到 DeepSeek 或 GLM 模型后可在此快捷调整。",
                                     )
-                                    .size(9.5)
+                                    .size(9.0)
                                     .color(theme::faint()),
                                 );
                             }
@@ -2616,19 +2633,24 @@ fn draw_context_usage(
 /// Four-point sparkle used by the Calm Desk Agent surfaces. Painted instead
 /// of using a Unicode symbol so it looks the same on every Windows font.
 fn paint_sparkle(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
-    let stroke = Stroke::new(1.15_f32, color);
-    painter.line_segment(
-        [center + Vec2::new(0.0, -radius), center + Vec2::new(0.0, radius)],
-        stroke,
-    );
-    painter.line_segment(
-        [center + Vec2::new(-radius, 0.0), center + Vec2::new(radius, 0.0)],
-        stroke,
-    );
-    let d = radius * 0.5;
-    let shorter = Stroke::new(0.85_f32, color);
-    painter.line_segment([center + Vec2::new(-d, -d), center + Vec2::new(d, d)], shorter);
-    painter.line_segment([center + Vec2::new(d, -d), center + Vec2::new(-d, d)], shorter);
+    // Four-point sparkle (filled) + small companion, matching the skills
+    // navigation glyph instead of an asterisk of thin lines.
+    let sparkle = |c: Pos2, r: f32| {
+        let w = r * 0.34;
+        let points = vec![
+            Pos2::new(c.x, c.y - r),
+            Pos2::new(c.x + w, c.y - w),
+            Pos2::new(c.x + r, c.y),
+            Pos2::new(c.x + w, c.y + w),
+            Pos2::new(c.x, c.y + r),
+            Pos2::new(c.x - w, c.y + w),
+            Pos2::new(c.x - r, c.y),
+            Pos2::new(c.x - w, c.y - w),
+        ];
+        painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+    };
+    sparkle(center - Vec2::new(radius * 0.18, -radius * 0.12), radius);
+    sparkle(center + Vec2::new(radius * 0.85, -radius * 0.85), radius * 0.42);
 }
 
 fn draw_empty_state(ui: &mut Ui, mode: AgentMode, input: &mut String) {
@@ -2657,17 +2679,17 @@ fn draw_empty_state(ui: &mut Ui, mode: AgentMode, input: &mut String) {
     ui.add_space(10.0);
     ui.label(
         RichText::new("本地 Agent")
-            .font(theme::mono_font(8.6))
+            .font(theme::mono_font(9.0))
             .color(theme::muted()),
     );
     ui.add_space(3.0);
     ui.label(
         RichText::new(title)
-            .font(theme::heading_font(19.0))
+            .font(theme::heading_font(18.0))
             .color(theme::text()),
     );
     ui.add_space(6.0);
-    ui.add(egui::Label::new(RichText::new(hint).size(11.5).color(theme::muted())).wrap());
+    ui.add(egui::Label::new(RichText::new(hint).size(11.0).color(theme::muted())).wrap());
     ui.add_space(18.0);
     ui.label(RichText::new("可以这样开始").size(10.0).color(theme::faint()));
     ui.add_space(6.0);
@@ -2716,7 +2738,7 @@ fn assistant_turn_header(ui: &mut Ui, streaming: bool) {
             rect.center(),
             Align2::CENTER_CENTER,
             "RS",
-            FontId::proportional(7.2),
+            FontId::proportional(9.0),
             theme::accent_text(),
         );
         ui.add_space(2.0);
@@ -2741,7 +2763,7 @@ fn draw_user_message(ui: &mut Ui, text: &str, references: &[AiReference]) {
         fonts
             .layout(
                 text.to_owned(),
-                theme::body_font(12.3),
+                theme::body_font(12.0),
                 Color32::PLACEHOLDER,
                 content_max,
             )
@@ -2783,14 +2805,14 @@ fn draw_user_message(ui: &mut Ui, text: &str, references: &[AiReference]) {
                                                 reference.lines,
                                                 reference.chars,
                                             ))
-                                            .size(9.8)
+                                            .size(10.0)
                                             .color(theme::accent_text()),
                                         );
                                     });
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(reference.preview())
-                                                .font(theme::mono_font(9.4))
+                                                .font(theme::mono_font(9.0))
                                                 .color(theme::text_dim()),
                                         )
                                         .truncate(),
@@ -2803,7 +2825,7 @@ fn draw_user_message(ui: &mut Ui, text: &str, references: &[AiReference]) {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(text)
-                                .size(12.4)
+                                .size(12.0)
                                 .color(theme::text()),
                         )
                         .wrap(),
@@ -2857,12 +2879,12 @@ fn draw_thinking_block(
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(
                 RichText::new(if expanded { "▾" } else { "▸" })
-                    .font(theme::mono_font(9.5))
+                    .font(theme::mono_font(9.0))
                     .color(theme::muted()),
             );
             ui.label(
                 RichText::new(&header_label)
-                    .size(9.8)
+                    .size(10.0)
                     .color(if streaming {
                         theme::accent_text()
                     } else {
@@ -2912,7 +2934,7 @@ fn draw_thinking_block(
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(trimmed)
-                            .size(10.6)
+                            .size(11.0)
                             .color(theme::text_dim()),
                     )
                     .wrap(),
@@ -2956,7 +2978,7 @@ fn draw_assistant_message(
                 ui.add_space(ASSISTANT_INDENT);
                 ui.label(
                     RichText::new(i18n::tr("正在等待模型响应…"))
-                        .size(11.2)
+                        .size(11.0)
                         .color(theme::muted()),
                 );
             });
@@ -2978,7 +3000,7 @@ fn draw_assistant_message(
             })
             .show(ui, |ui| {
                 ui.add(
-                    egui::Label::new(egui::RichText::new(copy).size(12.5).color(if error {
+                    egui::Label::new(egui::RichText::new(copy).size(12.0).color(if error {
                         theme::danger()
                     } else {
                         theme::text_soft()
@@ -3110,7 +3132,7 @@ fn render_chat_table(
             fonts
                 .layout(
                     label.to_owned(),
-                    theme::heading_font(11.2),
+                    theme::heading_font(11.0),
                     Color32::PLACEHOLDER,
                     f32::INFINITY,
                 )
@@ -3137,7 +3159,7 @@ fn render_chat_table(
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(label)
-                        .font(theme::heading_font(11.2))
+                        .font(theme::heading_font(11.0))
                         .color(theme::text()),
                 )
                 .wrap(),
@@ -3173,7 +3195,7 @@ fn render_chat_table(
         }
         return;
     }
-    let header_font = theme::heading_font(9.6);
+    let header_font = theme::heading_font(10.0);
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
             Vec2::new(label_width, 16.0),
@@ -3614,9 +3636,9 @@ fn render_artifact_table(ui: &mut Ui, rows: &[Vec<String>], salt: &str) {
                             ui.add(egui::Label::new(
                                 egui::RichText::new(text)
                                     .font(if row_index == 0 {
-                                        theme::heading_font(10.8)
+                                        theme::heading_font(11.0)
                                     } else {
-                                        theme::body_font(10.8)
+                                        theme::body_font(11.0)
                                     })
                                     .color(if row_index == 0 {
                                         theme::text()
@@ -3764,14 +3786,14 @@ pub fn render_artifact_markdown(ui: &mut Ui, text: &str, width: f32, salt: &str)
                         if !lang.trim().is_empty() {
                             ui.label(
                                 egui::RichText::new(lang.trim())
-                                    .font(theme::mono_font(9.2))
+                                    .font(theme::mono_font(9.0))
                                     .color(theme::muted()),
                             );
                         }
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(content.trim_end())
-                                    .font(theme::mono_font(10.8))
+                                    .font(theme::mono_font(11.0))
                                     .color(theme::text_dim()),
                             )
                             .wrap(),
@@ -4132,7 +4154,7 @@ fn draw_command_block(ui: &mut Ui, command: &str, risk: &Risk, actions: &mut Vec
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("bash")
-                                .font(theme::mono_font(10.5))
+                                .font(theme::mono_font(10.0))
                                 .color(theme::text_dim()),
                         );
                         let (label, color) = match risk {
@@ -4198,7 +4220,7 @@ fn draw_code_block(ui: &mut Ui, lang: &str, content: &str, actions: &mut Vec<AiA
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(lang)
-                                .font(theme::mono_font(10.5))
+                                .font(theme::mono_font(10.0))
                                 .color(theme::text_dim()),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4383,14 +4405,14 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(status)
-                        .size(10.2)
+                        .size(10.0)
                         .color(status_color),
                 );
                 if !tight {
                     if let Some(duration) = &duration {
                     ui.label(
                         RichText::new(duration)
-                            .font(theme::mono_font(9.6))
+                            .font(theme::mono_font(10.0))
                             .color(theme::muted()),
                     );
                     }
@@ -4399,7 +4421,7 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
                     if let Some(exit) = exit {
                         ui.label(
                             RichText::new(format!("exit {exit}"))
-                                .font(theme::mono_font(9.6))
+                                .font(theme::mono_font(10.0))
                                 .color(if exit == 0 {
                                     theme::muted()
                                 } else {
@@ -4506,7 +4528,7 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(truncate_chars(line, 2000))
-                                    .font(theme::mono_font(11.5))
+                                    .font(theme::mono_font(11.0))
                                     .color(color),
                             )
                             .wrap(),
@@ -4547,7 +4569,7 @@ fn draw_tool_item(ui: &mut Ui, item: &AgentItem, actions: &mut Vec<AiAction>) {
             ui.add(
                 egui::Label::new(
                     RichText::new(&summary)
-                        .font(theme::mono_font(10.2))
+                        .font(theme::mono_font(10.0))
                         .color(theme::muted()),
                 )
                 .truncate(),
@@ -4602,7 +4624,7 @@ fn draw_notice(ui: &mut Ui, text: &str) {
             // Notices are app/agent status text (never raw user or terminal
             // data). Exact static notices can be covered by the app dictionary;
             // dynamically generated English text passes through unchanged.
-            ui.add(egui::Label::new(RichText::new(text).size(11.5).color(color)).wrap());
+            ui.add(egui::Label::new(RichText::new(text).size(11.0).color(color)).wrap());
         });
 }
 
@@ -4693,7 +4715,7 @@ fn connector_menu_contents(
     ui.set_min_width(320.0);
     let title = ui.label(
         RichText::new(i18n::tr("连接器"))
-            .font(theme::heading_font(12.5))
+            .font(theme::heading_font(12.0))
             .color(theme::text()),
     );
     let _ = title.on_hover_text(i18n::tr(
@@ -4701,13 +4723,13 @@ fn connector_menu_contents(
     ));
     ui.label(
         RichText::new(i18n::tr("MCP + Skill · 仅启用勾选连接器绑定的能力"))
-            .size(9.6)
+            .size(10.0)
             .color(theme::faint()),
     );
     if locked {
         ui.label(
             RichText::new(i18n::tr("本轮运行中，连接器已锁定"))
-                .size(9.6)
+                .size(10.0)
                 .color(theme::warn()),
         );
     }
@@ -4744,7 +4766,7 @@ fn connector_menu_contents(
                 let text = format!("{} · {}", choice.name, capability);
                 let mut response = ui.add_enabled(
                     !locked,
-                    egui::Checkbox::new(&mut on, RichText::new(text).size(11.2)),
+                    egui::Checkbox::new(&mut on, RichText::new(text).size(11.0)),
                 );
                 let mut tooltip = choice.description.trim().to_string();
                 if !choice.skills.is_empty() {

@@ -103,6 +103,13 @@ fn default_read_terminal() -> bool {
     true
 }
 
+/// Default for `AgentSettings::clear_context_on_target_change`: keep the
+/// historical behaviour (isolate the model context when a selected target
+/// terminal is deselected or closed) unless the user opts out.
+fn default_clear_context_on_target_change() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServerProfile {
     pub id: String,
@@ -900,6 +907,14 @@ pub struct AgentSettings {
     /// after explicit user authorization.
     #[serde(default)]
     pub allow_knowledge_search: bool,
+    /// When a selected Agent target terminal is deselected, switched away
+    /// from, or closed, reset the model context so one server's state never
+    /// pollutes actions on another (visible history is kept). Default on
+    /// (historical behaviour); turning it off keeps the conversation context
+    /// across target changes. This only affects context retention — target
+    /// selection and per-command approval are enforced in Rust either way.
+    #[serde(default = "default_clear_context_on_target_change")]
+    pub clear_context_on_target_change: bool,
     /// Named capability bundles. A connector combines local skills with an
     /// optional local stdio MCP server command; selected connectors are
     /// persisted per conversation and applied when the Agent starts.
@@ -918,6 +933,7 @@ impl Default for AgentSettings {
             terminal_full_access: false,
             exit_code_sentinel: false,
             allow_knowledge_search: false,
+            clear_context_on_target_change: true,
             connectors: Vec::new(),
         }
     }
@@ -1691,6 +1707,10 @@ mod tests {
     fn connectors_roundtrip_and_old_configs_default_to_none() {
         let legacy: AgentSettings = serde_json::from_str("{}").unwrap();
         assert!(legacy.connectors.is_empty());
+        // Old configs predate the switch: default keeps historical
+        // context-clearing behaviour.
+        assert!(legacy.clear_context_on_target_change);
+        assert!(AgentSettings::default().clear_context_on_target_change);
 
         let mut agent = AgentSettings::default();
         agent.connectors.push(Connector {

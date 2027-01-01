@@ -48,18 +48,20 @@ pub fn empty_state(ui: &mut Ui, title: &str, hint: &str) {
     ui.vertical_centered(|ui| {
         ui.label(
             egui::RichText::new(title)
-                .font(theme::heading_font(12.5))
+                .font(theme::heading_font(12.0))
                 .color(theme::text_dim()),
         );
-        ui.add_space(theme::space::XS);
-        ui.add(
+        if !hint.is_empty() {
+            ui.add_space(theme::space::XS);
+            ui.add(
             egui::Label::new(
-                egui::RichText::new(hint)
-                    .size(11.0)
+                egui::RichText::new(crate::i18n::tr(hint))
+                    .size(theme::text_size::SMALL)
                     .color(theme::muted()),
             )
             .wrap(),
-        );
+            );
+        }
     });
     ui.add_space(theme::space::LG);
 }

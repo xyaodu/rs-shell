@@ -15,7 +15,7 @@ use crate::theme;
 use crate::widgets::{self, Btn};
 use crossbeam_channel::{Sender as ToolSender, TryRecvError as CrossTryRecvError};
 use eframe::egui::{
-    self, Align, Align2, Color32, FontId, Layout, Margin, Pos2, Rect, Rounding, Sense,
+    self, Align, Align2, Color32, FontId, Layout, Margin, Pos2, Rect, Rounding, Sense, Shape,
     Stroke, Ui, Vec2,
 };
 use rs_shell_core::agent::{
@@ -1297,6 +1297,7 @@ struct SettingsDraft {
     extra_prompt: String,
     exit_code_sentinel: bool,
     allow_knowledge_search: bool,
+    clear_context_on_target_change: bool,
     /// Unsaved connector edits; applied only when the settings are saved.
     connectors: Vec<config::Connector>,
 }
@@ -1335,6 +1336,7 @@ impl SettingsDraft {
             extra_prompt: cfg.agent.extra_prompt.clone(),
             exit_code_sentinel: cfg.agent.exit_code_sentinel,
             allow_knowledge_search: cfg.agent.allow_knowledge_search,
+            clear_context_on_target_change: cfg.agent.clear_context_on_target_change,
             connectors: cfg.agent.connectors.clone(),
         }
     }
@@ -1426,6 +1428,24 @@ fn models_result_is_stale(
 /// be re-initialised. JSON snapshots avoid adding `PartialEq` to config types;
 /// UI-only fields (language/theme/fonts/layout/backgrounds) are deliberately
 /// absent so a pure appearance save does not restart a running agent.
+/// Whether removing a selected target terminal (manual deselect / switch /
+/// tab close) should isolate the model context. Only when the user-facing
+/// switch is on, a previously selected target was actually removed, and
+/// there is conversation context worth isolating. With the switch off the
+/// context is retained across target changes; target selection and
+/// per-command approval stay enforced in Rust either way.
+fn should_isolate_context_on_target_removed(
+    clear_context_enabled: bool,
+    removed_selected_target: bool,
+    had_selected_targets: bool,
+    has_conversation_items: bool,
+) -> bool {
+    clear_context_enabled
+        && removed_selected_target
+        && had_selected_targets
+        && has_conversation_items
+}
+
 fn worker_settings_changed(
     old_ai: &AiSettings,
     new_ai: &AiSettings,
@@ -1434,8 +1454,15 @@ fn worker_settings_changed(
     old_api_key: &str,
     new_api_key: &str,
 ) -> bool {
+    // `clear_context_on_target_change` is a UI policy read at target-change
+    // time; toggling it must not restart the worker (that would itself drop
+    // the in-memory context the user may be trying to keep).
+    let mut old_agent = old_agent.clone();
+    let mut new_agent = new_agent.clone();
+    old_agent.clear_context_on_target_change = true;
+    new_agent.clear_context_on_target_change = true;
     serde_json::to_string(old_ai).ok() != serde_json::to_string(new_ai).ok()
-        || serde_json::to_string(old_agent).ok() != serde_json::to_string(new_agent).ok()
+        || serde_json::to_string(&old_agent).ok() != serde_json::to_string(&new_agent).ok()
         || old_api_key != new_api_key
 }
 
@@ -3554,8 +3581,30 @@ impl App {
                 changed = true;
             }
         }
-        if !active_removed.is_empty() && self.agent.is_some() && !self.ai.items.is_empty() {
+        if !active_removed.is_empty() && !self.ai.items.is_empty() {
             let old_desc = active_removed.join("、");
+            if !should_isolate_context_on_target_removed(
+                self.cfg.agent.clear_context_on_target_change,
+                true,
+                true,
+                true,
+            ) {
+                // Switch off: keep the model context across the close. Warn
+                // in-band so the retained server state is visible, and let
+                // the next prompt carry a current-target reminder.
+                let notice = if ui_en() {
+                    format!(
+                        "──────── Target server closed · context retained ────────\nClosed target: {old_desc}\nContext clearing on target change is off in Settings, so the conversation context is kept; it may still mention the closed server. Verify the current target terminal before acting."
+                    )
+                } else {
+                    format!(
+                        "──────── 目标服务器已关闭 · 已保留旧上下文 ────────\n已关闭目标：{old_desc}\n设置中已关闭「取消选中或关闭目标终端时清理 Agent 上下文」，对话上下文将保留，其中可能仍包含已关闭服务器的信息；操作前请核对当前目标终端。"
+                    )
+                };
+                self.ai.push_notice(notice);
+                self.sync_active_session_items();
+                changed = true;
+            } else if self.agent.is_some() {
             let notice = if ui_en() {
                 format!(
                     "──────── Target server closed · context isolated ────────\nClosed target: {old_desc}\nThe model context has been reset so switching to another server will not reuse this server's state."
@@ -3577,6 +3626,7 @@ impl App {
                 session.context_start = session.items.len();
             }
             changed = true;
+            }
         }
         if changed {
             self.save_sessions();
@@ -6112,7 +6162,7 @@ impl App {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&topbar_crumb)
-                                        .size(10.8)
+                                        .size(11.0)
                                         .color(theme::muted()),
                                 )
                                 .truncate(),
@@ -6143,14 +6193,14 @@ impl App {
                                             ui.add_space(3.0);
                                             ui.label(
                                                 RichText::new(i18n::tr("搜索或跳转"))
-                                                    .size(10.5)
+                                                    .size(10.0)
                                                     .color(theme::muted()),
                                             );
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
                                                     let label = "Ctrl K";
-                                                    let font = theme::mono_font(11.5);
+                                                    let font = theme::mono_font(11.0);
                                                     let text_width = ui.fonts(|fonts| {
                                                         fonts
                                                             .layout_no_wrap(
@@ -6246,7 +6296,7 @@ impl App {
                                 let total = self.cfg.profiles.len();
                                 ui.label(
                                     RichText::new(if ui_en() { format!("{connected} online · {total} total") } else { format!("{connected} 台在线 · 共 {total} 台") })
-                                        .size(9.6)
+                                        .size(10.0)
                                         .color(theme::muted()),
                                 );
                                 let _ = widgets::dot(
@@ -6672,7 +6722,7 @@ impl App {
                                         ui.set_max_width(360.0);
                                         ui.label(
                                             RichText::new(i18n::tr("选择已配置的连接"))
-                                                .size(10.5)
+                                                .size(10.0)
                                                 .color(theme::muted()),
                                         );
                                         ui.add_space(2.0);
@@ -6727,7 +6777,7 @@ impl App {
                             if active_sftp_only {
                                 ui.label(
                                     RichText::new("仅 SFTP")
-                                        .font(theme::mono_font(9.8))
+                                        .font(theme::mono_font(10.0))
                                         .color(theme::muted()),
                                 );
                             } else if self.split_view {
@@ -6741,7 +6791,7 @@ impl App {
                                 ui.add_space(5.0);
                                 ui.label(
                                     RichText::new(if ui_en() { format!("Multi-terminal · {count}") } else { format!("多终端 · {count} 个") })
-                                        .size(10.2)
+                                        .size(10.0)
                                         .color(theme::muted()),
                                 );
                             } else if self.split_terminal_count() >= 2 {
@@ -7011,7 +7061,7 @@ impl App {
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new(if ui_en() { format!("{total} hosts · {online} online") } else { format!("{total} 台主机 · {online} 台在线") })
-                                        .size(10.8)
+                                        .size(11.0)
                                         .color(theme::muted()),
                                 );
                             });
@@ -7205,7 +7255,7 @@ impl App {
                                             RichText::new(i18n::tr(
                                                 "点击箭头展开 / 收起子文件夹",
                                             ))
-                                            .size(9.8)
+                                            .size(10.0)
                                             .color(theme::faint()),
                                         );
                                     });
@@ -7234,7 +7284,7 @@ impl App {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(&path_label)
-                                                .size(10.2)
+                                                .size(10.0)
                                                 .color(theme::faint()),
                                         )
                                         .truncate(),
@@ -7289,7 +7339,7 @@ impl App {
                                         };
                                         ui.label(
                                             RichText::new(count_label)
-                                                .size(10.5)
+                                                .size(10.0)
                                                 .color(theme::muted()),
                                         );
                                         ui.with_layout(
@@ -7443,13 +7493,13 @@ impl App {
                                                     ui.add_space(14.0);
                                                     ui.label(
                                                         RichText::new(empty_title)
-                                                            .font(theme::heading_font(17.0))
+                                                            .font(theme::heading_font(16.0))
                                                             .color(theme::text()),
                                                     );
                                                     ui.add_space(5.0);
                                                     ui.label(
                                                         RichText::new(empty_desc)
-                                                            .size(11.2)
+                                                            .size(11.0)
                                                             .color(theme::muted()),
                                                     );
                                                     ui.add_space(16.0);
@@ -7650,7 +7700,7 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(title).size(10.5).color(theme::text_dim()));
+                    ui.label(RichText::new(title).size(10.0).color(theme::text_dim()));
                     let response = {
                         let name: &mut String = match &mut edit {
                             ManagerInlineEdit::NewFolder { name, .. }
@@ -7661,10 +7711,10 @@ impl App {
                             egui::TextEdit::singleline(name)
                                 .hint_text(
                                     RichText::new(hint)
-                                        .size(10.5)
+                                        .size(10.0)
                                         .color(theme::faint()),
                                 )
-                                .font(theme::body_font(11.5))
+                                .font(theme::body_font(11.0))
                                 .desired_width(input_width)
                                 .margin(Margin::symmetric(6.0, 4.0)),
                         )
@@ -7695,7 +7745,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("上级文件夹")
-                                .size(10.5)
+                                .size(10.0)
                                 .color(theme::text_dim()),
                         );
                         let selected_text = if parent.trim().is_empty() {
@@ -7964,7 +8014,7 @@ impl App {
                                 ui.vertical_centered(|ui| {
                                     ui.label(
                                         RichText::new("还没有 SSH 连接")
-                                            .font(theme::heading_font(17.0))
+                                            .font(theme::heading_font(16.0))
                                             .color(theme::text()),
                                     );
                                     ui.add_space(5.0);
@@ -7972,7 +8022,7 @@ impl App {
                                         RichText::new(
                                             "先在连接列表新建一个 SSH 连接，再为它添加隧道规则。",
                                         )
-                                        .size(11.5)
+                                        .size(11.0)
                                         .color(theme::muted()),
                                     );
                                     ui.add_space(10.0);
@@ -8032,7 +8082,7 @@ impl App {
                                     if let Some(selected) = &profile {
                                         ui.label(
                                             RichText::new(selected.endpoint())
-                                                .size(10.5)
+                                                .size(10.0)
                                                 .color(theme::faint()),
                                         );
                                     }
@@ -8044,7 +8094,7 @@ impl App {
                                                     RichText::new(if ui_en() { format!("● Connected · {title}") } else { format!(
                                                         "● 已连接 · {title}"
                                                     ) })
-                                                    .size(10.8)
+                                                    .size(11.0)
                                                     .color(theme::ok()),
                                                 );
                                             } else {
@@ -8052,7 +8102,7 @@ impl App {
                                                     RichText::new(
                                                         "○ 未连接 · 请先连接该 SSH 主机",
                                                     )
-                                                    .size(10.8)
+                                                    .size(11.0)
                                                     .color(theme::warn()),
                                                 );
                                             }
@@ -8178,7 +8228,7 @@ impl App {
                                         ui.add_space(4.0);
                                         ui.label(
                                             RichText::new(error)
-                                                .size(10.8)
+                                                .size(11.0)
                                                 .color(theme::danger()),
                                         );
                                     }
@@ -8227,7 +8277,7 @@ impl App {
                                     ui.vertical_centered(|ui| {
                                         ui.label(
                                             RichText::new("还没有隧道规则")
-                                                .font(theme::heading_font(17.0))
+                                                .font(theme::heading_font(16.0))
                                                 .color(theme::text()),
                                         );
                                         ui.add_space(5.0);
@@ -8235,7 +8285,7 @@ impl App {
                                             RichText::new(
                                                 "本地转发 (-L) 把本机端口送到远端目标；远程转发 (-R) 把远端端口接回本机；动态代理 (-D) 提供 SOCKS5。",
                                             )
-                                            .size(11.5)
+                                            .size(11.0)
                                             .color(theme::muted()),
                                         );
                                         ui.add_space(10.0);
@@ -8279,7 +8329,7 @@ impl App {
                                             ui.horizontal(|ui| {
                                                 ui.label(
                                                     RichText::new(rule.display_name())
-                                                        .font(theme::heading_font(15.0))
+                                                        .font(theme::heading_font(14.0))
                                                         .color(theme::text()),
                                                 );
                                                 ui.label(
@@ -8302,7 +8352,7 @@ impl App {
                                             ui.add_space(3.0);
                                             ui.label(
                                                 RichText::new(tunnel_route_summary(rule))
-                                                    .size(11.2)
+                                                    .size(11.0)
                                                     .color(theme::text_dim()),
                                             );
                                             ui.add_space(2.0);
@@ -8311,13 +8361,13 @@ impl App {
                                                     RichText::new(format!(
                                                         "● {state_label}"
                                                     ))
-                                                    .size(10.5)
+                                                    .size(10.0)
                                                     .color(state_color),
                                                 );
                                                 if state != TunnelRunState::Stopped {
                                                     ui.label(
                                                         RichText::new(message)
-                                                            .size(10.5)
+                                                            .size(10.0)
                                                             .color(theme::muted()),
                                                     );
                                                 }
@@ -8796,7 +8846,7 @@ impl App {
                     let mut collapse_all = false;
                     ui.add_space(5.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("新建位置").size(9.8).color(theme::faint()));
+                        ui.label(RichText::new("新建位置").size(10.0).color(theme::faint()));
                         if !folder_before.is_empty() {
                             if widgets::small_button(ui, i18n::tr("↑ 上级"), Btn::Ghost).clicked() {
                                 folder_change = Some(folder_parent(&folder_before).to_string());
@@ -8810,7 +8860,7 @@ impl App {
                         } else {
                             format!("/ {}", folder_before.replace('/', " / "))
                         };
-                        ui.label(RichText::new(shown).size(10.2).color(theme::text_dim()));
+                        ui.label(RichText::new(shown).size(10.0).color(theme::text_dim()));
                         ui.add_space(8.0);
                         let has_folders = !all_folders_now.is_empty();
                         if ui
@@ -8885,7 +8935,7 @@ impl App {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(title)
-                                            .size(10.2)
+                                            .size(10.0)
                                             .color(theme::text_dim()),
                                     );
                                     let response = {
@@ -8898,10 +8948,10 @@ impl App {
                                             egui::TextEdit::singleline(name)
                                                 .hint_text(
                                                     RichText::new(hint)
-                                                        .size(10.5)
+                                                        .size(10.0)
                                                         .color(theme::faint()),
                                                 )
-                                                .font(theme::body_font(11.5))
+                                                .font(theme::body_font(11.0))
                                                 .desired_width(input_width)
                                                 .margin(Margin::symmetric(6.0, 4.0)),
                                         )
@@ -9216,7 +9266,7 @@ impl App {
                                         } else {
                                             "换一个关键词，或清空搜索框"
                                         })
-                                        .size(10.2)
+                                        .size(10.0)
                                         .color(theme::faint()),
                                     );
                                 });
@@ -9251,7 +9301,7 @@ impl App {
                                 Pos2::new(root_rect.left() + 10.0, root_rect.center().y),
                                 Align2::LEFT_CENTER,
                                 i18n::tr("↥ 拖到此处 → 根目录"),
-                                FontId::proportional(10.2),
+                                FontId::proportional(10.0),
                                 if root_hover {
                                     theme::accent_text()
                                 } else {
@@ -9561,7 +9611,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("连接管理")
-                            .font(theme::heading_font(12.5))
+                            .font(theme::heading_font(12.0))
                             .color(theme::text()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -9573,10 +9623,10 @@ impl App {
                         }
                         let profiles = self.cfg.profiles.clone();
                         ui.add_enabled_ui(!profiles.is_empty(), |ui| {
-                            ui.menu_button(RichText::new("仅 SFTP").size(10.5), |ui| {
+                            ui.menu_button(RichText::new("仅 SFTP").size(10.0), |ui| {
                                 ui.label(
                                     RichText::new("SFTP 文件会话 · 只打开服务器文件系统")
-                                        .size(10.5)
+                                        .size(10.0)
                                         .color(theme::faint()),
                                 );
                                 ui.separator();
@@ -9691,7 +9741,7 @@ impl App {
                                             } else {
                                                 "换一个关键词，或按 Esc 清空搜索"
                                             })
-                                            .size(10.2)
+                                            .size(10.0)
                                             .color(theme::faint()),
                                         );
                                     });
@@ -9928,7 +9978,7 @@ impl App {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(display)
-                                                .size(11.5)
+                                                .size(11.0)
                                                 .color(theme::text_soft()),
                                         )
                                         .truncate(),
@@ -9947,7 +9997,7 @@ impl App {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(endpoint.clone())
-                                                .font(theme::mono_font(9.3))
+                                                .font(theme::mono_font(9.0))
                                                 .color(theme::faint()),
                                         )
                                         .truncate(),
@@ -9956,7 +10006,7 @@ impl App {
                                 }
                                 if !kind_note.is_empty() {
                                     ui.label(
-                                        RichText::new(kind_note).size(9.6).color(theme::faint()),
+                                        RichText::new(kind_note).size(10.0).color(theme::faint()),
                                     );
                                 }
                                 ui.add_space(7.0);
@@ -10117,13 +10167,13 @@ impl App {
                                                 let _ = widgets::dot(ui, theme::ok(), 2.1);
                                                 ui.label(
                                                     RichText::new("下行")
-                                                        .size(9.8)
+                                                        .size(10.0)
                                                         .color(theme::ok()),
                                                 );
                                                 let _ = widgets::dot(ui, theme::warn(), 2.1);
                                                 ui.label(
                                                     RichText::new("上行")
-                                                        .size(9.8)
+                                                        .size(10.0)
                                                         .color(theme::warn()),
                                                 );
                                             }
@@ -10181,7 +10231,7 @@ impl App {
                                                 .map(format_rate)
                                                 .unwrap_or_else(|| "—".into())
                                         ))
-                                        .font(theme::mono_font(10.1))
+                                        .font(theme::mono_font(10.0))
                                         .color(theme::ok()),
                                     );
                                     ui.add_space(4.0);
@@ -10195,7 +10245,7 @@ impl App {
                                                 .map(format_rate)
                                                 .unwrap_or_else(|| "—".into())
                                         ))
-                                        .font(theme::mono_font(10.1))
+                                        .font(theme::mono_font(10.0))
                                         .color(theme::warn()),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -10207,7 +10257,7 @@ impl App {
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(iface)
-                                                        .font(theme::mono_font(9.2))
+                                                        .font(theme::mono_font(9.0))
                                                         .color(theme::faint()),
                                                 )
                                                 .truncate(),
@@ -10234,7 +10284,7 @@ impl App {
                                             .map(|snapshot| format_bytes(snapshot.net_tx_total))
                                             .unwrap_or_else(|| "—".into())
                                     ) })
-                                    .size(9.2)
+                                    .size(9.0)
                                     .color(theme::faint()),
                                 );
                                 if let Some(latency) = snapshot
@@ -10258,7 +10308,7 @@ impl App {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.label(
                                             RichText::new("可用 / 大小")
-                                                .size(9.4)
+                                                .size(9.0)
                                                 .color(theme::faint()),
                                         );
                                     });
@@ -10275,7 +10325,7 @@ impl App {
                                                     "另有 {} 个挂载点，打开系统信息查看",
                                                     snapshot.disks.len() - 6
                                                 ) })
-                                                .size(9.2)
+                                                .size(9.0)
                                                 .color(theme::faint()),
                                             );
                                         }
@@ -10283,14 +10333,14 @@ impl App {
                                     Some(_) => {
                                         ui.label(
                                             RichText::new("等待磁盘信息…")
-                                                .size(9.6)
+                                                .size(10.0)
                                                 .color(theme::faint()),
                                         );
                                     }
                                     None => {
                                         ui.label(
                                             RichText::new("连接后显示磁盘使用情况")
-                                                .size(9.6)
+                                                .size(10.0)
                                                 .color(theme::faint()),
                                         );
                                     }
@@ -10496,7 +10546,7 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("工作区")
-                                    .font(theme::heading_font(19.0))
+                                    .font(theme::heading_font(18.0))
                                     .color(theme::text()),
                             );
                             ui.add_space(4.0);
@@ -10529,7 +10579,7 @@ impl App {
                         ui.add_space(3.0);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("任务排序").size(8.7).color(theme::faint()),
+                                RichText::new("任务排序").size(9.0).color(theme::faint()),
                             );
                             let toggle_label = if self.session_sort_desc {
                                 i18n::tr("最近更新 ↓")
@@ -10591,13 +10641,13 @@ impl App {
                                     ui.set_width(ui.available_width());
                                     ui.label(
                                         RichText::new("新建任务")
-                                            .font(theme::heading_font(11.2))
+                                            .font(theme::heading_font(11.0))
                                             .color(theme::text()),
                                     );
                                     ui.add_space(3.0);
                                     ui.label(
                                         RichText::new("任务名称（可选）")
-                                            .size(9.3)
+                                            .size(9.0)
                                             .color(theme::faint()),
                                     );
                                     widgets::text_input(
@@ -10610,7 +10660,7 @@ impl App {
                                     );
                                     ui.add_space(4.0);
                                     ui.label(
-                                        RichText::new("工作目录").size(9.3).color(theme::faint()),
+                                        RichText::new("工作目录").size(9.0).color(theme::faint()),
                                     );
                                     widgets::text_input(
                                         ui,
@@ -10638,7 +10688,7 @@ impl App {
                                         RichText::new(
                                             "此目录是 Agent 的工作区；产出文件也保存在这里。",
                                         )
-                                        .size(8.7)
+                                        .size(9.0)
                                         .color(theme::faint()),
                                     );
                                     ui.add_space(4.0);
@@ -10672,7 +10722,7 @@ impl App {
                                     });
                                     if let Some(error) = &self.new_task_error {
                                         ui.label(
-                                            RichText::new(error).size(9.5).color(theme::danger()),
+                                            RichText::new(error).size(9.0).color(theme::danger()),
                                         );
                                     }
                                 });
@@ -10697,7 +10747,7 @@ impl App {
                                             RichText::new(
                                                 "点击上方「＋ 新建任务」，为任务选择一个本机目录。",
                                             )
-                                            .size(9.5)
+                                            .size(9.0)
                                             .color(theme::faint()),
                                         )
                                         .wrap(),
@@ -10773,7 +10823,7 @@ impl App {
                                             RichText::new(if ui_en() { format!("No active tasks · {archived_count} archived") } else { format!(
                                                 "没有进行中的任务 · {archived_count} 个已归档",
                                             ) })
-                                            .size(10.5)
+                                            .size(10.0)
                                             .color(theme::text_soft()),
                                         );
                                         ui.add_space(3.0);
@@ -10785,7 +10835,7 @@ impl App {
                                     } else {
                                         ui.label(
                                             RichText::new("没有匹配的任务或目录")
-                                                .size(10.5)
+                                                .size(10.0)
                                                 .color(theme::text_soft()),
                                         );
                                         ui.add_space(3.0);
@@ -10907,7 +10957,7 @@ impl App {
                                         ),
                                         Align2::LEFT_CENTER,
                                         ellipsize_chars(&folder, 20),
-                                        FontId::proportional(11.4),
+                                        FontId::proportional(11.0),
                                         if hovered {
                                             theme::text()
                                         } else {
@@ -10926,7 +10976,7 @@ impl App {
                                         ),
                                         Align2::LEFT_CENTER,
                                         ellipsize_chars(&display_path, 26),
-                                        FontId::proportional(8.3),
+                                        FontId::proportional(9.0),
                                         theme::faint(),
                                     );
                                     let count_text = format!("{}", indices.len());
@@ -10939,7 +10989,7 @@ impl App {
                                         fonts
                                             .layout_no_wrap(
                                                 pill_label.clone(),
-                                                FontId::proportional(8.2),
+                                                FontId::proportional(9.0),
                                                 theme::muted(),
                                             )
                                             .size()
@@ -10961,7 +11011,7 @@ impl App {
                                         pill_rect.center(),
                                         Align2::CENTER_CENTER,
                                         pill_label,
-                                        FontId::proportional(8.2),
+                                        FontId::proportional(9.0),
                                         theme::muted(),
                                     );
                                     widgets::paint_triangle(
@@ -11093,9 +11143,9 @@ impl App {
                                                 Align2::LEFT_CENTER,
                                                 ellipsize_chars(&session_display_title(&session.title), 21),
                                                                 if selected {
-                                                    theme::heading_font(10.7)
+                                                    theme::heading_font(11.0)
                                                 } else {
-                                                    FontId::proportional(10.7)
+                                                    FontId::proportional(11.0)
                                                 },
                                                 if selected {
                                                     theme::text()
@@ -11110,7 +11160,7 @@ impl App {
                                                 ),
                                                 Align2::RIGHT_CENTER,
                                                 format_artifact_age(session.updated_at),
-                                                FontId::proportional(8.3),
+                                                FontId::proportional(9.0),
                                                 theme::faint(),
                                             );
                                             ui.painter().text(
@@ -11138,7 +11188,7 @@ impl App {
                                                         if ui_en() { format!("{} records", session.items.len()) } else { format!("{} 条记录", session.items.len()) }
                                                     }
                                                 },
-                                                FontId::proportional(8.5),
+                                                FontId::proportional(9.0),
                                                 if selected {
                                                     theme::accent_text()
                                                 } else {
@@ -11178,7 +11228,7 @@ impl App {
                             });
                         ui.label(
                             RichText::new("点击目录折叠 / 展开 · 点 + 在该目录新建任务")
-                                .size(8.3)
+                                .size(9.0)
                                 .color(theme::faint()),
                         );
                     });
@@ -11292,7 +11342,7 @@ impl App {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(format!("当前对话 · {conversation_title}"))
-                                    .size(9.8)
+                                    .size(10.0)
                                     .color(theme::muted()),
                             )
                             .truncate(),
@@ -11301,7 +11351,7 @@ impl App {
                         ui.add(
                             egui::Label::new(
                                 RichText::new("Agent 生成的部署文档 / 操作手册")
-                                    .size(9.8)
+                                    .size(10.0)
                                     .color(theme::faint()),
                             )
                             .truncate(),
@@ -11309,25 +11359,10 @@ impl App {
                         ui.add_space(7.0);
 
                         if self.artifacts.is_empty() {
-                            ui.add_space(10.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new("当前对话还没有产出文件")
-                                        .size(11.5)
-                                        .color(theme::text_dim()),
-                                )
-                                .wrap(),
-                            );
-                            ui.add_space(4.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(
-                                        "让 Agent 先产出部署文档（例如「部署 nginx」）。文档会显示在这里，作为后续终端操作的依据。",
-                                    )
-                                    .size(10.2)
-                                    .color(theme::faint()),
-                                )
-                                .wrap(),
+                            crate::ui::components::empty_state(
+                                ui,
+                                "当前对话还没有产出文件",
+                                "让 Agent 先产出部署文档（例如「部署 nginx」）。文档会显示在这里，作为后续终端操作的依据。",
                             );
                             return;
                         }
@@ -11369,7 +11404,7 @@ impl App {
                                         Pos2::new(rect.left() + 6.0, rect.center().y),
                                         Align2::LEFT_CENTER,
                                         &artifact.name,
-                                        FontId::proportional(10.8),
+                                        FontId::proportional(11.0),
                                         if selected {
                                             theme::text()
                                         } else {
@@ -11380,7 +11415,7 @@ impl App {
                                         Pos2::new(rect.right() - 6.0, rect.center().y),
                                         Align2::RIGHT_CENTER,
                                         format_artifact_age(artifact.modified),
-                                        FontId::proportional(9.4),
+                                        FontId::proportional(9.0),
                                         theme::faint(),
                                     );
                                     response.widget_info(|| {
@@ -11429,7 +11464,7 @@ impl App {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&artifact.name)
-                                        .size(11.5)
+                                        .size(11.0)
                                         .color(theme::text()),
                                 )
                                 .truncate(),
@@ -11447,7 +11482,7 @@ impl App {
                                 artifact.content.lines().count(),
                                 artifact.content.chars().count()
                             ) })
-                            .size(9.5)
+                            .size(9.0)
                             .color(theme::faint()),
                         );
                         ui.add_space(4.0);
@@ -11475,7 +11510,7 @@ impl App {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(&artifact.content)
-                                                .font(theme::mono_font(10.2))
+                                                .font(theme::mono_font(10.0))
                                                 .color(theme::text_dim()),
                                         )
                                         .wrap(),
@@ -11826,8 +11861,15 @@ impl App {
                             .iter()
                             .any(|old| old.tab_id == new.tab_id && old.endpoint == new.endpoint)
                     });
-                    let switched_away =
-                        removed_old && !old_targets.is_empty() && !self.ai.items.is_empty();
+                    let switched_away = removed_old
+                        && !old_targets.is_empty()
+                        && !self.ai.items.is_empty();
+                    let isolate_context = should_isolate_context_on_target_removed(
+                        self.cfg.agent.clear_context_on_target_change,
+                        removed_old,
+                        !old_targets.is_empty(),
+                        !self.ai.items.is_empty(),
+                    );
                     let old_desc = old_targets
                         .iter()
                         .map(|t| format!("{} · {} ({})", t.term_id, t.title, t.endpoint))
@@ -11839,7 +11881,23 @@ impl App {
                         .collect::<Vec<_>>()
                         .join("、");
                     self.sessions[index].terminal_targets = new_targets;
-                    if switched_away {
+                    if switched_away && !isolate_context {
+                        // Switch off: retain the model context across the
+                        // deselect/switch, with an in-band warning.
+                        let notice = if ui_en() {
+                            format!(
+                                "──────── Target server changed · context retained ────────\nPrevious: {old_desc}\nCurrent: {}\nContext clearing on target change is off in Settings, so the conversation context is kept; it may still mention the previous server. Verify the current target terminal before acting.",
+                                if new_desc.is_empty() { "(none)" } else { &new_desc }
+                            )
+                        } else {
+                            format!(
+                                "──────── 目标服务器已变更 · 已保留旧上下文 ────────\n原目标：{old_desc}\n新目标：{}\n设置中已关闭「取消选中或关闭目标终端时清理 Agent 上下文」，对话上下文将保留，其中可能仍包含上一台服务器的信息；操作前请核对当前目标终端。",
+                                if new_desc.is_empty() { "（无）" } else { &new_desc }
+                            )
+                        };
+                        self.ai.push_notice(notice);
+                        self.sync_active_session_items();
+                    } else if isolate_context {
                         // Switching away from an earlier server must isolate the
                         // LLM context so commands/outputs from server A never
                         // pollute actions on server B. Keep the visible history
@@ -12211,15 +12269,35 @@ impl App {
                 );
             }
         }
-        if !current_targets.is_empty() && self.active_session_context_start() > 0 && self.ai.items.iter().rev().take(3).any(|item| matches!(item, AgentItem::Notice(t) if t.contains("目标服务器已切换") || t.contains("Target server switched"))) {
+        // After a target switch, remind the model which terminals are
+        // current. With context isolation on, earlier server state is gone
+        // and must not be reused; with it off (retained context), the old
+        // state is still present, so require explicit terminal_id checks.
+        let recent_notice = |needle_zh: &str, needle_en: &str| {
+            self.ai.items.iter().rev().take(3).any(|item| {
+                matches!(item, AgentItem::Notice(t) if t.contains(needle_zh) || t.contains(needle_en))
+            })
+        };
+        let context_retained = recent_notice("已保留旧上下文", "context retained");
+        if !current_targets.is_empty()
+            && (context_retained
+                || (self.active_session_context_start() > 0
+                    && recent_notice("目标服务器已切换", "Target server switched")))
+        {
             let target_summary = current_targets
                 .iter()
                 .map(|t| format!("{} · {} ({})", t.term_id, t.title, t.endpoint))
                 .collect::<Vec<_>>()
                 .join("、");
-            effective_prompt = format!(
-                "【当前目标终端】{target_summary}\n请仅针对以上当前目标终端执行分析与操作，不要沿用切换前其他服务器的信息。\n\n{effective_prompt}"
-            );
+            effective_prompt = if context_retained {
+                format!(
+                    "【当前目标终端】{target_summary}\n上下文中可能包含其他终端/服务器的信息。分析与操作只能针对以上当前目标终端，每次工具调用前核对 terminal_id，不要把其他服务器的状态当作当前目标的状态。\n\n{effective_prompt}"
+                )
+            } else {
+                format!(
+                    "【当前目标终端】{target_summary}\n请仅针对以上当前目标终端执行分析与操作，不要沿用切换前其他服务器的信息。\n\n{effective_prompt}"
+                )
+            };
         }
         match agent.prompt(&effective_prompt) {
             Ok(()) => {
@@ -12355,7 +12433,7 @@ impl App {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(endpoint)
-                                                .font(theme::mono_font(9.4))
+                                                .font(theme::mono_font(9.0))
                                                 .color(theme::muted()),
                                         )
                                         .truncate(),
@@ -12368,7 +12446,7 @@ impl App {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(cwd)
-                                                .font(theme::mono_font(9.4))
+                                                .font(theme::mono_font(9.0))
                                                 .color(theme::muted()),
                                         )
                                         .truncate(),
@@ -12661,7 +12739,7 @@ impl App {
                                     "{} · {} 行 · {} 字符",
                                     popup.title, popup.lines, popup.chars
                                 ) })
-                                .size(10.4)
+                                .size(10.0)
                                 .color(theme::text_dim()),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -12679,7 +12757,7 @@ impl App {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(popup.preview())
-                                    .font(theme::mono_font(9.8))
+                                    .font(theme::mono_font(10.0))
                                     .color(theme::muted()),
                             )
                             .truncate(),
@@ -12696,7 +12774,7 @@ impl App {
                             }
                             ui.label(
                                 RichText::new("添加到 Agent 引用")
-                                    .size(9.6)
+                                    .size(10.0)
                                     .color(theme::faint()),
                             );
                         });
@@ -12888,7 +12966,7 @@ impl App {
                     ui.add_space(12.0);
                     ui.label(
                         RichText::new("rs-shell")
-                            .font(theme::heading_font(29.0))
+                            .font(theme::heading_font(28.0))
                             .color(theme::text()),
                     );
                     ui.label(
@@ -12993,7 +13071,7 @@ impl App {
                         } else {
                             format!("rs-shell {} · 本地模式", app_version())
                         })
-                            .size(10.5)
+                            .size(10.0)
                             .color(theme::muted()),
                     );
                     status_separator(ui);
@@ -13028,10 +13106,10 @@ impl App {
                                 *downloaded as f64 / 1_048_576.0
                             ),
                         };
-                        ui.label(RichText::new(label).size(10.5).color(theme::accent_text()));
+                        ui.label(RichText::new(label).size(10.0).color(theme::accent_text()));
                         status_separator(ui);
                     }
-                    ui.label(RichText::new(context).size(10.5).color(theme::muted()));
+                    ui.label(RichText::new(context).size(10.0).color(theme::muted()));
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.scope(|ui| {
@@ -13079,7 +13157,7 @@ impl App {
                             .add(
                                 egui::Label::new(
                                     RichText::new(format!("{:.0}%", zoom * 100.0))
-                                        .font(theme::mono_font(9.8))
+                                        .font(theme::mono_font(10.0))
                                         .color(theme::muted()),
                                 )
                                 .sense(egui::Sense::click()),
@@ -13130,7 +13208,7 @@ impl App {
                             let (cols, rows) = tab.buffer.size();
                             ui.label(
                                 RichText::new(format!("{cols}×{rows}"))
-                                    .font(theme::mono_font(10.5))
+                                    .font(theme::mono_font(10.0))
                                     .color(theme::text_dim()),
                             );
                             status_separator(ui);
@@ -13262,7 +13340,7 @@ impl App {
                     };
                     ui.add(
                         egui::Label::new(
-                            RichText::new(&target_line).size(11.5).color(theme::muted()),
+                            RichText::new(&target_line).size(11.0).color(theme::muted()),
                         )
                         .truncate(),
                     )
@@ -13287,7 +13365,7 @@ impl App {
                             ),
                         ] {
                             if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
-                                ui.label(RichText::new(label).size(10.5).color(color));
+                                ui.label(RichText::new(label).size(10.0).color(color));
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(value).size(12.0).color(theme::text()),
@@ -13300,7 +13378,7 @@ impl App {
                                     RichText::new(if ui_en() { format!("{}: the Agent provided no explanation; approve with caution", i18n::tr(label)) } else { format!(
                                         "{label}：Agent 未提供说明，请谨慎批准"
                                     ) })
-                                    .size(10.5)
+                                    .size(10.0)
                                     .color(theme::warn()),
                                 );
                                 ui.add_space(6.0);
@@ -13340,7 +13418,7 @@ impl App {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&command)
-                                        .font(theme::mono_font(12.2))
+                                        .font(theme::mono_font(12.0))
                                         .color(theme::text()),
                                 )
                                 .wrap(),
@@ -13362,7 +13440,7 @@ impl App {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(preview)
-                                                .font(theme::mono_font(11.2))
+                                                .font(theme::mono_font(11.0))
                                                 .color(theme::text_dim()),
                                         )
                                         .wrap(),
@@ -13374,7 +13452,7 @@ impl App {
                                             } else {
                                                 "…预览已截断，审批后将写入完整内容"
                                             })
-                                            .size(9.5)
+                                            .size(9.0)
                                             .color(theme::faint()),
                                         );
                                     }
@@ -13391,19 +13469,52 @@ impl App {
                             (theme::danger(), if ui_en() { format!("Risk: High ({})", i18n::tr(reason)) } else { format!("风险：高危（{reason}）") })
                         }
                     };
-                    let risk_icon = if matches!(risk, safety::Risk::Safe) {
-                        "●"
-                    } else {
-                        "▲"
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{risk_icon} {risk_text}"))
-                                .size(11.0)
-                                .color(risk_color),
-                        )
-                        .wrap(),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                        if matches!(risk, safety::Risk::Safe) {
+                            ui.painter()
+                                .circle_filled(icon_rect.center(), 4.0, risk_color);
+                            widgets::paint_icon_line(
+                                ui.painter(),
+                                &[
+                                    icon_rect.center() + Vec2::new(-2.0, 0.0),
+                                    icon_rect.center() + Vec2::new(-0.6, 1.5),
+                                    icon_rect.center() + Vec2::new(2.2, -1.6),
+                                ],
+                                Stroke::new(widgets::icon_stroke(13.0), theme::on_accent()),
+                            );
+                        } else {
+                            // Warning triangle with exclamation, drawn not typed.
+                            let c = icon_rect.center();
+                            let tri = vec![
+                                Pos2::new(c.x, c.y - 5.4),
+                                Pos2::new(c.x + 5.6, c.y + 4.4),
+                                Pos2::new(c.x - 5.6, c.y + 4.4),
+                            ];
+                            ui.painter().add(Shape::convex_polygon(
+                                tri,
+                                theme::alpha(risk_color, 36),
+                                Stroke::new(widgets::icon_stroke(13.0), risk_color),
+                            ));
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(c.x, c.y - 1.6),
+                                    Pos2::new(c.x, c.y + 1.4),
+                                ],
+                                Stroke::new(widgets::icon_stroke(13.0), risk_color),
+                            );
+                            ui.painter()
+                                .circle_filled(Pos2::new(c.x, c.y + 3.0), 0.85, risk_color);
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(risk_text).size(11.0).color(risk_color),
+                            )
+                            .wrap(),
+                        );
+                    });
                     ui.add_space(4.0);
                     let note = match kind {
                         ApprovalKind::Execute => {
@@ -13420,14 +13531,14 @@ impl App {
                         }
                     };
                     ui.add(
-                        egui::Label::new(RichText::new(note).size(10.5).color(theme::faint()))
+                        egui::Label::new(RichText::new(note).size(10.0).color(theme::faint()))
                             .wrap(),
                     );
                     if queue_len > 1 {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(if ui_en() { format!("{} more approval requests queued", queue_len - 1) } else { format!("还有 {} 个待审批请求在排队", queue_len - 1) })
-                                .size(10.5)
+                                .size(10.0)
                                 .color(theme::warn()),
                         );
                     }
@@ -13435,7 +13546,7 @@ impl App {
             modal_footer(ui, width, |ui| {
                 ui.horizontal(|ui| {
                     let _ = widgets::kbd(ui, "Esc");
-                    ui.label(RichText::new("拒绝").size(10.5).color(theme::faint()));
+                    ui.label(RichText::new("拒绝").size(10.0).color(theme::faint()));
                     ui.add_space(6.0);
                     let ttl_label = if ui_en() {
                         format!("TTL {}:{:02}", remaining_secs / 60, remaining_secs % 60)
@@ -13444,7 +13555,7 @@ impl App {
                     };
                     ui.label(
                         RichText::new(ttl_label)
-                            .size(10.5)
+                            .size(10.0)
                             .color(if remaining_secs <= 60 {
                                 theme::warn()
                             } else {
@@ -13580,7 +13691,7 @@ impl App {
                             RichText::new(i18n::tr(
                                 "保存时加密存储到本机凭据库；留空则连接时再输入",
                             ))
-                                .size(10.5)
+                                .size(10.0)
                                 .color(theme::faint()),
                         );
                     });
@@ -13663,7 +13774,7 @@ impl App {
                                                 ui.add(
                                                     egui::Label::new(
                                                         RichText::new(fingerprint)
-                                                            .font(theme::mono_font(10.2))
+                                                            .font(theme::mono_font(10.0))
                                                             .color(theme::text_dim()),
                                                     )
                                                     .wrap(),
@@ -13739,7 +13850,7 @@ impl App {
                             ui.set_max_width(260.0);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(message).size(10.5).color(color),
+                                    RichText::new(message).size(10.0).color(color),
                                 )
                                 .truncate(),
                             )
@@ -13855,7 +13966,7 @@ impl App {
                     ui.add(
                         egui::Label::new(
                             RichText::new(&connect_title)
-                                .font(theme::mono_font(11.5))
+                                .font(theme::mono_font(11.0))
                                 .color(theme::text_dim()),
                         )
                         .truncate(),
@@ -13876,7 +13987,7 @@ impl App {
                         } else {
                             "SSH 终端：同时连接 SFTP，文件面板可在终端下方打开。"
                         })
-                        .size(10.5)
+                        .size(10.0)
                         .color(theme::faint()),
                     );
                     ui.add_space(10.0);
@@ -13886,7 +13997,7 @@ impl App {
                         } else {
                             "密码"
                         })
-                        .size(11.5)
+                        .size(11.0)
                         .color(theme::muted()),
                     );
                     ui.add_space(4.0);
@@ -13929,7 +14040,7 @@ impl App {
                         } else {
                             "连接成功后才会保存，仅当前用户可解密；不会明文写入配置文件。"
                         })
-                        .size(10.5)
+                        .size(10.0)
                         .color(theme::faint()),
                     );
                     if let Some(error) = &prompt.error {
@@ -14141,11 +14252,10 @@ impl App {
                     );
                     ui.add_space(10.0);
                     if total == 0 {
-                        ui.add_space(18.0);
-                        ui.label(
-                            RichText::new("还没有审批记录。当 Agent 请求在终端执行命令或写入输入行时，这里会出现记录。")
-                                .size(10.8)
-                                .color(theme::muted()),
+                        crate::ui::components::empty_state(
+                            ui,
+                            "还没有审批记录",
+                            "当 Agent 请求在终端执行命令或写入输入行时，这里会出现记录。",
                         );
                     } else {
                         widgets::search_box(
@@ -14190,7 +14300,7 @@ impl App {
                                 total,
                                 groups.len()
                             ) })
-                            .size(9.4)
+                            .size(9.0)
                             .color(theme::muted()),
                         );
                         ui.add_space(5.0);
@@ -14198,7 +14308,7 @@ impl App {
                             ui.add_space(12.0);
                             ui.label(
                                 RichText::new("没有匹配的审批记录；试试更短的关键词或切换状态筛选。")
-                                    .size(10.8)
+                                    .size(11.0)
                                     .color(theme::muted()),
                             );
                             ui.add_space(4.0);
@@ -14300,7 +14410,7 @@ impl App {
                                             } else {
                                                 i18n::tr("收起")
                                             },
-                                            FontId::proportional(9.4),
+                                            FontId::proportional(9.0),
                                             theme::accent_text(),
                                         );
                                         // Prefix the title with a 会话 tag so the band is
@@ -14322,7 +14432,7 @@ impl App {
                                             ),
                                             Align2::LEFT_CENTER,
                                             title_text,
-                                            theme::heading_font(12.2),
+                                            theme::heading_font(12.0),
                                             theme::text(),
                                         );
                                         let latest = group
@@ -14357,7 +14467,7 @@ impl App {
                                                 active_in_group,
                                                 failed_in_group
                                             ) },
-                                            FontId::proportional(9.2),
+                                            FontId::proportional(9.0),
                                             theme::muted(),
                                         );
                                         head_response.widget_info(|| {
@@ -14532,7 +14642,7 @@ impl App {
                             RichText::new(
                                 "选择另一个对话，把它的可见记录（用户消息、助手回复、工具输出摘要；最多 12000 字符）作为可编辑的上下文块填入当前输入框。来源对话的权限、审批和安全规则不会被读取或继承；仍需你补充问题并手动发送。已归档的对话也可引用。",
                             )
-                            .size(10.3)
+                            .size(10.0)
                             .color(theme::muted()),
                         )
                         .wrap(),
@@ -14577,7 +14687,7 @@ impl App {
                                                                     title.as_str(),
                                                                 ),
                                                             )
-                                                            .size(11.5)
+                                                            .size(11.0)
                                                             .color(theme::text()),
                                                         )
                                                         .truncate(),
@@ -14835,7 +14945,7 @@ impl App {
                             } else {
                                 format!("是否更新到最新版本 v{}？", release.version)
                             })
-                            .size(13.5)
+                            .size(13.0)
                             .color(theme::text()),
                         )
                         .wrap(),
@@ -14867,7 +14977,7 @@ impl App {
                             RichText::new(i18n::tr(
                                 "将下载便携版更新包，校验 SHA-256 后替换当前 rs-shell.exe，完成后自动重启。当前对话与设置会保留。",
                             ))
-                            .size(10.5)
+                            .size(10.0)
                             .color(theme::faint()),
                         )
                         .wrap(),
@@ -14878,7 +14988,7 @@ impl App {
         let _ = widgets::kbd(ui, "Esc");
         ui.label(
             RichText::new(i18n::tr("暂不更新"))
-                .size(10.5)
+                .size(10.0)
                 .color(theme::faint()),
         );
         ui.add_space(10.0);
@@ -14967,7 +15077,7 @@ impl App {
                                         } else {
                                             format!("   {}", truncate_chars(&name, 18))
                                         };
-                                        let text = RichText::new(label).size(11.5).color(
+                                        let text = RichText::new(label).size(11.0).color(
                                             if active {
                                                 theme::accent_text()
                                             } else if selected {
@@ -15011,7 +15121,7 @@ impl App {
                                 ui.add_space(2.0);
                                 ui.label(
                                     RichText::new(i18n::tr("选择预设后可在右侧修改"))
-                                        .size(9.4)
+                                        .size(9.0)
                                         .color(theme::faint()),
                                 );
                                 let mut add: Option<&'static ProviderTemplate> = None;
@@ -15147,7 +15257,7 @@ impl App {
                 form_row(ui, i18n::tr("API 格式"), label_width, |ui| {
                     ui.label(
                         RichText::new("OpenAI 兼容（Chat Completions）")
-                            .size(10.5)
+                            .size(10.0)
                             .color(theme::muted()),
                     )
                     .on_hover_text(i18n::tr(
@@ -15178,7 +15288,7 @@ impl App {
                             RichText::new(i18n::tr(
                                 "加密保存在本机；每个供应商的 Key 互不影响，切换后会自动恢复。",
                             ))
-                            .size(9.6)
+                            .size(10.0)
                             .color(theme::faint()),
                         )
                         .wrap(),
@@ -15273,7 +15383,7 @@ impl App {
                                 RichText::new(i18n::tr(
                                     "还没有模型：手动添加，或点「获取模型」拉取",
                                 ))
-                                .size(9.6)
+                                .size(10.0)
                                 .color(theme::faint()),
                             );
                         } else {
@@ -15302,7 +15412,7 @@ impl App {
                                             if is_current {
                                                 ui.label(
                                                     RichText::new(i18n::tr("当前"))
-                                                        .size(9.2)
+                                                        .size(9.0)
                                                         .color(theme::muted()),
                                                 );
                                             }
@@ -15378,7 +15488,7 @@ impl App {
                                     } else {
                                         format!("接口返回 · {} 个模型", models.len())
                                     })
-                                    .size(9.8)
+                                    .size(10.0)
                                     .color(theme::muted()),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -15442,7 +15552,7 @@ impl App {
                                             truncate_chars(error, 150)
                                         )
                                     })
-                                    .size(9.6)
+                                    .size(10.0)
                                     .color(theme::danger()),
                                 )
                                 .wrap(),
@@ -15455,7 +15565,7 @@ impl App {
                         ui.spinner();
                         ui.label(
                             RichText::new(i18n::tr("正在获取可用模型…"))
-                                .size(9.8)
+                                .size(10.0)
                                 .color(theme::muted()),
                         );
                     });
@@ -15567,7 +15677,7 @@ impl App {
                         }
                     };
                     let _ = widgets::dot(ui, color, 2.4);
-                    ui.label(RichText::new(text).size(9.8).color(color));
+                    ui.label(RichText::new(text).size(10.0).color(color));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add_enabled_ui(
@@ -15740,7 +15850,7 @@ impl App {
                                             if self.ai.skills.is_empty() {
                                                 ui.label(
                                                     RichText::new("尚未发现技能")
-                                                        .size(10.5)
+                                                        .size(10.0)
                                                         .color(theme::faint()),
                                                 );
                                             }
@@ -15793,6 +15903,12 @@ impl App {
                                     i18n::tr("允许 Agent 调用 `knowledge_search` 检索本地已索引知识库（默认关闭；结果标注不受信）"),
                                 );
                             });
+                            form_row(ui, i18n::tr("上下文清理"), label_width, |ui| {
+                                ui.checkbox(
+                                    &mut draft.clear_context_on_target_change,
+                                    i18n::tr("取消选中或关闭目标终端时清理 Agent 上下文（默认开启；关闭后保留对话上下文，切换服务器时 Agent 可能沿用上一台服务器的信息，操作前请核对目标终端）"),
+                                );
+                            });
                             ui.add_space(8.0);
 
                             }
@@ -15842,7 +15958,7 @@ impl App {
                                             ui.set_width(ui.available_width());
                                             ui.label(
                                                 RichText::new(i18n::tr("还没有连接器"))
-                                                    .font(theme::heading_font(12.5))
+                                                    .font(theme::heading_font(12.0))
                                                     .color(theme::text()),
                                             );
                                             ui.add_space(4.0);
@@ -16038,7 +16154,7 @@ impl App {
                                             ui.horizontal(|ui| {
                                                 ui.label(
                                                     RichText::new(format!("#{:02}", index + 1))
-                                                        .font(theme::mono_font(10.5))
+                                                        .font(theme::mono_font(10.0))
                                                         .color(theme::faint()),
                                                 );
                                                 ui.label(
@@ -16046,7 +16162,7 @@ impl App {
                                                         &card_title,
                                                         title_max_chars,
                                                     ))
-                                                    .font(theme::heading_font(12.5))
+                                                    .font(theme::heading_font(12.0))
                                                     .color(theme::text()),
                                                 )
                                                 .on_hover_text(&card_title);
@@ -16157,7 +16273,7 @@ impl App {
                                                                     RichText::new(i18n::tr(
                                                                         "暂无可用技能；可留空，直接使用 MCP 工具。",
                                                                     ))
-                                                                    .size(10.5)
+                                                                    .size(10.0)
                                                                     .color(theme::muted()),
                                                                 )
                                                                 .wrap(),
@@ -16221,7 +16337,7 @@ impl App {
                                                         (text_rect.width() - 18.0).max(40.0);
                                                     let galley = ui.painter().layout(
                                                         summary,
-                                                        egui::FontId::proportional(11.5),
+                                                        egui::FontId::proportional(11.0),
                                                         text_color,
                                                         f32::INFINITY,
                                                     );
@@ -16324,7 +16440,7 @@ impl App {
                                                                             available_skills.len()
                                                                         )
                                                                     })
-                                                                    .size(9.8)
+                                                                    .size(10.0)
                                                                     .color(theme::faint()),
                                                                 );
                                                                 ui.with_layout(
@@ -16545,7 +16661,7 @@ impl App {
                                                                                 &mut connector.mcp_command,
                                                                             )
                                                                             .frame(false)
-                                                                            .font(egui::FontId::monospace(11.5))
+                                                                            .font(egui::FontId::monospace(11.0))
                                                                             .desired_width(f32::INFINITY)
                                                                             .desired_rows(6)
                                                                             .code_editor()
@@ -16694,7 +16810,7 @@ impl App {
                                                                         RichText::new(
                                                                             &status_text,
                                                                         )
-                                                                        .size(10.2)
+                                                                        .size(10.0)
                                                                         .color(status_text_color),
                                                                     )
                                                                     .wrap(),
@@ -16884,7 +17000,7 @@ impl App {
                                                                                 RichText::new(i18n::tr(
                                                                                     "该服务器连接成功，但未返回任何工具。",
                                                                                 ))
-                                                                                .size(10.2)
+                                                                                .size(10.0)
                                                                                 .color(theme::muted()),
                                                                             )
                                                                             .wrap(),
@@ -16932,7 +17048,7 @@ impl App {
                                                                                         RichText::new(
                                                                                             &tool.original_name,
                                                                                         )
-                                                                                        .font(theme::mono_font(10.5))
+                                                                                        .font(theme::mono_font(10.0))
                                                                                         .color(theme::text()),
                                                                                     )
                                                                                     .wrap();
@@ -17046,7 +17162,7 @@ impl App {
                                                             RichText::new(i18n::tr(
                                                                 "提示：本地 MCP 命令会在本机运行；只添加你信任的服务器。绑定技能仍受技能中心的风险门禁约束。",
                                                             ))
-                                                            .size(10.5)
+                                                            .size(10.0)
                                                             .color(theme::muted()),
                                                         )
                                                         .wrap(),
@@ -17175,7 +17291,7 @@ impl App {
                                     ui.add_space(label_width + 8.0);
                                     ui.label(
                                         RichText::new("尚未添加背景图，使用纯色主题。")
-                                            .size(10.5)
+                                            .size(10.0)
                                             .color(theme::faint()),
                                     );
                                 });
@@ -17290,7 +17406,7 @@ impl App {
                                         RichText::new(
                                             "可在标签栏左上角的文件夹按钮或顶部「连接」中打开；主机列表仅在使用时显示。",
                                         )
-                                        .size(10.5)
+                                        .size(10.0)
                                         .color(theme::muted()),
                                     )
                                     .wrap(),
@@ -17369,7 +17485,7 @@ impl App {
                                             "v{}",
                                             rs_shell_core::update::current_version()
                                         ))
-                                        .font(theme::mono_font(12.5))
+                                        .font(theme::mono_font(12.0))
                                         .color(theme::text()),
                                     );
                                 });
@@ -17567,7 +17683,7 @@ impl App {
                                     };
                                     ui.hyperlink_to(
                                         RichText::new(i18n::tr("打开 GitHub Releases 手动下载"))
-                                            .size(10.5)
+                                            .size(10.0)
                                             .color(theme::accent_text()),
                                         manual_url,
                                     );
@@ -17589,7 +17705,7 @@ impl App {
                                 ui.add_space(8.0);
                             }
                             if let Some(note) = &draft.note {
-                                ui.label(RichText::new(note).size(10.5).color(theme::warn()));
+                                ui.label(RichText::new(note).size(10.0).color(theme::warn()));
                             }
                         });
                 });
@@ -17599,7 +17715,7 @@ impl App {
                         RichText::new(
                             "点击「保存并应用」后生效；当前对话和已有上下文都会保留。",
                         )
-                        .size(10.5)
+                        .size(10.0)
                         .color(theme::faint()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -17765,6 +17881,8 @@ impl App {
             self.cfg.agent.extra_prompt = draft.extra_prompt.trim().to_string();
             self.cfg.agent.exit_code_sentinel = draft.exit_code_sentinel;
             self.cfg.agent.allow_knowledge_search = draft.allow_knowledge_search;
+            self.cfg.agent.clear_context_on_target_change =
+                draft.clear_context_on_target_change;
             let mut connectors = draft.connectors.clone();
             for connector in &mut connectors {
                 connector.id = connector.id.trim().to_string();
@@ -17887,7 +18005,7 @@ impl App {
                         ui.add_space(4.0);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(notice).size(10.5).color(theme::accent_text()),
+                                RichText::new(notice).size(10.0).color(theme::accent_text()),
                             )
                             .wrap(),
                         );
@@ -17903,20 +18021,11 @@ impl App {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             if manager.commands.is_empty() {
-                                ui.add_space(14.0);
-                                ui.label(
-                                    RichText::new("还没有自定义命令")
-                                        .size(12.0)
-                                        .color(theme::muted()),
+                                crate::ui::components::empty_state(
+                                    ui,
+                                    "还没有自定义命令",
+                                    "点下方「添加命令」，或选中终端文字后从「命令」菜单选择「将选区存为命令…」。",
                                 );
-                                ui.label(
-                                    RichText::new(
-                                        "点下方「添加命令」，或选中终端文字后从「命令」菜单选择「将选区存为命令…」。",
-                                    )
-                                    .size(10.5)
-                                    .color(theme::faint()),
-                                );
-                                ui.add_space(6.0);
                             }
                             for (index, command) in manager.commands.iter_mut().enumerate() {
                                 let card_width = ui.available_width();
@@ -17992,7 +18101,7 @@ impl App {
                             "共 {} 条 · 保存后可在当前终端「命令」菜单直接使用",
                             manager.commands.iter().filter(|c| !c.command.trim().is_empty()).count()
                         ) })
-                        .size(10.5)
+                        .size(10.0)
                         .color(theme::faint()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -18054,7 +18163,7 @@ impl App {
                             RichText::new(if ui_en() { format!("Delete \"{name}\"? The config and trusted fingerprint will be removed.") } else { format!(
                                 "确定删除「{name}」？配置和已信任指纹都会移除。"
                             ) })
-                            .size(12.5)
+                            .size(12.0)
                             .color(theme::text()),
                         )
                         .wrap(),
@@ -18185,7 +18294,7 @@ impl App {
                         )
                     };
                     ui.add(
-                        egui::Label::new(RichText::new(message).size(12.5).color(theme::text()))
+                        egui::Label::new(RichText::new(message).size(12.0).color(theme::text()))
                             .wrap(),
                     );
                 });
@@ -18499,7 +18608,7 @@ impl App {
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 RichText::new("技能目录")
-                                                    .size(11.5)
+                                                    .size(11.0)
                                                     .color(theme::text()),
                                             );
                                             ui.with_layout(
@@ -18510,7 +18619,7 @@ impl App {
                                                             "{} 个条目",
                                                             rows.len()
                                                         ) })
-                                                        .size(9.2)
+                                                        .size(9.0)
                                                         .color(theme::faint()),
                                                     );
                                                 },
@@ -18622,7 +18731,7 @@ impl App {
                                                             } else {
                                                                 i18n::tr(&skill.category).to_string()
                                                             },
-                                                            FontId::proportional(10.6),
+                                                            FontId::proportional(11.0),
                                                             theme::accent_text(),
                                                         );
                                                         ui.painter().text(
@@ -18640,7 +18749,7 @@ impl App {
                                                                     })
                                                                     .count()
                                                             ),
-                                                            FontId::proportional(9.2),
+                                                            FontId::proportional(9.0),
                                                             theme::faint(),
                                                         );
                                                         if head_enabled && head_response.has_focus() {
@@ -18770,9 +18879,9 @@ impl App {
                                                         Align2::LEFT_CENTER,
                                                         ellipsize_chars(&skill.name, 26),
                                                         if selected {
-                                                            theme::heading_font(11.1)
+                                                            theme::heading_font(11.0)
                                                         } else {
-                                                            FontId::proportional(11.1)
+                                                            FontId::proportional(11.0)
                                                         },
                                                         if selected {
                                                             theme::text()
@@ -18795,7 +18904,7 @@ impl App {
                                                             },
                                                             status
                                                         ) },
-                                                        FontId::proportional(8.9),
+                                                        FontId::proportional(9.0),
                                                         color,
                                                     );
                                                     for dx in [0.0_f32, 4.0] {
@@ -18845,7 +18954,7 @@ impl App {
                                                     ui.add_space(18.0);
                                                     ui.label(
                                                         RichText::new("没有匹配的技能")
-                                                            .size(10.5)
+                                                            .size(10.0)
                                                             .color(theme::muted()),
                                                     );
                                                 }
@@ -18854,7 +18963,7 @@ impl App {
                                         ui.add_space(3.0);
                                         ui.label(
                                             RichText::new("拖到任一技能或目录标题即可移动归类（不改正文或扫描结果）")
-                                                .size(8.8)
+                                                .size(9.0)
                                                 .color(theme::faint()),
                                         );
                                     });
@@ -18948,7 +19057,7 @@ impl App {
                                                                     "技能目录"
                                                                 }
                                                             ) })
-                                                            .size(9.4)
+                                                            .size(9.0)
                                                             .color(theme::faint()),
                                                         );
                                                     });
@@ -18963,7 +19072,7 @@ impl App {
                                                                 skill.description.as_str()
                                                             },
                                                         )
-                                                        .size(11.2)
+                                                        .size(11.0)
                                                         .color(theme::text_dim()),
                                                     )
                                                     .wrap(),
@@ -18978,7 +19087,7 @@ impl App {
                                                                 skill.safety.sha256.len()
                                                             )]
                                                         ))
-                                                        .font(theme::mono_font(8.9))
+                                                        .font(theme::mono_font(9.0))
                                                         .color(theme::faint()),
                                                     )
                                                     .wrap(),
@@ -19037,7 +19146,7 @@ impl App {
                                                         ui.add(
                                                             egui::Label::new(
                                                                 RichText::new(risk_detail)
-                                                                    .size(10.2)
+                                                                    .size(10.0)
                                                                     .color(theme::text_dim()),
                                                             )
                                                             .wrap(),
@@ -19111,7 +19220,7 @@ impl App {
                                                             "{} 项发现",
                                                             skill.safety.findings.len()
                                                         ) })
-                                                        .size(9.4)
+                                                        .size(9.0)
                                                         .color(theme::faint()),
                                                     );
                                                 });
@@ -19119,7 +19228,7 @@ impl App {
                                                 if skill.safety.findings.is_empty() {
                                                     ui.label(
                                                         RichText::new("未命中内置扫描规则。")
-                                                            .size(10.2)
+                                                            .size(10.0)
                                                             .color(theme::muted()),
                                                     );
                                                 } else {
@@ -19181,7 +19290,7 @@ impl App {
                                                 ui.horizontal(|ui| {
                                                     ui.label(
                                                         RichText::new("SKILL.md")
-                                                            .font(theme::mono_font(9.2))
+                                                            .font(theme::mono_font(9.0))
                                                             .color(theme::muted()),
                                                     );
                                                     let _ = widgets::badge(
@@ -19206,7 +19315,7 @@ impl App {
                                                         ui.add(
                                                             egui::Label::new(
                                                                 RichText::new(&skill.content)
-                                                                    .font(theme::mono_font(9.6))
+                                                                    .font(theme::mono_font(10.0))
                                                                     .color(theme::text_dim()),
                                                             )
                                                             .wrap(),
@@ -19241,12 +19350,12 @@ impl App {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new("移动")
-                                            .size(9.5)
+                                            .size(9.0)
                                             .color(theme::muted()),
                                     );
                                     ui.label(
                                         RichText::new(&payload.name)
-                                            .font(theme::heading_font(11.5))
+                                            .font(theme::heading_font(11.0))
                                             .color(theme::text()),
                                     );
                                 });
@@ -19397,7 +19506,7 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("隔离审核 · 尚未启用")
-                                    .font(theme::heading_font(15.0))
+                                    .font(theme::heading_font(14.0))
                                     .color(theme::text()),
                             );
                             ui.label(
@@ -19409,7 +19518,7 @@ impl App {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(if ui_en() { format!("Source: {}", import_source_label(&review.source)) } else { format!("来源：{}", review.source) })
-                                .size(10.5)
+                                .size(10.0)
                                 .color(theme::text_dim()),
                         );
                         ui.label(
@@ -19429,7 +19538,7 @@ impl App {
                                 },
                                 review.digest.chars().take(16).collect::<String>()
                             ) })
-                            .size(9.8)
+                            .size(10.0)
                             .color(theme::faint()),
                         );
                         ui.add_space(8.0);
@@ -19462,7 +19571,7 @@ impl App {
                                                 );
                                                 ui.label(
                                                     RichText::new(format!("· {}", i18n::tr(&skill.category)))
-                                                        .size(10.5)
+                                                        .size(10.0)
                                                         .color(theme::muted()),
                                                 );
                                                 ui.label(
@@ -19474,7 +19583,7 @@ impl App {
                                             if !skill.description.trim().is_empty() {
                                                 ui.label(
                                                     RichText::new(skill.description.trim())
-                                                        .size(10.5)
+                                                        .size(10.0)
                                                         .color(theme::text_dim()),
                                                 );
                                             }
@@ -19483,7 +19592,7 @@ impl App {
                                                     RichText::new(
                                                         "静态扫描未命中规则（低风险，不代表绝对安全）",
                                                     )
-                                                    .size(9.8)
+                                                    .size(10.0)
                                                     .color(theme::muted()),
                                                 );
                                             } else {
@@ -19497,7 +19606,7 @@ impl App {
                                                             finding.category,
                                                             finding.excerpt
                                                         ) })
-                                                        .size(9.8)
+                                                        .size(10.0)
                                                         .color(color),
                                                     );
                                                 }
@@ -19507,7 +19616,7 @@ impl App {
                                                             "还有 {} 条扫描提示",
                                                             skill.safety.findings.len() - 4
                                                         ) })
-                                                        .size(9.8)
+                                                        .size(10.0)
                                                         .color(theme::muted()),
                                                     );
                                                 }
@@ -19537,14 +19646,14 @@ impl App {
                                 RichText::new(
                                     "包含中风险技能：点击「确认并启用」即确认本进程逐次放行；重启后需要重新确认。",
                                 )
-                                .size(10.5)
+                                .size(10.0)
                                 .color(theme::warn()),
                             );
                         }
                         if let Some(error) = &state.error {
                             ui.label(
                                 RichText::new(error)
-                                    .size(10.8)
+                                    .size(11.0)
                                     .color(theme::danger()),
                             );
                         }
@@ -19624,7 +19733,7 @@ impl App {
                             ui.add_space(14.0);
                             ui.label(
                                 RichText::new("从 GitHub 或其它网址拉取")
-                                    .size(11.5)
+                                    .size(11.0)
                                     .color(theme::text_dim()),
                             );
                             ui.add_space(4.0);
@@ -19647,7 +19756,7 @@ impl App {
                                 RichText::new(
                                     "支持 GitHub 仓库 / tree / blob 链接及其它 http(s) 的 SKILL.md、ZIP 直链。仅公开可访问地址；返回网页而不是技能文件时会拒绝。",
                                 )
-                                .size(9.3)
+                                .size(9.0)
                                 .color(theme::faint()),
                             );
                         });
@@ -19655,7 +19764,7 @@ impl App {
                             ui.add_space(8.0);
                             ui.label(
                                 RichText::new(error)
-                                    .size(10.8)
+                                    .size(11.0)
                                     .color(theme::danger()),
                             );
                         }
@@ -19900,7 +20009,7 @@ impl App {
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 RichText::new("资料库")
-                                                    .size(11.5)
+                                                    .size(11.0)
                                                     .color(theme::text()),
                                             );
                                             ui.with_layout(
@@ -19952,7 +20061,7 @@ impl App {
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 RichText::new("资料目录")
-                                                    .size(9.3)
+                                                    .size(9.0)
                                                     .color(theme::muted()),
                                             );
                                             ui.with_layout(
@@ -19963,7 +20072,7 @@ impl App {
                                                             "{} 个",
                                                             roots.len()
                                                         ) })
-                                                        .size(8.9)
+                                                        .size(9.0)
                                                         .color(theme::faint()),
                                                     );
                                                 },
@@ -19973,7 +20082,7 @@ impl App {
                                         if roots.is_empty() {
                                             ui.label(
                                                 RichText::new("尚未添加目录")
-                                                    .size(9.8)
+                                                    .size(10.0)
                                                     .color(theme::faint()),
                                             );
                                         } else {
@@ -20022,7 +20131,7 @@ impl App {
                                                                     RichText::new(
                                                                         folder_name_text,
                                                                     )
-                                                                    .size(10.5)
+                                                                    .size(10.0)
                                                                     .color(theme::text()),
                                                                 )
                                                                 .truncate(),
@@ -20048,7 +20157,7 @@ impl App {
                                                         ui.add(
                                                             egui::Label::new(
                                                                 RichText::new(root)
-                                                                    .font(theme::mono_font(8.5))
+                                                                    .font(theme::mono_font(9.0))
                                                                     .color(theme::faint()),
                                                             )
                                                             .truncate(),
@@ -20065,7 +20174,7 @@ impl App {
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 RichText::new("文档")
-                                                    .size(9.4)
+                                                    .size(9.0)
                                                     .color(theme::muted()),
                                             );
                                             ui.with_layout(
@@ -20076,7 +20185,7 @@ impl App {
                                                             "{} 篇",
                                                             documents.len()
                                                         ) })
-                                                        .size(8.9)
+                                                        .size(9.0)
                                                         .color(theme::faint()),
                                                     );
                                                 },
@@ -20094,7 +20203,7 @@ impl App {
                                                         RichText::new(
                                                             "添加目录后，这里会列出可预览的文档。",
                                                         )
-                                                        .size(9.6)
+                                                        .size(10.0)
                                                         .color(theme::faint()),
                                                     );
                                                 }
@@ -20159,7 +20268,7 @@ impl App {
                                                         ),
                                                         Align2::LEFT_CENTER,
                                                         ellipsize_chars(&document.title, 25),
-                                                        FontId::proportional(11.3),
+                                                        FontId::proportional(11.0),
                                                         if selected {
                                                             theme::text()
                                                         } else {
@@ -20222,7 +20331,7 @@ impl App {
                                             RichText::new(
                                                 "点击文档可预览片段；引用前会重新校验原文 SHA-256。",
                                             )
-                                            .size(8.8)
+                                            .size(9.0)
                                             .color(theme::faint()),
                                         );
                                     });
@@ -20246,7 +20355,7 @@ impl App {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new("本地字面检索")
-                                            .size(9.4)
+                                            .size(9.0)
                                             .color(theme::muted()),
                                     );
                                     if !query.trim().is_empty() {
@@ -20255,13 +20364,13 @@ impl App {
                                                 "· 找到 {} 个带出处的片段",
                                                 hits.len()
                                             ) })
-                                            .size(9.2)
+                                            .size(9.0)
                                             .color(theme::muted()),
                                         );
                                     } else {
                                         ui.label(
                                             RichText::new("· 输入关键词开始搜索，不调用模型")
-                                                .size(9.2)
+                                                .size(9.0)
                                                 .color(theme::muted()),
                                         );
                                     }
@@ -20294,7 +20403,7 @@ impl App {
                                                 ui.add_space(3.0);
                                                 ui.label(
                                                     RichText::new(&document.title)
-                                                        .font(theme::heading_font(17.0))
+                                                        .font(theme::heading_font(16.0))
                                                         .color(theme::text()),
                                                 );
                                                 ui.add(
@@ -20353,7 +20462,7 @@ impl App {
                                                                         chunk.start_line,
                                                                         chunk.end_line
                                                                     ))
-                                                                    .font(theme::mono_font(8.3))
+                                                                    .font(theme::mono_font(9.0))
                                                                     .color(theme::faint()),
                                                                 );
                                                             });
@@ -20410,7 +20519,7 @@ impl App {
                                                 ui.vertical_centered(|ui| {
                                                     ui.label(
                                                         RichText::new("用本地文档建立可引用的知识库")
-                                                            .font(theme::heading_font(17.0))
+                                                            .font(theme::heading_font(16.0))
                                                             .color(theme::text()),
                                                     );
                                                     ui.add_space(5.0);
@@ -20419,7 +20528,7 @@ impl App {
                                                             RichText::new(
                                                                                 "点击左侧「＋ 添加目录…」选择本机文档目录。索引与检索在本机完成，不调用模型；只有你点击「引用到输入框」才会把片段交给 AI，并由你确认后发送。",
                                                             )
-                                                            .size(10.3)
+                                                            .size(10.0)
                                                             .color(theme::muted()),
                                                         )
                                                         .wrap(),
@@ -20450,7 +20559,7 @@ impl App {
                                                     RichText::new(
                                                         "当前按关键词匹配。试试更短或更常见的词（例如 nginx），或确认文档未被忽略后重新索引。",
                                                     )
-                                                    .size(10.5)
+                                                    .size(10.0)
                                                     .color(theme::muted()),
                                                 );
                                                 ui.add_space(10.0);
@@ -20458,7 +20567,7 @@ impl App {
                                                     RichText::new(
                                                         "使用本地关键词匹配，不调用模型做语义排序。",
                                                     )
-                                                    .size(9.2)
+                                                    .size(9.0)
                                                     .color(theme::faint()),
                                                 );
                                             });
@@ -20484,7 +20593,7 @@ impl App {
                                                                     "{} 条",
                                                                     hits.len()
                                                                 ) })
-                                                                .size(8.9)
+                                                                .size(9.0)
                                                                 .color(theme::faint()),
                                                             );
                                                         },
@@ -20568,7 +20677,7 @@ impl App {
                                                                 ),
                                                                 Align2::LEFT_CENTER,
                                                                 ellipsize_chars(&hit.title, 25),
-                                                                FontId::proportional(10.8),
+                                                                FontId::proportional(11.0),
                                                                 if selected {
                                                                     theme::text()
                                                                 } else {
@@ -20589,7 +20698,7 @@ impl App {
                                                                 ),
                                                                 Align2::LEFT_CENTER,
                                                                 ellipsize_chars(&file_label, 27),
-                                                                FontId::proportional(8.9),
+                                                                FontId::proportional(9.0),
                                                                 theme::accent_text(),
                                                             );
                                                             ui.painter().text(
@@ -20608,7 +20717,7 @@ impl App {
                                                                     (hit.score / top_score.max(1.0))
                                                                         * 100.0
                                                                 ) },
-                                                                FontId::proportional(8.6),
+                                                                FontId::proportional(9.0),
                                                                 theme::faint(),
                                                             );
                                                             response.widget_info(|| {
@@ -20688,7 +20797,7 @@ impl App {
                                                                 ui.add_space(5.0);
                                                                 ui.label(
                                                                     RichText::new(&hit.title)
-                                                                        .font(theme::heading_font(17.0))
+                                                                        .font(theme::heading_font(16.0))
                                                                         .color(theme::text()),
                                                                 );
                                                                 ui.add(
@@ -20741,7 +20850,7 @@ impl App {
                                                                                 hit.sha256.len()
                                                                             )]
                                                                         ) })
-                                                                        .font(theme::mono_font(8.6))
+                                                                        .font(theme::mono_font(9.0))
                                                                         .color(theme::faint()),
                                                                     );
                                                                 });
@@ -21040,7 +21149,7 @@ impl App {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(*description)
-                                                    .size(11.8)
+                                                    .size(12.0)
                                                     .color(theme::text_soft()),
                                             )
                                             .wrap(),
@@ -21113,7 +21222,7 @@ impl App {
                     for line in lines {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(line).size(11.5).color(theme::text_soft()),
+                                RichText::new(line).size(11.0).color(theme::text_soft()),
                             )
                             .wrap(),
                         );
@@ -21123,7 +21232,7 @@ impl App {
                         RichText::new(
                             "SSH: russh · SFTP: russh-sftp · UI: egui · Agent: native Rust",
                         )
-                        .size(10.5)
+                        .size(10.0)
                         .color(theme::faint()),
                     );
                 });
@@ -21155,7 +21264,7 @@ impl App {
                         ui.set_max_width(420.0);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(message).size(11.5).color(theme::text()),
+                                RichText::new(message).size(11.0).color(theme::text()),
                             )
                             .wrap(),
                         );
@@ -21234,7 +21343,7 @@ impl App {
                                     .hint_text(i18n::tr("搜索或跳转…"))
                                     .frame(false)
                                     .margin(Margin::symmetric(4.0, 13.0))
-                                    .font(theme::body_font(13.5)),
+                                    .font(theme::body_font(13.0)),
                             );
                             if self.palette_focus_pending {
                                 field.request_focus();
@@ -21293,7 +21402,7 @@ impl App {
                                         Pos2::new(rect.right() - 18.0, rect.center().y),
                                         Align2::RIGHT_CENTER,
                                         i18n::tr(hint),
-                                        FontId::proportional(9.5),
+                                        FontId::proportional(9.0),
                                         theme::faint(),
                                     );
                                 }
@@ -21320,7 +21429,7 @@ impl App {
                                 ui.add_space(14.0);
                                 ui.label(
                                     RichText::new("Enter 打开第一项 · Esc 关闭")
-                                        .size(9.5)
+                                        .size(9.0)
                                         .color(theme::faint()),
                                 );
                             });
@@ -21591,12 +21700,12 @@ impl App {
                             ui.vertical(|ui| {
                                 ui.label(
                                     RichText::new("rs-shell")
-                                        .font(theme::heading_font(15.0))
+                                        .font(theme::heading_font(14.0))
                                         .color(theme::text()),
                                 );
                                 ui.label(
                                     RichText::new("LOCAL SSH WORKBENCH")
-                                        .font(theme::mono_font(7.4))
+                                        .font(theme::mono_font(9.0))
                                         .color(theme::muted()),
                                 );
                             });
@@ -21837,9 +21946,9 @@ impl App {
                                         Align2::LEFT_CENTER,
                                         &profile.name,
                                         if is_active {
-                                            theme::heading_font(12.2)
+                                            theme::heading_font(12.0)
                                         } else {
-                                            theme::body_font(12.2)
+                                            theme::body_font(12.0)
                                         },
                                         name_color,
                                     );
@@ -21853,8 +21962,8 @@ impl App {
                                     };
                                     let endpoint_text =
                                         truncate_chars(&profile.endpoint(), 30);
-                                    let endpoint_font = theme::mono_font(9.8);
-                                    let trailing_font = theme::body_font(9.5);
+                                    let endpoint_font = theme::mono_font(10.0);
+                                    let trailing_font = theme::body_font(9.0);
                                     let endpoint_width = ui.fonts(|fonts| {
                                         fonts
                                             .layout_no_wrap(
@@ -21908,11 +22017,11 @@ impl App {
                                                 theme::faint()
                                             },
                                         );
-                                    ui.painter().text(
-                                        Pos2::new(rect.right() - 8.0, rect.top() + 13.0),
-                                        Align2::RIGHT_CENTER,
-                                        if is_favorite { "★" } else { "☆" },
-                                        theme::body_font(12.0),
+                                    widgets::paint_star(
+                                        ui.painter(),
+                                        Pos2::new(rect.right() - 13.0, rect.top() + 13.0),
+                                        5.6,
+                                        is_favorite,
                                         if is_favorite {
                                             theme::warn()
                                         } else {
@@ -22033,7 +22142,7 @@ impl App {
                                     ui.add_space(4.0);
                                     ui.label(
                                         RichText::new(i18n::tr("未分组"))
-                                            .font(theme::heading_font(10.5))
+                                            .font(theme::heading_font(10.0))
                                             .color(theme::muted()),
                                     );
                                     ui.add_space(2.0);
@@ -22308,7 +22417,7 @@ fn calm_nav_row(
     attention: bool,
 ) -> egui::Response {
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 31.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, theme::control::ROW), Sense::click());
     let hovered = response.hovered();
     if active {
         ui.painter().rect_filled(rect, Rounding::same(9.0), theme::selection());
@@ -22324,9 +22433,31 @@ fn calm_nav_row(
     };
     let glyph_color = if active || attention {
         theme::accent()
+    } else if hovered {
+        theme::text_dim()
     } else {
         theme::muted()
     };
+    if active {
+        // Accent indicator bar + tinted icon chip make the selected
+        // destination readable at a glance, not just by label weight.
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                Pos2::new(rect.left() + 1.0, rect.center().y - 8.0),
+                Vec2::new(3.0, 16.0),
+            ),
+            Rounding::same(1.5),
+            theme::accent(),
+        );
+        ui.painter().rect_filled(
+            Rect::from_center_size(
+                Pos2::new(rect.left() + 20.0, rect.center().y),
+                Vec2::splat(23.0),
+            ),
+            Rounding::same(7.0),
+            theme::alpha(theme::accent(), 30),
+        );
+    }
     calm_nav_icon(
         ui.painter(),
         Pos2::new(rect.left() + 20.0, rect.center().y),
@@ -22334,18 +22465,18 @@ fn calm_nav_row(
         glyph_color,
     );
     ui.painter().text(
-        Pos2::new(rect.left() + 34.0, rect.center().y),
+        Pos2::new(rect.left() + 37.0, rect.center().y),
         Align2::LEFT_CENTER,
         i18n::tr(label),
         if active {
             theme::heading_font(12.0)
         } else {
-            FontId::proportional(12.2)
+            FontId::proportional(12.0)
         },
         foreground,
     );
     if let Some(trailing) = trailing {
-        let font = FontId::proportional(9.4);
+        let font = FontId::proportional(9.0);
         let (color, background) = if attention {
             (theme::warn(), theme::alpha(theme::warn(), 22))
         } else {
@@ -22386,7 +22517,7 @@ fn calm_nav_section(ui: &mut Ui, title: &str) {
     ui.add_space(17.0);
     ui.label(
         RichText::new(title)
-            .font(theme::heading_font(9.2))
+            .font(theme::heading_font(9.0))
             .color(theme::muted()),
     );
     ui.add_space(5.0);
@@ -22435,7 +22566,7 @@ fn calm_recent_row(
         Pos2::new(dot_x + 8.0, rect.center().y - 8.0),
         Align2::LEFT_CENTER,
         ellipsize_chars(title, 24),
-        FontId::proportional(11.8),
+        FontId::proportional(12.0),
         if active {
             theme::text()
         } else {
@@ -22446,7 +22577,7 @@ fn calm_recent_row(
         Pos2::new(dot_x + 8.0, rect.center().y + 9.0),
         Align2::LEFT_CENTER,
         meta,
-        FontId::proportional(9.4),
+        FontId::proportional(9.0),
         theme::muted(),
     );
     let enabled = ui.is_enabled();
@@ -22514,7 +22645,7 @@ fn calm_folder_tree_all_row(
     selected: bool,
     width: f32,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, theme::control::MD), Sense::click());
     let hovered = response.hovered();
     if selected {
         ui.painter().rect_filled(
@@ -22538,7 +22669,7 @@ fn calm_folder_tree_all_row(
         Pos2::new(rect.left() + 41.0, rect.center().y),
         Align2::LEFT_CENTER,
         i18n::tr("全部"),
-        FontId::proportional(11.8),
+        FontId::proportional(12.0),
         if selected {
             theme::text()
         } else {
@@ -22549,7 +22680,7 @@ fn calm_folder_tree_all_row(
         Pos2::new(rect.right() - 8.0, rect.center().y),
         Align2::RIGHT_CENTER,
         count.to_string(),
-        FontId::proportional(9.4),
+        FontId::proportional(9.0),
         theme::faint(),
     );
     let enabled = ui.is_enabled();
@@ -22585,7 +22716,7 @@ fn calm_folder_tree_row(
     collapsed: bool,
     width: f32,
 ) -> (egui::Response, bool) {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, theme::control::MD), Sense::click());
     let hovered = response.hovered();
     if selected {
         ui.painter().rect_filled(
@@ -22641,7 +22772,7 @@ fn calm_folder_tree_row(
         Pos2::new(name_x, center_y),
         Align2::LEFT_CENTER,
         name,
-        FontId::proportional(11.8),
+        FontId::proportional(12.0),
         if selected {
             theme::text()
         } else {
@@ -22652,7 +22783,7 @@ fn calm_folder_tree_row(
         Pos2::new(rect.right() - 8.0, center_y),
         Align2::RIGHT_CENTER,
         count.to_string(),
-        FontId::proportional(9.4),
+        FontId::proportional(9.0),
         theme::faint(),
     );
     let enabled = ui.is_enabled();
@@ -22731,7 +22862,7 @@ fn calm_host_card(
                     ui.add(
                         egui::Label::new(
                             RichText::new(&profile.name)
-                                .font(theme::heading_font(14.5))
+                                .font(theme::heading_font(14.0))
                                 .color(theme::text()),
                         )
                         .truncate(),
@@ -22748,7 +22879,7 @@ fn calm_host_card(
                     ui.add(
                         egui::Label::new(
                             RichText::new(&endpoint)
-                                .font(theme::mono_font(10.5))
+                                .font(theme::mono_font(10.0))
                                 .color(theme::muted()),
                         )
                         .truncate(),
@@ -22793,7 +22924,7 @@ fn calm_host_card(
                 ui.add(
                     egui::Label::new(
                         RichText::new(ellipsize_chars(profile.note.trim(), 70))
-                            .size(11.3)
+                            .size(11.0)
                             .color(theme::text_dim()),
                     )
                     .truncate(),
@@ -22834,49 +22965,145 @@ fn calm_host_card(
         });
 }
 
+/// Left-rail navigation glyphs, all drawn on a shared 16px optical box with
+/// one stroke weight and round joins (small filled circles at vertices, since
+/// egui strokes have butt caps). No symbol-font glyphs: they render at
+/// different weights per platform and read as tofu on some Windows fonts.
 fn calm_nav_icon(painter: &egui::Painter, center: Pos2, kind: u8, color: Color32) {
-    let stroke = Stroke::new(1.35_f32, color);
+    let stroke = Stroke::new(widgets::icon_stroke(15.0), color);
+    let thin = Stroke::new(widgets::icon_stroke(15.0) * 0.85, color);
     let cx = center.x;
     let cy = center.y;
+    let p = |dx: f32, dy: f32| Pos2::new(cx + dx, cy + dy);
+    // Polyline with round joins/caps.
+    let line = |points: &[Pos2], stroke: Stroke| {
+        painter.add(Shape::line(points.to_vec(), stroke));
+        for point in points {
+            painter.circle_filled(*point, stroke.width * 0.5, color);
+        }
+    };
     match kind {
+        // Workbench: terminal window with prompt.
         0 => {
-            painter.line_segment([Pos2::new(cx - 5.0, cy - 4.0), Pos2::new(cx - 0.5, cy)], stroke);
-            painter.line_segment([Pos2::new(cx - 0.5, cy), Pos2::new(cx - 5.0, cy + 4.0)], stroke);
-            painter.line_segment([Pos2::new(cx + 1.0, cy + 4.0), Pos2::new(cx + 5.5, cy + 4.0)], stroke);
+            let rect = Rect::from_center_size(center, Vec2::new(14.5, 12.0));
+            painter.rect_stroke(rect, Rounding::same(3.0), stroke);
+            line(&[p(-4.2, -2.2), p(-1.4, 0.0), p(-4.2, 2.2)], thin);
+            line(&[p(0.6, 2.4), p(4.4, 2.4)], thin);
         }
+        // Connections: two-way link arrows.
         1 => {
-            painter.line_segment([Pos2::new(cx - 5.5, cy - 2.0), Pos2::new(cx + 5.5, cy - 2.0)], stroke);
-            painter.line_segment([Pos2::new(cx + 2.5, cy - 5.0), Pos2::new(cx + 5.5, cy - 2.0)], stroke);
-            painter.line_segment([Pos2::new(cx + 2.5, cy + 1.0), Pos2::new(cx + 5.5, cy - 2.0)], stroke);
-            painter.line_segment([Pos2::new(cx - 5.5, cy + 2.5), Pos2::new(cx + 5.5, cy + 2.5)], stroke);
-            painter.line_segment([Pos2::new(cx - 2.5, cy), Pos2::new(cx - 5.5, cy + 2.5)], stroke);
-            painter.line_segment([Pos2::new(cx - 2.5, cy + 5.0), Pos2::new(cx - 5.5, cy + 2.5)], stroke);
+            line(&[p(-6.0, -3.0), p(4.6, -3.0)], stroke);
+            line(&[p(1.8, -5.8), p(5.2, -3.0), p(1.8, -0.2)], stroke);
+            line(&[p(6.0, 3.0), p(-4.6, 3.0)], stroke);
+            line(&[p(-1.8, 0.2), p(-5.2, 3.0), p(-1.8, 5.8)], stroke);
         }
+        // Knowledge base: open book.
         2 => {
-            let rect = Rect::from_center_size(center, Vec2::new(11.0, 10.0));
-            painter.rect_stroke(rect, Rounding::same(2.0), stroke);
-            painter.line_segment([Pos2::new(cx, cy - 4.0), Pos2::new(cx, cy + 4.0)], Stroke::new(1.0_f32, color));
+            // Left and right pages as shallow curves meeting at the spine.
+            let page = |sign: f32| {
+                let mut points = Vec::new();
+                for i in 0..=6 {
+                    let t = i as f32 / 6.0;
+                    points.push(p(sign * (0.4 + 6.0 * t), -5.2 + 1.1 * (t * std::f32::consts::PI).sin() * 0.4 + 0.9 * t));
+                }
+                points
+            };
+            line(&page(-1.0), stroke);
+            line(&page(1.0), stroke);
+            line(&[p(-6.4, -4.3), p(-6.4, 4.6)], stroke);
+            line(&[p(6.4, -4.3), p(6.4, 4.6)], stroke);
+            let bottom = |sign: f32| {
+                let mut points = Vec::new();
+                for i in 0..=6 {
+                    let t = i as f32 / 6.0;
+                    points.push(p(sign * (0.4 + 6.0 * t), 5.6 - 1.0 * t));
+                }
+                points
+            };
+            line(&bottom(-1.0), stroke);
+            line(&bottom(1.0), stroke);
+            line(&[p(0.0, -4.9), p(0.0, 5.6)], thin);
         }
+        // Skills: four-point sparkle with a small companion star.
         3 => {
-            painter.line_segment([Pos2::new(cx, cy - 6.0), Pos2::new(cx, cy + 6.0)], stroke);
-            painter.line_segment([Pos2::new(cx - 6.0, cy), Pos2::new(cx + 6.0, cy)], stroke);
-            painter.line_segment([Pos2::new(cx - 3.2, cy - 3.2), Pos2::new(cx + 3.2, cy + 3.2)], Stroke::new(1.0_f32, color));
-            painter.line_segment([Pos2::new(cx + 3.2, cy - 3.2), Pos2::new(cx - 3.2, cy + 3.2)], Stroke::new(1.0_f32, color));
+            let sparkle = |c: Pos2, r: f32| {
+                let w = r * 0.34;
+                let points = vec![
+                    Pos2::new(c.x, c.y - r),
+                    Pos2::new(c.x + w, c.y - w),
+                    Pos2::new(c.x + r, c.y),
+                    Pos2::new(c.x + w, c.y + w),
+                    Pos2::new(c.x, c.y + r),
+                    Pos2::new(c.x - w, c.y + w),
+                    Pos2::new(c.x - r, c.y),
+                    Pos2::new(c.x - w, c.y - w),
+                ];
+                painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+            };
+            sparkle(p(-1.2, 0.8), 6.2);
+            sparkle(p(4.8, -4.6), 2.6);
         }
+        // Approvals: shield with check.
         4 => {
-            painter.circle_stroke(center, 5.5, stroke);
-            painter.line_segment([Pos2::new(cx - 2.5, cy), Pos2::new(cx - 0.4, cy + 2.2)], stroke);
-            painter.line_segment([Pos2::new(cx - 0.4, cy + 2.2), Pos2::new(cx + 3.0, cy - 2.2)], stroke);
+            let shield = vec![
+                p(0.0, -6.6),
+                p(5.4, -4.6),
+                p(5.4, 0.6),
+                p(3.4, 4.4),
+                p(0.0, 6.8),
+                p(-3.4, 4.4),
+                p(-5.4, 0.6),
+                p(-5.4, -4.6),
+            ];
+            painter.add(Shape::closed_line(shield.clone(), stroke));
+            for point in &shield {
+                painter.circle_filled(*point, 0.75, color);
+            }
+            line(&[p(-2.6, -0.2), p(-0.7, 1.9), p(2.9, -2.4)], stroke);
         }
+        // Recent tasks: clock.
         5 => {
-            painter.circle_stroke(center, 5.5, stroke);
-            painter.line_segment([center, Pos2::new(cx, cy - 3.4)], stroke);
-            painter.line_segment([center, Pos2::new(cx + 3.0, cy + 1.0)], stroke);
+            painter.circle_stroke(center, 6.3, stroke);
+            line(&[center, p(0.0, -3.8)], stroke);
+            line(&[center, p(3.2, 1.2)], stroke);
+            painter.circle_filled(center, 1.0, color);
         }
+        // Artifacts: document with folded corner and text lines.
+        7 => {
+            let left = cx - 4.8;
+            let right = cx + 4.8;
+            let top = cy - 6.6;
+            let bottom = cy + 6.6;
+            let fold = 3.4;
+            let outline = vec![
+                Pos2::new(left, top),
+                Pos2::new(right - fold, top),
+                Pos2::new(right, top + fold),
+                Pos2::new(right, bottom),
+                Pos2::new(left, bottom),
+            ];
+            painter.add(Shape::closed_line(outline.clone(), stroke));
+            for point in &outline {
+                painter.circle_filled(*point, 0.75, color);
+            }
+            line(
+                &[
+                    Pos2::new(right - fold, top),
+                    Pos2::new(right - fold, top + fold),
+                    Pos2::new(right, top + fold),
+                ],
+                thin,
+            );
+            line(&[p(-2.4, 0.6), p(2.4, 0.6)], thin);
+            line(&[p(-2.4, 3.4), p(1.2, 3.4)], thin);
+        }
+        // Settings: sliders with ring knobs.
         _ => {
-            for (offset, knob) in [(-3.2, -1.5), (0.0, 2.3), (3.2, -2.8)] {
-                painter.line_segment([Pos2::new(cx - 5.5, cy + offset), Pos2::new(cx + 5.5, cy + offset)], stroke);
-                painter.circle_filled(Pos2::new(cx + knob, cy + offset), 1.8, color);
+            for (offset, knob) in [(-4.4, -2.0), (0.0, 2.6), (4.4, -3.2)] {
+                line(&[p(-6.2, offset), p(6.2, offset)], stroke);
+                painter.circle_filled(p(knob, offset), 2.5, theme::panel());
+                painter.circle_stroke(p(knob, offset), 2.5, stroke);
+                painter.circle_filled(p(knob, offset), 0.8, color);
             }
         }
     }
@@ -22896,7 +23123,7 @@ fn sftp_only_placeholder(ui: &mut Ui, tab: &Tab) {
             );
             ui.label(
                 RichText::new(&tab.endpoint)
-                    .font(theme::mono_font(11.5))
+                    .font(theme::mono_font(11.0))
                     .color(theme::muted()),
             );
             ui.add_space(10.0);
@@ -22923,7 +23150,7 @@ fn sftp_only_placeholder(ui: &mut Ui, tab: &Tab) {
             ui.add_space(8.0);
             ui.label(
                 RichText::new("文件会话不申请 PTY / shell，只有服务器文件系统。")
-                    .size(10.5)
+                    .size(10.0)
                     .color(theme::faint()),
             );
         },
@@ -23013,7 +23240,7 @@ fn perf_stat_row(ui: &mut Ui, label: &str, value: &str, color: Color32) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).size(10.0).color(theme::faint()));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add(egui::Label::new(RichText::new(value).size(10.2).color(color)).truncate());
+            ui.add(egui::Label::new(RichText::new(value).size(10.0).color(color)).truncate());
         });
     });
 }
@@ -23024,7 +23251,7 @@ fn perf_system_button(ui: &mut Ui, width: f32, enabled: bool) -> egui::Response 
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 27.0), sense);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, theme::control::MD), sense);
     let hovered = enabled && response.hovered();
     ui.painter().rect_filled(
         rect,
@@ -23044,7 +23271,7 @@ fn perf_system_button(ui: &mut Ui, width: f32, enabled: bool) -> egui::Response 
         rect.center(),
         Align2::CENTER_CENTER,
         i18n::tr("系统信息"),
-        theme::body_font(10.8),
+        theme::body_font(11.0),
         if enabled {
             theme::text_soft()
         } else {
@@ -23086,11 +23313,11 @@ fn perf_gauge(
         ui.label(RichText::new(label).size(11.0).color(theme::text_soft()));
         if !detail.is_empty() {
             ui.add(
-                egui::Label::new(RichText::new(detail).size(9.4).color(theme::faint())).truncate(),
+                egui::Label::new(RichText::new(detail).size(9.0).color(theme::faint())).truncate(),
             );
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(value).font(theme::mono_font(10.6)).color(
+            ui.label(RichText::new(value).font(theme::mono_font(11.0)).color(
                 if fraction.is_some() {
                     color
                 } else {
@@ -23117,7 +23344,7 @@ fn perf_gauge(
 }
 
 fn perf_chart_tab_button(ui: &mut Ui, label: &str, active: bool, width: f32) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 25.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, theme::control::SM), Sense::click());
     if active {
         ui.painter()
             .rect_filled(rect, Rounding::same(6.0), theme::selection());
@@ -23130,9 +23357,9 @@ fn perf_chart_tab_button(ui: &mut Ui, label: &str, active: bool, width: f32) -> 
         Align2::CENTER_CENTER,
         i18n::tr(label),
         if active {
-            theme::heading_font(10.4)
+            theme::heading_font(10.0)
         } else {
-            theme::body_font(10.4)
+            theme::body_font(10.0)
         },
         if active {
             theme::accent_text()
@@ -23183,7 +23410,7 @@ fn perf_chart(
             rect.center(),
             Align2::CENTER_CENTER,
             i18n::tr("等待采样…"),
-            theme::body_font(10.2),
+            theme::body_font(10.0),
             theme::faint(),
         );
     } else {
@@ -23196,14 +23423,14 @@ fn perf_chart(
         Pos2::new(rect.left() + 3.0, rect.top() + 7.0),
         Align2::LEFT_CENTER,
         max_label,
-        theme::mono_font(8.4),
+        theme::mono_font(9.0),
         theme::faint(),
     );
     painter.text(
         Pos2::new(rect.right() - 3.0, rect.bottom() - 6.0),
         Align2::RIGHT_CENTER,
         i18n::tr("最近 3 分钟"),
-        theme::body_font(8.4),
+        theme::body_font(9.0),
         theme::faint(),
     );
 }
@@ -23274,7 +23501,7 @@ fn perf_disk_row(ui: &mut Ui, disk: &DiskUsage) {
                         format_bytes(available),
                         format_bytes(disk.total)
                     ))
-                    .font(theme::mono_font(9.2))
+                    .font(theme::mono_font(9.0))
                     .color(if low_space {
                         theme::danger()
                     } else {
@@ -23454,7 +23681,7 @@ fn connector_form_row(
     add: impl FnOnce(&mut Ui),
 ) {
     if layout.stacked {
-        ui.label(RichText::new(label).size(11.5).color(theme::muted()));
+        ui.label(RichText::new(label).size(11.0).color(theme::muted()));
         ui.add_space(3.0);
         add(ui);
         ui.add_space(10.0);
@@ -23464,7 +23691,7 @@ fn connector_form_row(
 }
 
 fn status_separator(ui: &mut Ui) {
-    ui.label(RichText::new("|").size(10.5).color(theme::faint()));
+    ui.label(RichText::new("|").size(10.0).color(theme::faint()));
 }
 
 fn main_view_for_tab(view: MainView, sftp_only: bool) -> MainView {
@@ -23487,8 +23714,7 @@ fn paint_logo_glyph(painter: &egui::Painter, rect: Rect, scale: f32) {
     let right = rect.left() + rect.width() * 0.52;
     let top = rect.top() + rect.height() * 0.27;
     let bottom = rect.bottom() - rect.height() * 0.27;
-    painter.line_segment([Pos2::new(left, top), mid], stroke);
-    painter.line_segment([mid, Pos2::new(left, bottom)], stroke);
+    widgets::paint_icon_line(painter, &[Pos2::new(left, top), mid, Pos2::new(left, bottom)], stroke);
     let _ = right;
     painter.line_segment(
         [
@@ -23716,7 +23942,7 @@ fn search_field(ui: &mut Ui, value: &mut String) -> egui::Response {
                     egui::TextEdit::singleline(value)
                         .frame(false)
                         .hint_text(RichText::new("搜索主机、用户或文件夹").color(theme::faint()))
-                        .font(theme::body_font(11.8))
+                        .font(theme::body_font(12.0))
                         .margin(Margin::symmetric(0.0, 0.0))
                         .desired_width(f32::INFINITY),
                 )
@@ -23727,7 +23953,7 @@ fn search_field(ui: &mut Ui, value: &mut String) -> egui::Response {
 }
 
 fn group_row(ui: &mut Ui, name: &str, count: usize, collapsed: bool, width: f32) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 29.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, theme::control::MD), Sense::click());
     let hovered = response.hovered();
     if hovered {
         ui.painter()
@@ -23758,7 +23984,7 @@ fn group_row(ui: &mut Ui, name: &str, count: usize, collapsed: bool, width: f32)
         Pos2::new(rect.left() + 37.0, center_y),
         Align2::LEFT_CENTER,
         name,
-        FontId::proportional(11.3),
+        FontId::proportional(11.0),
         if hovered {
             theme::text()
         } else {
@@ -23769,7 +23995,7 @@ fn group_row(ui: &mut Ui, name: &str, count: usize, collapsed: bool, width: f32)
         Pos2::new(rect.right() - 8.0, center_y),
         Align2::RIGHT_CENTER,
         count.to_string(),
-        theme::mono_font(9.5),
+        theme::mono_font(9.0),
         theme::faint(),
     );
     let enabled = ui.is_enabled();
@@ -23860,7 +24086,7 @@ fn host_row(
         Pos2::new(text_x, rect.bottom() - 11.0),
         Align2::LEFT_CENTER,
         profile.endpoint(),
-        theme::mono_font(9.5),
+        theme::mono_font(9.0),
         if highlighted {
             theme::accent_text()
         } else {
@@ -23907,7 +24133,7 @@ fn manager_table_header(ui: &mut Ui, width: f32) {
     let cols = manager_columns(width);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
     let painter = ui.painter();
-    let font = FontId::proportional(9.8);
+    let font = FontId::proportional(10.0);
     let color = theme::muted();
     let left = rect.left();
     let y = rect.center().y;
@@ -24012,7 +24238,7 @@ fn manager_folder_row(
         Pos2::new(name_x, center_y),
         Align2::LEFT_CENTER,
         name,
-        FontId::proportional(11.8),
+        FontId::proportional(12.0),
         if selected {
             theme::text()
         } else {
@@ -24023,7 +24249,7 @@ fn manager_folder_row(
         Pos2::new(rect.right() - 8.0, center_y),
         Align2::RIGHT_CENTER,
         if ui_en() { format!("{count}") } else { format!("{count} 台") },
-        FontId::proportional(9.4),
+        FontId::proportional(9.0),
         theme::faint(),
     );
     if enabled && response.has_focus() {
@@ -24113,7 +24339,7 @@ fn manager_host_row(
         Pos2::new(left + cols.host_x, y),
         Align2::LEFT_CENTER,
         &profile.host,
-        theme::mono_font(10.7),
+        theme::mono_font(11.0),
         if highlighted {
             theme::accent_text()
         } else {
@@ -24124,7 +24350,7 @@ fn manager_host_row(
         Pos2::new(left + cols.port_right, y),
         Align2::RIGHT_CENTER,
         profile.port.to_string(),
-        theme::mono_font(10.5),
+        theme::mono_font(10.0),
         theme::text_dim(),
     );
     let user_clip = Rect::from_min_max(
@@ -24135,7 +24361,7 @@ fn manager_host_row(
         Pos2::new(left + cols.user_x, y),
         Align2::LEFT_CENTER,
         &profile.username,
-        theme::mono_font(10.7),
+        theme::mono_font(11.0),
         theme::text_dim(),
     );
     if enabled && response.has_focus() {
@@ -24421,7 +24647,7 @@ fn draw_approval_record_card(
                     ui.add(
                         egui::Label::new(
                             RichText::new(&record.command)
-                                .font(theme::mono_font(9.8))
+                                .font(theme::mono_font(10.0))
                                 .color(theme::text()),
                         )
                         .wrap(),
@@ -24436,7 +24662,7 @@ fn draw_approval_record_card(
                         record.status.detail(),
                         record.session_id
                     ) })
-                    .size(9.3)
+                    .size(9.0)
                     .color(color),
                 )
                 .wrap(),
@@ -24451,7 +24677,7 @@ fn draw_approval_record_card(
                     ui.add(
                         egui::Label::new(
                             RichText::new(if ui_en() { format!("{label}: {value}") } else { format!("{label}：{value}") })
-                                .size(9.2)
+                                .size(9.0)
                                 .color(theme::text_dim()),
                         )
                         .wrap(),
@@ -24466,7 +24692,7 @@ fn draw_approval_record_card(
                 ui.add(
                     egui::Label::new(
                         RichText::new(if ui_en() { format!("Record: {detail}") } else { format!("记录：{detail}") })
-                            .size(9.1)
+                            .size(9.0)
                             .color(theme::muted()),
                     )
                     .wrap(),
@@ -24675,7 +24901,7 @@ fn quick_row(ui: &mut Ui, profile: &ServerProfile, time_text: &str, width: f32) 
         Pos2::new(text_x, rect.top() + 14.0),
         egui::Align2::LEFT_CENTER,
         &profile.name,
-        FontId::proportional(12.3),
+        FontId::proportional(12.0),
         if hovered {
             theme::text()
         } else {
@@ -24693,7 +24919,7 @@ fn quick_row(ui: &mut Ui, profile: &ServerProfile, time_text: &str, width: f32) 
         Pos2::new(rect.right() - 52.0, center_y),
         egui::Align2::RIGHT_CENTER,
         time_text,
-        FontId::proportional(10.2),
+        FontId::proportional(10.0),
         theme::faint(),
     );
     ui.painter().text(
@@ -24800,18 +25026,35 @@ fn paint_tab(ui: &mut Ui, tab: &Tab, active: bool) -> egui::Response {
                 && pos.y <= rect.bottom()
         })
         .unwrap_or(false);
-    ui.painter().text(
-        close_center,
-        Align2::CENTER_CENTER,
-        "×",
-        FontId::proportional(10.0),
-        if pointer_near_close && hovered {
-            theme::text()
-        } else if active {
-            theme::text_dim()
-        } else {
-            theme::muted()
-        },
+    // Vector close glyph (the × character renders at font-dependent weight).
+    if pointer_near_close && hovered {
+        ui.painter()
+            .circle_filled(close_center, 8.0, theme::hover_bg());
+    }
+    let close_color = if pointer_near_close && hovered {
+        theme::text()
+    } else if active {
+        theme::text_dim()
+    } else {
+        theme::muted()
+    };
+    let close_half = 3.4;
+    let close_stroke = Stroke::new(widgets::icon_stroke(13.0), close_color);
+    widgets::paint_icon_line(
+        ui.painter(),
+        &[
+            close_center + Vec2::new(-close_half, -close_half),
+            close_center + Vec2::new(close_half, close_half),
+        ],
+        close_stroke,
+    );
+    widgets::paint_icon_line(
+        ui.painter(),
+        &[
+            close_center + Vec2::new(close_half, -close_half),
+            close_center + Vec2::new(-close_half, close_half),
+        ],
+        close_stroke,
     );
     if ui.is_enabled() && response.has_focus() {
         crate::ui::components::focus_ring(
@@ -24896,7 +25139,7 @@ fn split_terminal_header(ui: &mut Ui, tab: &Tab, active: bool) -> bool {
                 };
                 let _ = widgets::dot(ui, color, 2.1);
                 ui.add(
-                    egui::Label::new(RichText::new(&tab.title).size(11.2).color(if active {
+                    egui::Label::new(RichText::new(&tab.title).size(11.0).color(if active {
                         theme::text()
                     } else {
                         theme::text_dim()
@@ -24906,7 +25149,7 @@ fn split_terminal_header(ui: &mut Ui, tab: &Tab, active: bool) -> bool {
                 if width >= 380.0 {
                     ui.label(
                         RichText::new(&tab.endpoint)
-                            .font(theme::mono_font(9.4))
+                            .font(theme::mono_font(9.0))
                             .color(theme::faint()),
                     );
                 }
@@ -24914,11 +25157,11 @@ fn split_terminal_header(ui: &mut Ui, tab: &Tab, active: bool) -> bool {
                     if active {
                         ui.label(
                             RichText::new("输入中")
-                                .size(9.6)
+                                .size(10.0)
                                 .color(theme::accent_text()),
                         );
                     } else {
-                        ui.label(RichText::new("点击切换").size(9.4).color(theme::faint()));
+                        ui.label(RichText::new("点击切换").size(9.0).color(theme::faint()));
                     }
                 });
             });
@@ -25007,14 +25250,14 @@ fn terminal_bar(
                     widgets::dot(ui, state_color, 2.1);
                     ui.label(
                         RichText::new(format!("bash · {endpoint}"))
-                            .font(theme::mono_font(10.2))
+                            .font(theme::mono_font(10.0))
                             .color(theme::text_dim()),
                     );
                     if inner_width > 720.0 {
                         bar_separator(ui);
                         ui.label(
                             RichText::new(format!("{cols} × {rows}"))
-                                .size(10.2)
+                                .size(10.0)
                                 .color(theme::faint()),
                         );
                     }
@@ -25022,7 +25265,7 @@ fn terminal_bar(
                         bar_separator(ui);
                         ui.label(
                             RichText::new("xterm-256color · UTF-8")
-                                .size(10.2)
+                                .size(10.0)
                                 .color(theme::faint()),
                         );
                     }
@@ -25035,7 +25278,7 @@ fn terminal_bar(
                             ConnState::Ready => (theme::ok(), "在线"),
                         };
                         let _ = widgets::dot(ui, color, 2.3);
-                        ui.label(RichText::new(state).size(10.4).color(color));
+                        ui.label(RichText::new(state).size(10.0).color(color));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if scroll > 0
@@ -25108,7 +25351,7 @@ fn terminal_bar(
                                 );
                                 ui.label(
                                     RichText::new("选中终端文字保存为命令，或点下方新建")
-                                        .size(10.5)
+                                        .size(10.0)
                                         .color(theme::faint()),
                                 );
                             }
@@ -25177,7 +25420,7 @@ fn terminal_bar(
                             if scrollback > 0 {
                                 ui.label(
                                     RichText::new(if ui_en() { format!("Scrollback {scrollback} lines") } else { format!("回滚 {scrollback} 行") })
-                                        .size(10.2)
+                                        .size(10.0)
                                         .color(theme::faint()),
                                 );
                             }
@@ -25205,7 +25448,7 @@ fn terminal_bar(
 }
 
 fn bar_separator(ui: &mut Ui) {
-    ui.label(RichText::new("|").size(10.4).color(theme::soft()));
+    ui.label(RichText::new("|").size(10.0).color(theme::soft()));
 }
 
 #[cfg(test)]
@@ -26078,6 +26321,33 @@ mod server_info_tests {
 
         // A key change triggers a restart.
         assert!(worker_settings_changed(&ai, &ai, &agent, &agent, key, "key-2"));
+
+        // Toggling context-clearing policy alone must not restart the
+        // worker (restarting would drop the context being kept).
+        let mut policy_changed = agent.clone();
+        policy_changed.clear_context_on_target_change = false;
+        assert!(!worker_settings_changed(
+            &ai,
+            &ai,
+            &agent,
+            &policy_changed,
+            key,
+            key
+        ));
+    }
+
+    #[test]
+    fn context_isolation_follows_clear_switch() {
+        // Switch on (default): removing a selected target with existing
+        // conversation isolates the context.
+        assert!(should_isolate_context_on_target_removed(true, true, true, true));
+        // Switch off: context is retained across deselect/close.
+        assert!(!should_isolate_context_on_target_removed(false, true, true, true));
+        // Nothing removed / nothing selected / empty conversation: no-op
+        // either way.
+        assert!(!should_isolate_context_on_target_removed(true, false, true, true));
+        assert!(!should_isolate_context_on_target_removed(true, true, false, true));
+        assert!(!should_isolate_context_on_target_removed(true, true, true, false));
     }
 
     #[test]

@@ -182,7 +182,7 @@ pub fn search_bar(ui: &mut egui::Ui, buffer: &mut TerminalBuffer, state: &mut Te
                                 .hint_text(
                                     RichText::new("搜索终端输出（含回滚）").color(theme::faint()),
                                 )
-                                .font(theme::body_font(11.5))
+                                .font(theme::body_font(11.0))
                                 .margin(egui::Margin::symmetric(0.0, 0.0))
                                 .desired_width((bar_width - 330.0).clamp(110.0, 230.0)),
                         )
@@ -214,7 +214,7 @@ pub fn search_bar(ui: &mut egui::Ui, buffer: &mut TerminalBuffer, state: &mut Te
                 };
                 ui.label(
                     RichText::new(format!("{current} / {total}"))
-                        .font(theme::mono_font(10.5))
+                        .font(theme::mono_font(10.0))
                         .color(if total > 0 {
                             theme::accent_text()
                         } else {

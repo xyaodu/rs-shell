@@ -346,10 +346,56 @@ pub mod radius {
     pub const FULL: f32 = 999.0;
 }
 
+/// Type scale. Every hard-coded font size in the shell sits on this scale;
+/// the dense workbench UI lives at 9–14, headings step up from there.
+/// User-configured UI/terminal font sizes are settings, not scale values,
+/// and are not snapped.
+pub mod text_size {
+    pub const MICRO: f32 = 9.0;
+    pub const CAPTION: f32 = 10.0;
+    pub const SMALL: f32 = 11.0;
+    pub const BODY: f32 = 12.0;
+    pub const SUBTITLE: f32 = 13.0;
+    pub const TITLE: f32 = 14.0;
+    pub const HEADING: f32 = 16.0;
+    pub const HEADING_LG: f32 = 18.0;
+    pub const DISPLAY: f32 = 20.0;
+    pub const DISPLAY_LG: f32 = 24.0;
+    pub const HERO: f32 = 28.0;
+}
+
+/// Snap a caller-supplied font size onto [`text_size`] (nearest step, ties
+/// to the smaller step so dense layouts keep their proportions).
+pub fn snap_text_size(size: f32) -> f32 {
+    const SCALE: [f32; 11] = [
+        text_size::MICRO,
+        text_size::CAPTION,
+        text_size::SMALL,
+        text_size::BODY,
+        text_size::SUBTITLE,
+        text_size::TITLE,
+        text_size::HEADING,
+        text_size::HEADING_LG,
+        text_size::DISPLAY,
+        text_size::DISPLAY_LG,
+        text_size::HERO,
+    ];
+    SCALE
+        .into_iter()
+        .min_by(|a, b| {
+            (a - size)
+                .abs()
+                .total_cmp(&(b - size).abs())
+                .then(a.total_cmp(b))
+        })
+        .unwrap_or(text_size::BODY)
+}
+
 /// Control, chrome and row heights shared by the shell and components.
+/// Buttons use exactly SM / MD / LG; icon-only buttons use SM or MD.
 pub mod control {
-    pub const SM: f32 = 26.0;
-    pub const MD: f32 = 30.0;
+    pub const SM: f32 = 24.0;
+    pub const MD: f32 = 28.0;
     pub const LG: f32 = 34.0;
     pub const ICON: f32 = 28.0;
     pub const ROW: f32 = 32.0;
@@ -378,6 +424,20 @@ pub mod control {
     pub const ARTIFACTS_MAX: f32 = 440.0;
     pub const SFTP_DOCK_DEFAULT: f32 = 240.0;
     pub const SFTP_DOCK_MIN: f32 = 160.0;
+}
+
+/// Snap a caller-supplied button height onto the control scale
+/// (SM 24 / MD 28 / LG 34), so one-off heights cannot drift off-system.
+pub fn snap_control_height(height: f32) -> f32 {
+    [control::SM, control::MD, control::LG]
+        .into_iter()
+        .min_by(|a, b| {
+            (a - height)
+                .abs()
+                .total_cmp(&(b - height).abs())
+                .then(a.total_cmp(b))
+        })
+        .unwrap_or(control::MD)
 }
 
 /// Interaction timings. egui is immediate mode; these are the durations used
@@ -1020,6 +1080,21 @@ mod token_tests {
     fn contrast(a: Color32, b: Color32) -> f32 {
         let (la, lb) = (luminance(a), luminance(b));
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn type_and_control_scales_snap_legacy_values() {
+        assert_eq!(snap_text_size(8.3), text_size::MICRO);
+        assert_eq!(snap_text_size(10.5), text_size::CAPTION);
+        assert_eq!(snap_text_size(11.6), text_size::BODY);
+        assert_eq!(snap_text_size(12.5), text_size::BODY);
+        assert_eq!(snap_text_size(17.0), text_size::HEADING);
+        assert_eq!(snap_text_size(29.0), text_size::HERO);
+        assert_eq!(snap_control_height(22.0), control::SM);
+        assert_eq!(snap_control_height(23.0), control::SM);
+        assert_eq!(snap_control_height(27.0), control::MD);
+        assert_eq!(snap_control_height(30.0), control::MD);
+        assert_eq!(snap_control_height(38.0), control::LG);
     }
 
     #[test]
