@@ -2,6 +2,23 @@
 
 本项目的显著变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- **导入 ssh config**：工具与自动化 → 导入连接，解析 Host/HostName/User/Port/IdentityFile/ProxyJump，预览勾选后导入，私钥只引用路径；ProxyJump 支持已保存连接名或 `user@host[:port]`，经跳板机 direct-tcpip 通道连接，连接编辑器也可填写。
+- **Linux 版**：Release 新增 Linux x86_64 tar.gz（与 Windows/macOS 一同生成 SHA256SUMS）；Linux 凭据用 AES-256-GCM + 0600 密钥文件加密存储，界面字体自动加载系统 Noto Sans CJK。
+- **配置加密备份**：口令加密导出/导入全部配置（AES-256-GCM + PBKDF2-HMAC-SHA256 60 万次），凭据默认不包含、可选包含。
+- **多主机广播执行**：勾选已连接终端输入一条命令，审批卡逐台列出目标与风险评估，取消勾选的主机跳过，批准后才发送。
+- **更多只读 API 连接器**：Docker（容器列表/详情/日志/镜像/info）与 GitHub（仓库/Issue/工作流运行）固定 GET 只读工具，各配独立查询技能 docker-query / github-query。
+- **巡检任务**：定时只读命令检查（同一套 Rust 只读白名单校验，执行前复检），异常时提醒；目标主机未连接时跳过本轮。
+- **命令片段库**：`{{变量}}` 占位渲染后填入终端输入行，不自动执行。
+- **快捷键自定义与命令面板**：Ctrl+P 打开命令面板（Ctrl+K 保留），常用动作可改键、保存时查冲突；面板可搜工具/广播/片段/巡检入口。
+- **终端配色导入**：支持 .itermcolors 与 Alacritty colors 段，应用到终端前景/背景/光标与 16 色 ANSI。
+- **SFTP 增强**：上传/下载按已有部分文件断点续传，传输队列可暂停/继续/取消/重试（取消保留部分文件）。
+- **通知集成**：巡检异常等事件可走系统提醒与企业微信/钉钉/飞书 Webhook，默认关闭。
+- **监控优化**：采样间隔失败退避、数据过期提示、CPU/内存/磁盘 75%/90% 警告与临界高亮。
+
 ## [1.5.0] - 2027-01-01
 
 ### 新增

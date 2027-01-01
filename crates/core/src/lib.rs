@@ -12,18 +12,26 @@
 
 pub mod agent;
 pub mod ai;
-pub mod api_connectors;
 pub mod analysis;
+pub mod api_connectors;
+pub mod backup;
 pub mod config;
+pub mod import_sources;
+pub mod inspection;
+pub mod keymap;
 pub mod knowledge;
 pub mod mcp;
 pub mod monitor;
+pub mod notify;
 pub mod safety;
 pub mod sftp;
 pub mod skill_import;
 pub mod skills;
+pub mod snippets;
 pub mod ssh;
+pub mod ssh_config;
 pub mod terminal;
+pub mod theme_import;
 pub mod update;
 
 pub use config::{

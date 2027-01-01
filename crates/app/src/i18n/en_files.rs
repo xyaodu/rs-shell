@@ -103,6 +103,9 @@ pub fn lookup(zh: &str) -> Option<&'static str> {
         "修改时间" => "Modified",
         "完成" => "Done",
         "失败" => "Failed",
+        "暂停" => "Pause",
+        "继续" => "Resume",
+        "已暂停" => "Paused",
 
         // ------------------------------------------------------------------
         // Server monitor panel.
@@ -253,8 +256,14 @@ mod tests {
                 "The command was typed into the terminal, but a return to the prompt was not confirmed within 125 seconds; it may still be running or waiting for input."
             )
         );
-        assert_eq!(lookup("加密凭据格式无效"), Some("Invalid encrypted credential format"));
-        assert_eq!(lookup("背景图尺寸为 0"), Some("Background image has zero size"));
+        assert_eq!(
+            lookup("加密凭据格式无效"),
+            Some("Invalid encrypted credential format")
+        );
+        assert_eq!(
+            lookup("背景图尺寸为 0"),
+            Some("Background image has zero size")
+        );
     }
 
     #[test]

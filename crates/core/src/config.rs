@@ -132,6 +132,10 @@ pub struct ServerProfile {
     /// sort the quick/recent list on the start page.
     #[serde(default)]
     pub last_connected_at: u64,
+    /// Optional ProxyJump hop (`user@host[:port]` or another profile name),
+    /// imported from ssh config or typed by hand. Empty = direct connection.
+    #[serde(default)]
+    pub proxy_jump: String,
 }
 
 impl ServerProfile {
@@ -151,6 +155,7 @@ impl ServerProfile {
             note: String::new(),
             known_host_key: None,
             last_connected_at: 0,
+            proxy_jump: String::new(),
         }
     }
 
@@ -307,7 +312,10 @@ impl TunnelRule {
                 "远端 {}:{}  →  本地 {}:{}",
                 self.bind_host, self.bind_port, self.target_host, self.target_port
             ),
-            TunnelKind::Dynamic => format!("本地 SOCKS5 {}:{} → 动态目标", self.bind_host, self.bind_port),
+            TunnelKind::Dynamic => format!(
+                "本地 SOCKS5 {}:{} → 动态目标",
+                self.bind_host, self.bind_port
+            ),
         }
     }
 }
@@ -950,7 +958,10 @@ pub enum ConnectorKind {
     Api,
 }
 
-/// First-batch API connector services. All tools are read-only queries.
+/// API connector services. All tools are read-only queries. Persisted as
+/// snake_case (`cloud_native` / `prometheus` / `loki` / `tempo` /
+/// `docker` / `github`); older configs without the newer variants keep
+/// deserializing unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiServiceKind {
@@ -960,6 +971,13 @@ pub enum ApiServiceKind {
     Prometheus,
     Loki,
     Tempo,
+    /// Docker Engine API, read-only (list/inspect/logs/info/images only).
+    Docker,
+    /// GitHub REST API, read-only. `rename_all` would spell this
+    /// `git_hub`, so pin the persisted name to `github` (accepting the
+    /// snake_case spelling as an alias for robustness).
+    #[serde(rename = "github", alias = "git_hub")]
+    GitHub,
 }
 
 impl ApiServiceKind {
@@ -969,6 +987,8 @@ impl ApiServiceKind {
             ApiServiceKind::Prometheus => "Prometheus 监控",
             ApiServiceKind::Loki => "Loki 日志",
             ApiServiceKind::Tempo => "Tempo 链路",
+            ApiServiceKind::Docker => "Docker 容器",
+            ApiServiceKind::GitHub => "GitHub 仓库",
         }
     }
 
@@ -978,6 +998,8 @@ impl ApiServiceKind {
             ApiServiceKind::Prometheus => "http://127.0.0.1:9090",
             ApiServiceKind::Loki => "http://127.0.0.1:3100",
             ApiServiceKind::Tempo => "http://127.0.0.1:3200",
+            ApiServiceKind::Docker => "http://127.0.0.1:2375",
+            ApiServiceKind::GitHub => "https://api.github.com",
         }
     }
 }
@@ -1197,6 +1219,23 @@ pub struct AppConfig {
     /// credentials always come from the live SSH session they reuse.
     #[serde(default)]
     pub tunnels: Vec<TunnelRule>,
+    /// Command snippet library (fill-in only, never auto-executed).
+    #[serde(default)]
+    pub snippets: Vec<crate::snippets::Snippet>,
+    /// Scheduled read-only inspection tasks.
+    #[serde(default)]
+    pub inspections: Vec<crate::inspection::InspectionTask>,
+    /// Notification integration (off by default).
+    #[serde(default)]
+    pub notify: crate::notify::NotifySettings,
+    /// Custom keybindings; empty = built-in defaults.
+    #[serde(default)]
+    pub keybindings: Vec<crate::keymap::KeyBinding>,
+    /// Imported terminal colour palettes and the active one (by name).
+    #[serde(default)]
+    pub terminal_palettes: Vec<crate::theme_import::TerminalPalette>,
+    #[serde(default)]
+    pub active_terminal_palette: String,
 }
 
 impl Default for AppConfig {
@@ -1212,6 +1251,12 @@ impl Default for AppConfig {
             commands: Vec::new(),
             connection_folders: Vec::new(),
             tunnels: Vec::new(),
+            snippets: Vec::new(),
+            inspections: Vec::new(),
+            notify: crate::notify::NotifySettings::default(),
+            keybindings: Vec::new(),
+            terminal_palettes: Vec::new(),
+            active_terminal_palette: String::new(),
         }
     }
 }
@@ -1263,7 +1308,8 @@ impl AppConfig {
     /// keep `ai` in sync with the active provider. Idempotent.
     fn normalize_ai_providers(&mut self) {
         if self.ai_providers.is_empty() {
-            self.ai_providers.push(AiProvider::from_ai_settings(&self.ai));
+            self.ai_providers
+                .push(AiProvider::from_ai_settings(&self.ai));
         }
         for provider in &mut self.ai_providers {
             provider.id = provider.id.trim().to_string();
@@ -1341,7 +1387,11 @@ impl AppConfig {
         self.ai.api_key_env = provider.api_key_env.clone();
         self.ai.model = provider.model.clone();
         let models = provider.effective_models();
-        self.ai.model_choices = if models.is_empty() { None } else { Some(models) };
+        self.ai.model_choices = if models.is_empty() {
+            None
+        } else {
+            Some(models)
+        };
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -1515,7 +1565,7 @@ mod tests {
         cfg.ui.show_perf_rail = false;
         cfg.ui.perf_rail_width = 270.0;
         cfg.ui.connection_manager_height = 640.0;
-    cfg.ai.deepseek_thinking = ReasoningEffort::Off;
+        cfg.ai.deepseek_thinking = ReasoningEffort::Off;
         cfg.commands.push(CustomCommand::new("磁盘占用", "df -hT"));
         cfg.connection_folders.push("生产环境/数据库".to_string());
         cfg.save(&path).unwrap();
@@ -1537,7 +1587,7 @@ mod tests {
         assert_eq!(loaded.commands[0].command, "df -hT");
         assert_eq!(loaded.connection_folders, vec!["生产环境/数据库"]);
         assert!(loaded.ui.download_dir_or_default().ends_with("rs-shell"));
-    assert_eq!(loaded.ai.deepseek_thinking, ReasoningEffort::Off);
+        assert_eq!(loaded.ai.deepseek_thinking, ReasoningEffort::Off);
     }
 
     #[test]
@@ -1553,11 +1603,11 @@ mod tests {
         assert!(cfg.ai.is_deepseek());
         assert_eq!(cfg.ai.model, "deepseek-flash");
         assert_eq!(cfg.ai.base_url, "https://api.deepseek.com");
-    assert_eq!(
-        cfg.ai.deepseek_thinking,
-        ReasoningEffort::High,
-        "missing field defaults to thinking enabled"
-    );
+        assert_eq!(
+            cfg.ai.deepseek_thinking,
+            ReasoningEffort::High,
+            "missing field defaults to thinking enabled"
+        );
         assert_eq!(
             cfg.ai.context_window, 32_768,
             "missing context window defaults to 32K"
@@ -1585,7 +1635,10 @@ mod tests {
         assert_eq!(cfg.active_ai_provider, "default");
         assert_eq!(cfg.ai_providers[0].name, "DeepSeek");
         assert_eq!(cfg.ai_providers[0].preset, "deepseek");
-        assert_eq!(cfg.ai_providers[0].models, vec!["deepseek-flash", "deepseek-v4-pro"]);
+        assert_eq!(
+            cfg.ai_providers[0].models,
+            vec!["deepseek-flash", "deepseek-v4-pro"]
+        );
         assert_eq!(cfg.ai_providers[0].model, "deepseek-flash");
 
         cfg.ai_providers.push(AiProvider {
@@ -1602,7 +1655,10 @@ mod tests {
         assert_eq!(cfg.ai.base_url, "https://open.bigmodel.cn/api/paas/v4");
         assert_eq!(cfg.ai.model, "glm-4.6");
         assert_eq!(cfg.ai.api_key_env, "ZHIPU_API_KEY");
-        assert_eq!(cfg.ai.model_choices.as_deref(), Some(&["glm-4.6".to_string()][..]));
+        assert_eq!(
+            cfg.ai.model_choices.as_deref(),
+            Some(&["glm-4.6".to_string()][..])
+        );
 
         // Round-trip keeps every provider, not only the active one.
         let json = serde_json::to_string(&cfg).unwrap();
@@ -1666,7 +1722,10 @@ mod tests {
         local.target_port = 5432;
         assert!(local.validate().is_ok());
         assert_eq!(local.display_name(), "127.0.0.1:8080");
-        assert_eq!(local.route_summary(), "本地 127.0.0.1:8080  →  db.internal:5432");
+        assert_eq!(
+            local.route_summary(),
+            "本地 127.0.0.1:8080  →  db.internal:5432"
+        );
 
         let mut remote = TunnelRule::new(profile_id, TunnelKind::Remote);
         remote.bind_host = "0.0.0.0".into();
@@ -1716,19 +1775,31 @@ mod tests {
     #[test]
     fn ui_language_parses_aliases_and_falls_back_to_chinese() {
         use serde_json::from_str;
-        assert_eq!(from_str::<UiLanguage>("\"zh-CN\"").unwrap(), UiLanguage::ZhCn);
+        assert_eq!(
+            from_str::<UiLanguage>("\"zh-CN\"").unwrap(),
+            UiLanguage::ZhCn
+        );
         assert_eq!(from_str::<UiLanguage>("\"zh\"").unwrap(), UiLanguage::ZhCn);
-        assert_eq!(from_str::<UiLanguage>("\"ZH_cn\"").unwrap(), UiLanguage::ZhCn);
+        assert_eq!(
+            from_str::<UiLanguage>("\"ZH_cn\"").unwrap(),
+            UiLanguage::ZhCn
+        );
         assert_eq!(from_str::<UiLanguage>("\"en-US\"").unwrap(), UiLanguage::En);
         assert_eq!(from_str::<UiLanguage>("\"en\"").unwrap(), UiLanguage::En);
         assert_eq!(from_str::<UiLanguage>("\"EN_US\"").unwrap(), UiLanguage::En);
         // Unknown or malformed values never fail; they fall back to Chinese.
-        assert_eq!(from_str::<UiLanguage>("\"klingon\"").unwrap(), UiLanguage::ZhCn);
+        assert_eq!(
+            from_str::<UiLanguage>("\"klingon\"").unwrap(),
+            UiLanguage::ZhCn
+        );
         assert_eq!(from_str::<UiLanguage>("123").unwrap(), UiLanguage::ZhCn);
         assert_eq!(from_str::<UiLanguage>("null").unwrap(), UiLanguage::ZhCn);
         assert_eq!(from_str::<UiLanguage>("true").unwrap(), UiLanguage::ZhCn);
         // Serialization writes the canonical codes.
-        assert_eq!(serde_json::to_string(&UiLanguage::ZhCn).unwrap(), "\"zh-CN\"");
+        assert_eq!(
+            serde_json::to_string(&UiLanguage::ZhCn).unwrap(),
+            "\"zh-CN\""
+        );
         assert_eq!(serde_json::to_string(&UiLanguage::En).unwrap(), "\"en-US\"");
     }
 
@@ -1751,12 +1822,7 @@ mod tests {
         assert!(loaded.ui.hidden_skills.contains("dangerous-skill"));
         assert!(loaded.ui.hidden_skills.contains("alpha"));
         // BTreeSet keeps names in sorted order.
-        let ordered: Vec<&str> = loaded
-            .ui
-            .hidden_skills
-            .iter()
-            .map(String::as_str)
-            .collect();
+        let ordered: Vec<&str> = loaded.ui.hidden_skills.iter().map(String::as_str).collect();
         assert_eq!(ordered, vec!["alpha", "dangerous-skill"]);
     }
 
@@ -1849,7 +1915,10 @@ mod tests {
             std::fs::create_dir_all(&new).unwrap();
             std::fs::write(new.join("config.json"), "{}").unwrap();
             assert_eq!(resolve_config_path(&dir, None), new.join("config.json"));
-            assert!(legacy.join("config.json").exists(), "legacy data must survive");
+            assert!(
+                legacy.join("config.json").exists(),
+                "legacy data must survive"
+            );
         } else {
             // Case-insensitive filesystem: `rs-shell` and `RS-shell` are the
             // same directory, so the fallback is a no-op and no data can be
@@ -1885,7 +1954,10 @@ mod tests {
         let decoded: AgentSettings = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.connectors, agent.connectors);
         assert_eq!(decoded.connectors[0].skills, ["logs", "release"]);
-        assert_eq!(decoded.connectors[0].mcp_command, agent.connectors[0].mcp_command);
+        assert_eq!(
+            decoded.connectors[0].mcp_command,
+            agent.connectors[0].mcp_command
+        );
     }
 
     #[test]
@@ -1916,5 +1988,34 @@ mod tests {
             assert_eq!(decoded, connector);
             assert_eq!(decoded.shows_skill_binding(), with_skill);
         }
+    }
+
+    #[test]
+    fn api_service_kind_serde_names_are_stable() {
+        // Existing persisted names must not change; new services follow
+        // snake_case, with GitHub pinned to "github" (not "git_hub").
+        for (kind, name) in [
+            (ApiServiceKind::CloudNative, "\"cloud_native\""),
+            (ApiServiceKind::Prometheus, "\"prometheus\""),
+            (ApiServiceKind::Loki, "\"loki\""),
+            (ApiServiceKind::Tempo, "\"tempo\""),
+            (ApiServiceKind::Docker, "\"docker\""),
+            (ApiServiceKind::GitHub, "\"github\""),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), name);
+            assert_eq!(serde_json::from_str::<ApiServiceKind>(name).unwrap(), kind);
+        }
+        assert_eq!(
+            serde_json::from_str::<ApiServiceKind>("\"git_hub\"").unwrap(),
+            ApiServiceKind::GitHub
+        );
+        assert_eq!(
+            ApiServiceKind::Docker.default_base_url(),
+            "http://127.0.0.1:2375"
+        );
+        assert_eq!(
+            ApiServiceKind::GitHub.default_base_url(),
+            "https://api.github.com"
+        );
     }
 }

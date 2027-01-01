@@ -3429,6 +3429,7 @@ dependencies = [
  "dirs",
  "futures-util",
  "reqwest",
+ "ring",
  "russh",
  "russh-sftp",
  "serde",
@@ -3444,6 +3445,8 @@ dependencies = [
 name = "rs-shell-dpapi"
 version = "1.5.0"
 dependencies = [
+ "aes-gcm",
+ "dirs",
  "security-framework",
  "uuid",
  "windows-sys 0.59.0",

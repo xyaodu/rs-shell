@@ -18,6 +18,7 @@ futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "stream"] }
 rfd = "0.15"
+ring = "0.17"
 russh = { version = "0.66", default-features = false, features = [
   "ring",
   "cipher-aes-cbc",

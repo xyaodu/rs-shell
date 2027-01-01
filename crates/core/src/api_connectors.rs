@@ -1,5 +1,5 @@
-//! Read-only API connectors: cloud-native (Kubernetes), Prometheus, Loki
-//! and Tempo.
+//! Read-only API connectors: cloud-native (Kubernetes), Prometheus, Loki,
+//! Tempo, Docker and GitHub.
 //!
 //! A connector is only reachable after the user explicitly selects it for a
 //! conversation (same gate as MCP connectors). Every tool here is a GET
@@ -153,6 +153,77 @@ pub fn tool_catalog(service: ApiServiceKind) -> Vec<(&'static str, &'static str,
                 },"required":["pod"]}),
             ),
         ],
+        ApiServiceKind::Docker => vec![
+            (
+                "docker_list_containers",
+                "列出 Docker 容器（只读）。all=true 时包含已停止的容器。",
+                json!({"type":"object","properties":{
+                    "all":{"type":"boolean","description":"是否包含已停止的容器，默认 false（仅运行中）"}
+                }}),
+            ),
+            (
+                "docker_container_inspect",
+                "查看单个 Docker 容器详情（只读）：状态、镜像、挂载、网络、重启次数等。",
+                json!({"type":"object","properties":{
+                    "id":{"type":"string","description":"容器 ID（可为短 ID）或容器名"}
+                },"required":["id"]}),
+            ),
+            (
+                "docker_container_logs",
+                "读取 Docker 容器日志尾部（stdout+stderr，只读）。",
+                json!({"type":"object","properties":{
+                    "id":{"type":"string","description":"容器 ID（可为短 ID）或容器名"},
+                    "tail":{"type":"integer","description":"尾部行数，默认 200，上限 2000"}
+                },"required":["id"]}),
+            ),
+            (
+                "docker_info",
+                "查看 Docker Engine 系统信息（只读）：版本、容器/镜像计数、存储驱动等。",
+                json!({"type":"object","properties":{}}),
+            ),
+            (
+                "docker_list_images",
+                "列出 Docker 本地镜像（只读）。",
+                json!({"type":"object","properties":{}}),
+            ),
+        ],
+        ApiServiceKind::GitHub => vec![
+            (
+                "github_list_repos",
+                "列出 GitHub 仓库（只读）。填 owner 查该用户/组织的公开仓库；留空查当前凭据账号的仓库（需已配置凭据）。",
+                json!({"type":"object","properties":{
+                    "owner":{"type":"string","description":"可选，GitHub 用户名或组织名；留空为当前账号"},
+                    "limit":{"type":"integer","description":"最多返回条数，默认 30，上限 100"}
+                }}),
+            ),
+            (
+                "github_list_issues",
+                "列出 GitHub 仓库的 Issue（只读；GitHub 接口同时包含 Pull Request，可看 pull_request 字段区分）。",
+                json!({"type":"object","properties":{
+                    "owner":{"type":"string","description":"仓库所有者（用户名或组织名）"},
+                    "repo":{"type":"string","description":"仓库名"},
+                    "state":{"type":"string","enum":["open","closed","all"],"description":"默认 open"},
+                    "limit":{"type":"integer","description":"最多返回条数，默认 30，上限 100"}
+                },"required":["owner","repo"]}),
+            ),
+            (
+                "github_list_workflow_runs",
+                "列出 GitHub 仓库的 Actions 工作流运行记录（只读，最新在前）。",
+                json!({"type":"object","properties":{
+                    "owner":{"type":"string","description":"仓库所有者（用户名或组织名）"},
+                    "repo":{"type":"string","description":"仓库名"},
+                    "limit":{"type":"integer","description":"最多返回条数，默认 30，上限 100"}
+                },"required":["owner","repo"]}),
+            ),
+            (
+                "github_get_repo",
+                "查看单个 GitHub 仓库详情（只读）：默认分支、可见性、星标、语言、最近推送等。",
+                json!({"type":"object","properties":{
+                    "owner":{"type":"string","description":"仓库所有者（用户名或组织名）"},
+                    "repo":{"type":"string","description":"仓库名"}
+                },"required":["owner","repo"]}),
+            ),
+        ],
     }
 }
 
@@ -175,14 +246,15 @@ impl ApiHub {
         };
         for (index, connector) in connectors.iter().enumerate() {
             if let Err(error) = validate_config(&connector.config) {
-                hub.errors
-                    .push(format!("{}: {error}", connector.name));
+                hub.errors.push(format!("{}: {error}", connector.name));
                 continue;
             }
             for (tool_name, description, schema) in tool_catalog(connector.config.service) {
                 let model_name = format!("api_{index}_{tool_name}");
-                hub.routes
-                    .insert(model_name.clone(), (hub.connectors.len(), tool_name.to_string()));
+                hub.routes.insert(
+                    model_name.clone(),
+                    (hub.connectors.len(), tool_name.to_string()),
+                );
                 hub.definitions.push(json!({
                     "type": "function",
                     "function": {
@@ -311,8 +383,14 @@ fn validate_k8s_name(value: &str, what: &str) -> Result<(), String> {
         && value
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
-        && value.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && value.chars().last().is_some_and(|c| c.is_ascii_alphanumeric());
+        && value
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && value
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
     if ok {
         Ok(())
     } else {
@@ -334,13 +412,83 @@ fn validate_label(value: &str) -> Result<(), String> {
 }
 
 fn validate_trace_id(value: &str) -> Result<(), String> {
-    let ok = (16..=32).contains(&value.len())
-        && value.chars().all(|c| c.is_ascii_hexdigit());
+    let ok = (16..=32).contains(&value.len()) && value.chars().all(|c| c.is_ascii_hexdigit());
     if ok {
         Ok(())
     } else {
         Err(format!("trace_id「{value}」不是合法的十六进制 ID"))
     }
+}
+
+/// Docker container ID (hex, possibly shortened) or container name.
+/// Names are `[a-zA-Z0-9][a-zA-Z0-9_.-]*`; anything with a path
+/// separator, percent-encoding, whitespace or a `..` segment is rejected
+/// here so the value can only ever occupy one fixed path segment.
+fn validate_container_id(value: &str) -> Result<(), String> {
+    let ok = !value.is_empty()
+        && value.len() <= 128
+        && !value.contains("..")
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+        && value
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("容器 ID/名称「{value}」不合法"))
+    }
+}
+
+/// GitHub owner (user or organization login): alphanumerics and single
+/// hyphens, never starting/ending with a hyphen, at most 39 chars.
+fn validate_github_owner(value: &str) -> Result<(), String> {
+    let ok = !value.is_empty()
+        && value.len() <= 39
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && value
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && value
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && !value.contains("--");
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("GitHub owner「{value}」不合法"))
+    }
+}
+
+/// GitHub repository name: `[A-Za-z0-9._-]`, at most 100 chars. A leading
+/// dot is allowed (e.g. `.github`), but `.` / `..` / any `..` run and
+/// path separators are rejected.
+fn validate_github_repo(value: &str) -> Result<(), String> {
+    let ok = !value.is_empty()
+        && value.len() <= 100
+        && value != "."
+        && !value.contains("..")
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+        && value.chars().any(|c| c.is_ascii_alphanumeric());
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("GitHub 仓库名「{value}」不合法"))
+    }
+}
+
+fn github_owner_repo(args: &Value) -> Result<(&str, &str), String> {
+    let owner = required_str(args, "owner")?;
+    validate_github_owner(owner)?;
+    let repo = required_str(args, "repo")?;
+    validate_github_repo(repo)?;
+    Ok((owner, repo))
 }
 
 /// Build the request path+query for a tool call. Pure and unit-tested:
@@ -356,7 +504,10 @@ pub fn build_request_path(
             "/api/v1/query{}",
             query_string(&[
                 ("query", required_str(args, "query")?.to_string()),
-                ("time", arg_str(args, "time").unwrap_or_default().to_string()),
+                (
+                    "time",
+                    arg_str(args, "time").unwrap_or_default().to_string()
+                ),
             ])
         )),
         (ApiServiceKind::Prometheus, "prom_query_range") => Ok(format!(
@@ -379,9 +530,15 @@ pub fn build_request_path(
                 "/loki/api/v1/query_range{}",
                 query_string(&[
                     ("query", required_str(args, "query")?.to_string()),
-                    ("start", arg_str(args, "start").unwrap_or_default().to_string()),
+                    (
+                        "start",
+                        arg_str(args, "start").unwrap_or_default().to_string()
+                    ),
                     ("end", arg_str(args, "end").unwrap_or_default().to_string()),
-                    ("limit", arg_limit(args, "limit", 100, MAX_LIMIT).to_string()),
+                    (
+                        "limit",
+                        arg_limit(args, "limit", 100, MAX_LIMIT).to_string()
+                    ),
                     ("direction", direction.to_string()),
                 ])
             ))
@@ -399,7 +556,10 @@ pub fn build_request_path(
             "/api/search{}",
             query_string(&[
                 ("q", arg_str(args, "q").unwrap_or_default().to_string()),
-                ("tags", arg_str(args, "tags").unwrap_or_default().to_string()),
+                (
+                    "tags",
+                    arg_str(args, "tags").unwrap_or_default().to_string()
+                ),
                 ("limit", arg_limit(args, "limit", 20, MAX_LIMIT).to_string()),
                 (
                     "start",
@@ -434,9 +594,14 @@ pub fn build_request_path(
                 query_string(&[
                     (
                         "labelSelector",
-                        arg_str(args, "label_selector").unwrap_or_default().to_string(),
+                        arg_str(args, "label_selector")
+                            .unwrap_or_default()
+                            .to_string(),
                     ),
-                    ("limit", arg_limit(args, "limit", 100, MAX_LIMIT).to_string()),
+                    (
+                        "limit",
+                        arg_limit(args, "limit", 100, MAX_LIMIT).to_string()
+                    ),
                 ])
             ))
         }
@@ -475,6 +640,89 @@ pub fn build_request_path(
                         arg_limit(args, "tail_lines", 200, 2000).to_string(),
                     ),
                 ])
+            ))
+        }
+        (ApiServiceKind::Docker, "docker_list_containers") => {
+            // `all` must be a real boolean when present; strings like
+            // "true&filters=..." can never reach the query string.
+            let all = match args.get("all") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return Err("all 只能是布尔值 true 或 false".into()),
+            };
+            Ok(format!(
+                "/containers/json{}",
+                query_string(&[("all", all.to_string())])
+            ))
+        }
+        (ApiServiceKind::Docker, "docker_container_inspect") => {
+            let id = required_str(args, "id")?;
+            validate_container_id(id)?;
+            Ok(format!("/containers/{}/json", percent_encode(id)))
+        }
+        (ApiServiceKind::Docker, "docker_container_logs") => {
+            let id = required_str(args, "id")?;
+            validate_container_id(id)?;
+            Ok(format!(
+                "/containers/{}/logs{}",
+                percent_encode(id),
+                query_string(&[
+                    ("stdout", "1".to_string()),
+                    ("stderr", "1".to_string()),
+                    ("tail", arg_limit(args, "tail", 200, 2000).to_string()),
+                ])
+            ))
+        }
+        (ApiServiceKind::Docker, "docker_info") => Ok("/info".into()),
+        (ApiServiceKind::Docker, "docker_list_images") => Ok("/images/json".into()),
+        (ApiServiceKind::GitHub, "github_list_repos") => {
+            let per_page = arg_limit(args, "limit", 30, 100).to_string();
+            match arg_str(args, "owner") {
+                Some(owner) => {
+                    validate_github_owner(owner)?;
+                    Ok(format!(
+                        "/users/{}/repos{}",
+                        percent_encode(owner),
+                        query_string(&[("per_page", per_page)])
+                    ))
+                }
+                None => Ok(format!(
+                    "/user/repos{}",
+                    query_string(&[("per_page", per_page)])
+                )),
+            }
+        }
+        (ApiServiceKind::GitHub, "github_list_issues") => {
+            let (owner, repo) = github_owner_repo(args)?;
+            let state = arg_str(args, "state").unwrap_or("open");
+            if !matches!(state, "open" | "closed" | "all") {
+                return Err("state 只能是 open、closed 或 all".into());
+            }
+            Ok(format!(
+                "/repos/{}/{}/issues{}",
+                percent_encode(owner),
+                percent_encode(repo),
+                query_string(&[
+                    ("state", state.to_string()),
+                    ("per_page", arg_limit(args, "limit", 30, 100).to_string()),
+                ])
+            ))
+        }
+        (ApiServiceKind::GitHub, "github_list_workflow_runs") => {
+            let (owner, repo) = github_owner_repo(args)?;
+            Ok(format!(
+                "/repos/{}/{}/actions/runs{}",
+                percent_encode(owner),
+                percent_encode(repo),
+                query_string(&[("per_page", arg_limit(args, "limit", 30, 100).to_string(),)])
+            ))
+        }
+        (ApiServiceKind::GitHub, "github_get_repo") => {
+            let (owner, repo) = github_owner_repo(args)?;
+            Ok(format!(
+                "/repos/{}/{}",
+                percent_encode(owner),
+                percent_encode(repo)
             ))
         }
         _ => Err(format!(
@@ -523,10 +771,14 @@ fn health_path(service: ApiServiceKind) -> &'static str {
         ApiServiceKind::Prometheus => "/api/v1/status/buildinfo",
         ApiServiceKind::Loki => "/ready",
         ApiServiceKind::Tempo => "/ready",
+        ApiServiceKind::Docker => "/version",
+        // `/rate_limit` does not consume quota and also answers without
+        // credentials, so public-repo-only setups still test cleanly.
+        ApiServiceKind::GitHub => "/rate_limit",
     }
 }
 
-fn http_get(connector: &ApiConnectorRuntime, path: &str) -> Result<String, String> {
+fn http_get_bytes(connector: &ApiConnectorRuntime, path: &str) -> Result<Vec<u8>, String> {
     let config = &connector.config;
     validate_config(config)?;
     let url = format!("{}{}", normalized_base(config), path);
@@ -536,7 +788,8 @@ fn http_get(connector: &ApiConnectorRuntime, path: &str) -> Result<String, Strin
     let credential = connector.credential.clone();
     let ca_cert_path = config.ca_cert_path.trim().to_string();
     let insecure = config.insecure_skip_verify;
-    let service_label = config.service.label();
+    let service = config.service;
+    let service_label = service.label();
 
     // reqwest is async-only in this workspace; run each request on a
     // short-lived thread with its own runtime (same pattern as MCP HTTP).
@@ -544,7 +797,7 @@ fn http_get(connector: &ApiConnectorRuntime, path: &str) -> Result<String, Strin
     std::thread::Builder::new()
         .name("rs-shell-api-connector".into())
         .spawn(move || {
-            let result = (|| -> Result<String, String> {
+            let result = (|| -> Result<Vec<u8>, String> {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -555,9 +808,8 @@ fn http_get(connector: &ApiConnectorRuntime, path: &str) -> Result<String, Strin
                         .timeout(timeout)
                         .danger_accept_invalid_certs(insecure);
                     if !ca_cert_path.is_empty() {
-                        let pem = std::fs::read(&ca_cert_path).map_err(|e| {
-                            format!("无法读取 CA 证书 {ca_cert_path}：{e}")
-                        })?;
+                        let pem = std::fs::read(&ca_cert_path)
+                            .map_err(|e| format!("无法读取 CA 证书 {ca_cert_path}：{e}"))?;
                         let cert = reqwest::Certificate::from_pem(&pem)
                             .map_err(|e| format!("CA 证书格式无效：{e}"))?;
                         builder = builder.add_root_certificate(cert);
@@ -565,9 +817,17 @@ fn http_get(connector: &ApiConnectorRuntime, path: &str) -> Result<String, Strin
                     let client = builder
                         .build()
                         .map_err(|e| format!("无法初始化 HTTP 客户端：{e}"))?;
-                    let mut request = client
-                        .get(&url)
-                        .header(reqwest::header::ACCEPT, "application/json, text/plain");
+                    // GitHub requires a User-Agent and versioned Accept
+                    // header; other services keep the generic JSON Accept.
+                    let mut request = client.get(&url);
+                    request = if service == ApiServiceKind::GitHub {
+                        request
+                            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                            .header(reqwest::header::USER_AGENT, "rs-shell")
+                            .header("X-GitHub-Api-Version", "2022-11-28")
+                    } else {
+                        request.header(reqwest::header::ACCEPT, "application/json, text/plain")
+                    };
                     match auth {
                         ApiAuthKind::None => {}
                         ApiAuthKind::Bearer => {
@@ -590,12 +850,12 @@ fn http_get(connector: &ApiConnectorRuntime, path: &str) -> Result<String, Strin
                         .await
                         .map_err(|e| format!("{service_label} 请求失败：{e}"))?;
                     let status = response.status();
-                    let text = response
-                        .text()
+                    let bytes = response
+                        .bytes()
                         .await
                         .map_err(|e| format!("读取 {service_label} 响应失败：{e}"))?;
                     if !status.is_success() {
-                        let snippet: String = text
+                        let snippet: String = String::from_utf8_lossy(&bytes)
                             .replace(['\r', '\n'], " ")
                             .trim()
                             .chars()
@@ -607,7 +867,7 @@ fn http_get(connector: &ApiConnectorRuntime, path: &str) -> Result<String, Strin
                             format!("{service_label} 返回 HTTP {}：{snippet}", status.as_u16())
                         });
                     }
-                    Ok(text)
+                    Ok(bytes.to_vec())
                 })
             })();
             let _ = tx.send(result);
@@ -615,6 +875,32 @@ fn http_get(connector: &ApiConnectorRuntime, path: &str) -> Result<String, Strin
         .map_err(|e| format!("无法创建 API 请求线程：{e}"))?;
     rx.recv_timeout(timeout + Duration::from_secs(10))
         .map_err(|_| format!("{service_label} 请求超时"))?
+}
+
+fn http_get(connector: &ApiConnectorRuntime, path: &str) -> Result<String, String> {
+    let bytes = http_get_bytes(connector, path)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Docker multiplexes stdout/stderr into 8-byte-header frames when the
+/// container has no TTY. Strip the frame headers when the whole payload
+/// parses as frames; otherwise return the payload unchanged (TTY
+/// containers return raw text). Pure and unit-tested.
+fn demux_docker_logs(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        if rest.len() < 8 || rest[0] > 2 || rest[1..4] != [0, 0, 0] {
+            return bytes.to_vec();
+        }
+        let len = u32::from_be_bytes([rest[4], rest[5], rest[6], rest[7]]) as usize;
+        if rest.len() - 8 < len {
+            return bytes.to_vec();
+        }
+        out.extend_from_slice(&rest[8..8 + len]);
+        rest = &rest[8 + len..];
+    }
+    out
 }
 
 fn limit_output(text: &str) -> String {
@@ -640,7 +926,13 @@ pub fn call_api_tool(
     args: &Value,
 ) -> Result<String, String> {
     let path = build_request_path(&connector.config, tool_name, args)?;
-    let text = http_get(connector, &path)?;
+    let bytes = http_get_bytes(connector, &path)?;
+    let bytes = if tool_name == "docker_container_logs" {
+        demux_docker_logs(&bytes)
+    } else {
+        bytes
+    };
+    let text = String::from_utf8_lossy(&bytes);
     Ok(limit_output(&pretty_json(&text)))
 }
 
@@ -683,6 +975,33 @@ pub fn test_connection(connector: &ApiConnectorRuntime) -> Result<ApiTestReport,
         }
         ApiServiceKind::Loki => "Loki 就绪".to_string(),
         ApiServiceKind::Tempo => "Tempo 就绪".to_string(),
+        ApiServiceKind::Docker => {
+            let version = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("Version").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_default();
+            if version.is_empty() {
+                "Docker Engine 可达".to_string()
+            } else {
+                format!("Docker Engine {version}")
+            }
+        }
+        ApiServiceKind::GitHub => {
+            let remaining = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| {
+                    let core = v.pointer("/resources/core")?;
+                    let remaining = core.get("remaining")?.as_u64()?;
+                    let limit = core.get("limit")?.as_u64()?;
+                    Some(format!("GitHub API 可达（配额剩余 {remaining}/{limit}）"))
+                })
+                .unwrap_or_default();
+            if remaining.is_empty() {
+                "GitHub API 可达".to_string()
+            } else {
+                remaining
+            }
+        }
     };
     Ok(ApiTestReport {
         elapsed,
@@ -732,7 +1051,10 @@ mod tests {
             &json!({"query": "sum(rate(http_requests_total[5m]))"}),
         )
         .unwrap();
-        assert!(path.starts_with("/api/v1/query?query=sum%28rate%28"), "{path}");
+        assert!(
+            path.starts_with("/api/v1/query?query=sum%28rate%28"),
+            "{path}"
+        );
         assert!(build_request_path(&prom, "prom_query", &json!({})).is_err());
         assert!(build_request_path(&prom, "loki_labels", &json!({})).is_err());
 
@@ -750,12 +1072,9 @@ mod tests {
             &json!({"query": "x", "direction": "sideways"})
         )
         .is_err());
-        assert!(build_request_path(
-            &loki,
-            "loki_label_values",
-            &json!({"label": "../etc"})
-        )
-        .is_err());
+        assert!(
+            build_request_path(&loki, "loki_label_values", &json!({"label": "../etc"})).is_err()
+        );
     }
 
     #[test]
@@ -791,12 +1110,9 @@ mod tests {
                 "name {bad:?} must be rejected"
             );
         }
-        assert!(build_request_path(
-            &k8s,
-            "k8s_list_resources",
-            &json!({"kind": "secrets"})
-        )
-        .is_err());
+        assert!(
+            build_request_path(&k8s, "k8s_list_resources", &json!({"kind": "secrets"})).is_err()
+        );
         let logs = build_request_path(
             &k8s,
             "k8s_pod_logs",
@@ -810,16 +1126,209 @@ mod tests {
     fn tempo_trace_id_is_validated() {
         let tempo = config(ApiServiceKind::Tempo);
         assert_eq!(
-            build_request_path(&tempo, "tempo_trace", &json!({"trace_id": "0123456789abcdef"}))
-                .unwrap(),
+            build_request_path(
+                &tempo,
+                "tempo_trace",
+                &json!({"trace_id": "0123456789abcdef"})
+            )
+            .unwrap(),
             "/api/traces/0123456789abcdef"
         );
+        assert!(
+            build_request_path(&tempo, "tempo_trace", &json!({"trace_id": "../../admin"})).is_err()
+        );
+    }
+
+    #[test]
+    fn docker_paths_validate_ids_and_clamp_tail() {
+        let docker = config(ApiServiceKind::Docker);
+        assert_eq!(
+            build_request_path(&docker, "docker_list_containers", &json!({})).unwrap(),
+            "/containers/json?all=false"
+        );
+        assert_eq!(
+            build_request_path(&docker, "docker_list_containers", &json!({"all": true})).unwrap(),
+            "/containers/json?all=true"
+        );
         assert!(build_request_path(
-            &tempo,
-            "tempo_trace",
-            &json!({"trace_id": "../../admin"})
+            &docker,
+            "docker_list_containers",
+            &json!({"all": "true&filters=x"})
         )
         .is_err());
+        assert_eq!(
+            build_request_path(
+                &docker,
+                "docker_container_inspect",
+                &json!({"id": "a1b2c3d4e5f6"})
+            )
+            .unwrap(),
+            "/containers/a1b2c3d4e5f6/json"
+        );
+        assert_eq!(
+            build_request_path(
+                &docker,
+                "docker_container_logs",
+                &json!({"id": "web-1", "tail": 99999})
+            )
+            .unwrap(),
+            "/containers/web-1/logs?stdout=1&stderr=1&tail=2000"
+        );
+        assert_eq!(
+            build_request_path(&docker, "docker_info", &json!({})).unwrap(),
+            "/info"
+        );
+        assert_eq!(
+            build_request_path(&docker, "docker_list_images", &json!({})).unwrap(),
+            "/images/json"
+        );
+        // Path traversal / arbitrary Engine endpoints must be rejected.
+        for bad in [
+            "../containers/create",
+            "a/b",
+            "..",
+            ".",
+            "-web",
+            "web name",
+            "web%2f..",
+            "web?all=1",
+            "web#x",
+            "",
+        ] {
+            assert!(
+                build_request_path(&docker, "docker_container_inspect", &json!({"id": bad}))
+                    .is_err(),
+                "container id {bad:?} must be rejected"
+            );
+            assert!(
+                build_request_path(&docker, "docker_container_logs", &json!({"id": bad})).is_err(),
+                "container id {bad:?} must be rejected for logs"
+            );
+        }
+        // No write endpoints exist in the catalogue at all.
+        assert!(build_request_path(&docker, "docker_container_start", &json!({})).is_err());
+    }
+
+    #[test]
+    fn github_paths_validate_owner_and_repo() {
+        let github = config(ApiServiceKind::GitHub);
+        assert_eq!(
+            build_request_path(&github, "github_list_repos", &json!({})).unwrap(),
+            "/user/repos?per_page=30"
+        );
+        assert_eq!(
+            build_request_path(
+                &github,
+                "github_list_repos",
+                &json!({"owner": "xyaodu", "limit": 9999})
+            )
+            .unwrap(),
+            "/users/xyaodu/repos?per_page=100"
+        );
+        assert_eq!(
+            build_request_path(
+                &github,
+                "github_list_issues",
+                &json!({"owner": "xyaodu", "repo": "rs-shell"})
+            )
+            .unwrap(),
+            "/repos/xyaodu/rs-shell/issues?state=open&per_page=30"
+        );
+        assert_eq!(
+            build_request_path(
+                &github,
+                "github_list_workflow_runs",
+                &json!({"owner": "xyaodu", "repo": "rs-shell", "limit": 5})
+            )
+            .unwrap(),
+            "/repos/xyaodu/rs-shell/actions/runs?per_page=5"
+        );
+        assert_eq!(
+            build_request_path(
+                &github,
+                "github_get_repo",
+                &json!({"owner": "xyaodu", "repo": ".github"})
+            )
+            .unwrap(),
+            "/repos/xyaodu/.github"
+        );
+        assert!(build_request_path(
+            &github,
+            "github_list_issues",
+            &json!({"owner": "xyaodu", "repo": "rs-shell", "state": "merged"})
+        )
+        .is_err());
+        for bad_owner in ["../x", "a/b", "-x", "x-", "a--b", "a_b", "a b", ""] {
+            assert!(
+                build_request_path(
+                    &github,
+                    "github_get_repo",
+                    &json!({"owner": bad_owner, "repo": "rs-shell"})
+                )
+                .is_err(),
+                "owner {bad_owner:?} must be rejected"
+            );
+        }
+        for bad_repo in ["../x", "a/b", "..", ".", "a..b", "a b", "a?x=1", ""] {
+            assert!(
+                build_request_path(
+                    &github,
+                    "github_get_repo",
+                    &json!({"owner": "xyaodu", "repo": bad_repo})
+                )
+                .is_err(),
+                "repo {bad_repo:?} must be rejected"
+            );
+        }
+        // Cross-service tools stay rejected.
+        assert!(build_request_path(&github, "docker_info", &json!({})).is_err());
+    }
+
+    #[test]
+    fn catalogues_include_docker_and_github_tools() {
+        let names = |service| {
+            tool_catalog(service)
+                .into_iter()
+                .map(|(name, _, _)| name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(ApiServiceKind::Docker),
+            [
+                "docker_list_containers",
+                "docker_container_inspect",
+                "docker_container_logs",
+                "docker_info",
+                "docker_list_images",
+            ]
+        );
+        assert_eq!(
+            names(ApiServiceKind::GitHub),
+            [
+                "github_list_repos",
+                "github_list_issues",
+                "github_list_workflow_runs",
+                "github_get_repo",
+            ]
+        );
+        assert_eq!(health_path(ApiServiceKind::Docker), "/version");
+        assert_eq!(health_path(ApiServiceKind::GitHub), "/rate_limit");
+    }
+
+    #[test]
+    fn docker_log_frames_are_demultiplexed() {
+        let frame = |stream: u8, payload: &[u8]| {
+            let mut out = vec![stream, 0, 0, 0];
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        };
+        let mut payload = frame(1, b"hello\n");
+        payload.extend(frame(2, b"oops\n"));
+        assert_eq!(demux_docker_logs(&payload), b"hello\noops\n");
+        // Raw TTY output passes through untouched.
+        assert_eq!(demux_docker_logs(b"plain log\n"), b"plain log\n");
+        assert_eq!(demux_docker_logs(b""), b"");
     }
 
     #[test]

@@ -190,12 +190,54 @@ pub fn bg() -> Color32 {
 // warm paper workspace. Keep the terminal palette dark in light mode (and the
 // existing dark terminal in dark mode) instead of letting the UI theme wash
 // the terminal out to paper white.
+thread_local! {
+    /// User-imported terminal palette override (fg, bg, cursor, ansi16).
+    static CUSTOM_TERMINAL: Cell<Option<(Color32, Color32, Color32, [Color32; 16])>> =
+        const { Cell::new(None) };
+}
+
+fn parse_hex(text: &str) -> Option<Color32> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    Some(Color32::from_rgb(
+        (value >> 16) as u8,
+        (value >> 8) as u8,
+        value as u8,
+    ))
+}
+
+/// Apply (or clear, with `None`) an imported terminal palette.
+pub fn set_custom_terminal_palette(palette: Option<&rs_shell_core::theme_import::TerminalPalette>) {
+    let parsed = palette.and_then(|palette| {
+        let mut ansi = [Color32::BLACK; 16];
+        for (slot, hex) in ansi.iter_mut().zip(palette.ansi.iter()) {
+            *slot = parse_hex(hex)?;
+        }
+        Some((
+            parse_hex(&palette.foreground)?,
+            parse_hex(&palette.background)?,
+            parse_hex(&palette.cursor)?,
+            ansi,
+        ))
+    });
+    CUSTOM_TERMINAL.with(|cell| cell.set(parsed));
+}
+
 pub fn terminal_bg() -> Color32 {
+    if let Some((_, bg, _, _)) = CUSTOM_TERMINAL.with(|cell| cell.get()) {
+        return bg;
+    }
     // Opaque in both themes, including when a wallpaper is active.
     rgb(8, 11, 15)
 }
 
 pub fn terminal_fg() -> Color32 {
+    if let Some((fg, _, _, _)) = CUSTOM_TERMINAL.with(|cell| cell.get()) {
+        return fg;
+    }
     rgb(232, 238, 245)
 }
 
@@ -204,6 +246,9 @@ pub fn terminal_selection() -> Color32 {
 }
 
 pub fn terminal_cursor() -> Color32 {
+    if let Some((_, _, cursor, _)) = CUSTOM_TERMINAL.with(|cell| cell.get()) {
+        return cursor;
+    }
     rgb(121, 167, 255)
 }
 
@@ -507,7 +552,7 @@ fn load_first(
 /// Like [`load_first`], but each candidate path carries its own collection
 /// index so a TTC face can be selected per-path (macOS ships several fonts as
 /// TTC collections).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn load_first_indexed(
     fonts: &mut egui::FontDefinitions,
     loaded: &mut HashSet<String>,
@@ -529,110 +574,110 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: UiFont, terminal_font: Termin
     let mut loaded: HashSet<String> = HashSet::new();
     #[cfg(target_os = "windows")]
     {
-    load_first(
-        &mut fonts,
-        &mut loaded,
-        "segoe",
-        &["C:/Windows/Fonts/segoeui.ttf"],
-        0,
-    );
-    load_first(
-        &mut fonts,
-        &mut loaded,
-        "segoe-bold",
-        &["C:/Windows/Fonts/seguisb.ttf"],
-        0,
-    );
-    load_first(
-        &mut fonts,
-        &mut loaded,
-        "deng",
-        &["C:/Windows/Fonts/Deng.ttf"],
-        0,
-    );
-    load_first(
-        &mut fonts,
-        &mut loaded,
-        "deng-bold",
-        &["C:/Windows/Fonts/Dengb.ttf"],
-        0,
-    );
-    load_first(
-        &mut fonts,
-        &mut loaded,
-        "yahei",
-        &["C:/Windows/Fonts/msyh.ttc"],
-        0,
-    );
-    load_first(
-        &mut fonts,
-        &mut loaded,
-        "yahei-bold",
-        &["C:/Windows/Fonts/msyhbd.ttc"],
-        0,
-    );
-    load_first(
-        &mut fonts,
-        &mut loaded,
-        "consolas",
-        &["C:/Windows/Fonts/consola.ttf"],
-        0,
-    );
-    load_first(
-        &mut fonts,
-        &mut loaded,
-        "consolas-bold",
-        &["C:/Windows/Fonts/consolab.ttf"],
-        0,
-    );
-    load_first(
-        &mut fonts,
-        &mut loaded,
-        "cascadia",
-        &[
-            "C:/Windows/Fonts/CascadiaMono.ttf",
-            "C:/Windows/Fonts/CascadiaCode.ttf",
-        ],
-        0,
-    );
-    load_first(
-        &mut fonts,
-        &mut loaded,
-        "cascadia-bold",
-        &["C:/Windows/Fonts/CascadiaMono-Bold.ttf"],
-        0,
-    );
-    load_first(
-        &mut fonts,
-        &mut loaded,
-        "courier",
-        &["C:/Windows/Fonts/cour.ttf"],
-        0,
-    );
-    load_first(
-        &mut fonts,
-        &mut loaded,
-        "courier-bold",
-        &["C:/Windows/Fonts/courbd.ttf"],
-        0,
-    );
-    load_first(
-        &mut fonts,
-        &mut loaded,
-        "lucida",
-        &["C:/Windows/Fonts/lucon.ttf"],
-        0,
-    );
-    // Older Windows installs may only ship SimHei as a plain TTF.
-    if !loaded.contains("deng") {
+        load_first(
+            &mut fonts,
+            &mut loaded,
+            "segoe",
+            &["C:/Windows/Fonts/segoeui.ttf"],
+            0,
+        );
+        load_first(
+            &mut fonts,
+            &mut loaded,
+            "segoe-bold",
+            &["C:/Windows/Fonts/seguisb.ttf"],
+            0,
+        );
         load_first(
             &mut fonts,
             &mut loaded,
             "deng",
-            &["C:/Windows/Fonts/simhei.ttf"],
+            &["C:/Windows/Fonts/Deng.ttf"],
             0,
         );
-    }
+        load_first(
+            &mut fonts,
+            &mut loaded,
+            "deng-bold",
+            &["C:/Windows/Fonts/Dengb.ttf"],
+            0,
+        );
+        load_first(
+            &mut fonts,
+            &mut loaded,
+            "yahei",
+            &["C:/Windows/Fonts/msyh.ttc"],
+            0,
+        );
+        load_first(
+            &mut fonts,
+            &mut loaded,
+            "yahei-bold",
+            &["C:/Windows/Fonts/msyhbd.ttc"],
+            0,
+        );
+        load_first(
+            &mut fonts,
+            &mut loaded,
+            "consolas",
+            &["C:/Windows/Fonts/consola.ttf"],
+            0,
+        );
+        load_first(
+            &mut fonts,
+            &mut loaded,
+            "consolas-bold",
+            &["C:/Windows/Fonts/consolab.ttf"],
+            0,
+        );
+        load_first(
+            &mut fonts,
+            &mut loaded,
+            "cascadia",
+            &[
+                "C:/Windows/Fonts/CascadiaMono.ttf",
+                "C:/Windows/Fonts/CascadiaCode.ttf",
+            ],
+            0,
+        );
+        load_first(
+            &mut fonts,
+            &mut loaded,
+            "cascadia-bold",
+            &["C:/Windows/Fonts/CascadiaMono-Bold.ttf"],
+            0,
+        );
+        load_first(
+            &mut fonts,
+            &mut loaded,
+            "courier",
+            &["C:/Windows/Fonts/cour.ttf"],
+            0,
+        );
+        load_first(
+            &mut fonts,
+            &mut loaded,
+            "courier-bold",
+            &["C:/Windows/Fonts/courbd.ttf"],
+            0,
+        );
+        load_first(
+            &mut fonts,
+            &mut loaded,
+            "lucida",
+            &["C:/Windows/Fonts/lucon.ttf"],
+            0,
+        );
+        // Older Windows installs may only ship SimHei as a plain TTF.
+        if !loaded.contains("deng") {
+            load_first(
+                &mut fonts,
+                &mut loaded,
+                "deng",
+                &["C:/Windows/Fonts/simhei.ttf"],
+                0,
+            );
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -737,6 +782,50 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: UiFont, terminal_font: Termin
             "lucida",
             &[("/System/Library/Fonts/Menlo.ttc", 0)],
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // Map common Linux system fonts onto the same logical names.
+        // Noto Sans CJK covers Chinese UI text; DejaVu Sans Mono is the
+        // near-universal monospace fallback. Paths cover Debian/Ubuntu,
+        // Fedora and Arch layouts; missing files are skipped silently.
+        let cjk: &[(&str, u32)] = &[
+            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+            ("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 0),
+            ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0),
+            ("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", 0),
+            ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+        ];
+        let cjk_bold: &[(&str, u32)] = &[
+            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 0),
+            ("/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc", 0),
+            ("/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc", 0),
+            ("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc", 0),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0),
+        ];
+        let mono: &[(&str, u32)] = &[
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0),
+            ("/usr/share/fonts/dejavu/DejaVuSansMono.ttf", 0),
+            ("/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf", 0),
+        ];
+        let mono_bold: &[(&str, u32)] = &[
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", 0),
+            ("/usr/share/fonts/dejavu/DejaVuSansMono-Bold.ttf", 0),
+        ];
+        for name in ["segoe", "deng", "yahei"] {
+            load_first_indexed(&mut fonts, &mut loaded, name, cjk);
+        }
+        for name in ["segoe-bold", "deng-bold", "yahei-bold"] {
+            load_first_indexed(&mut fonts, &mut loaded, name, cjk_bold);
+        }
+        for name in ["consolas", "cascadia", "courier", "lucida"] {
+            load_first_indexed(&mut fonts, &mut loaded, name, mono);
+        }
+        for name in ["consolas-bold", "cascadia-bold", "courier-bold"] {
+            load_first_indexed(&mut fonts, &mut loaded, name, mono_bold);
+        }
     }
 
     // UI family order.
@@ -1015,9 +1104,12 @@ pub fn vt_color(color: vt100::Color, fallback: Color32) -> Color32 {
         vt100::Color::Default => fallback,
         vt100::Color::Idx(i) => {
             if i < 16 {
-            // Both Calm Desk (light UI) and the dark theme use a dark terminal
-            // surface, so use the bright-on-dark ANSI palette in both cases.
-            DARK_BASE16[i as usize]
+                // Both Calm Desk (light UI) and the dark theme use a dark terminal
+                // surface, so use the bright-on-dark ANSI palette in both cases.
+                CUSTOM_TERMINAL
+                    .with(|cell| cell.get())
+                    .map(|(_, _, _, ansi)| ansi[i as usize])
+                    .unwrap_or(DARK_BASE16[i as usize])
             } else {
                 palette()[i as usize]
             }

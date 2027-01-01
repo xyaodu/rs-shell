@@ -195,6 +195,36 @@ pub struct DiskUsage {
     pub available: u64,
 }
 
+/// Percent at/above which CPU / memory / disk usage is highlighted as
+/// critical in the UI.
+pub const CRITICAL_PERCENT: f32 = 90.0;
+/// Percent at/above which usage is highlighted as a warning.
+pub const WARN_PERCENT: f32 = 75.0;
+/// A sample older than this (with auto-refresh on) is shown as stale.
+pub const STALE_AFTER_SECS: f32 = 10.0;
+/// Default auto-refresh sampling interval.
+pub const BASE_INTERVAL_SECS: f32 = 2.0;
+/// Upper bound for the adaptive sampling interval after failures.
+pub const MAX_INTERVAL_SECS: f32 = 30.0;
+
+/// Adaptive sampling interval: `BASE_INTERVAL_SECS` normally, doubling per
+/// consecutive probe failure (2s → 4s → 8s …) up to `MAX_INTERVAL_SECS`, so
+/// a sick server or network is not hammered every 2 seconds. Resets to the
+/// base interval on the first success (`consecutive_failures == 0`).
+pub fn adaptive_interval_secs(consecutive_failures: u32) -> f32 {
+    if consecutive_failures == 0 {
+        return BASE_INTERVAL_SECS;
+    }
+    let scaled = BASE_INTERVAL_SECS * 2f32.powi(consecutive_failures.min(10) as i32);
+    scaled.min(MAX_INTERVAL_SECS)
+}
+
+/// Whether a sample of `age_secs` should be flagged stale. Only meaningful
+/// while auto-refresh is on; a deliberately paused view is not "stale".
+pub fn is_stale(age_secs: f32, auto_refresh: bool) -> bool {
+    auto_refresh && age_secs > STALE_AFTER_SECS
+}
+
 impl Metrics {
     pub fn mem_used(&self) -> u64 {
         self.mem_total.saturating_sub(self.mem_available)
@@ -213,6 +243,27 @@ impl Metrics {
             0.0
         } else {
             self.disk_used as f32 * 100.0 / self.disk_total as f32
+        }
+    }
+
+    /// True when CPU, memory, or any reported disk is at/above
+    /// [`CRITICAL_PERCENT`].
+    pub fn has_critical_usage(&self) -> bool {
+        self.cpu_percent.is_some_and(|cpu| cpu >= CRITICAL_PERCENT)
+            || self.mem_percent() >= CRITICAL_PERCENT
+            || self
+                .disks
+                .iter()
+                .any(|disk| disk.percent() >= CRITICAL_PERCENT)
+    }
+}
+
+impl DiskUsage {
+    pub fn percent(&self) -> f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            self.used as f32 * 100.0 / self.total as f32
         }
     }
 }
@@ -421,8 +472,9 @@ pub fn parse_probe(
         let total_delta = cpu_total.saturating_sub(prev.cpu_total);
         let idle_delta = cpu_idle.saturating_sub(prev.cpu_idle);
         if total_delta > 0 {
-            metrics.cpu_percent =
-                Some((100.0 * (1.0 - idle_delta as f64 / total_delta as f64)) as f32);
+            metrics.cpu_percent = Some(
+                (100.0 * (1.0 - idle_delta as f64 / total_delta as f64)).clamp(0.0, 100.0) as f32,
+            );
         }
         if elapsed_secs > 0.05 {
             metrics.net_rx_bps = Some(net_rx.saturating_sub(prev.net_rx) as f64 / elapsed_secs);
@@ -533,6 +585,43 @@ Inter-|   Receive                                                |  Transmit
     fn refuses_non_linux_targets() {
         let err = parse_probe("###UPTIME\n1\n###END\n", None, 1.0).unwrap_err();
         assert!(err.to_string().contains("仅支持 Linux"));
+    }
+
+    #[test]
+    fn adaptive_interval_backs_off_and_caps() {
+        assert_eq!(adaptive_interval_secs(0), BASE_INTERVAL_SECS);
+        assert_eq!(adaptive_interval_secs(1), 4.0);
+        assert_eq!(adaptive_interval_secs(2), 8.0);
+        assert_eq!(adaptive_interval_secs(3), 16.0);
+        assert_eq!(adaptive_interval_secs(4), MAX_INTERVAL_SECS);
+        assert_eq!(adaptive_interval_secs(100), MAX_INTERVAL_SECS);
+        assert!(is_stale(STALE_AFTER_SECS + 0.1, true));
+        assert!(!is_stale(STALE_AFTER_SECS + 0.1, false));
+        assert!(!is_stale(1.0, true));
+    }
+
+    #[test]
+    fn critical_usage_thresholds() {
+        let mut m = Metrics {
+            mem_total: 100,
+            mem_available: 5,
+            ..Metrics::default()
+        };
+        assert!(m.has_critical_usage()); // memory 95%
+        m.mem_available = 50;
+        assert!(!m.has_critical_usage());
+        m.cpu_percent = Some(CRITICAL_PERCENT);
+        assert!(m.has_critical_usage());
+        m.cpu_percent = Some(10.0);
+        m.disks.push(DiskUsage {
+            filesystem: "/dev/sda1".into(),
+            mount: "/data".into(),
+            total: 200,
+            used: 190,
+            available: 10,
+        });
+        assert_eq!(m.disks[0].percent(), 95.0);
+        assert!(m.has_critical_usage());
     }
 
     #[test]
