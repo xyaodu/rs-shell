@@ -16,6 +16,7 @@ pub mod analysis;
 pub mod api_connectors;
 pub mod backup;
 pub mod config;
+pub mod db_connectors;
 pub mod import_sources;
 pub mod inspection;
 pub mod keymap;

@@ -991,6 +991,127 @@ pub enum ConnectorKind {
     #[default]
     Mcp,
     Api,
+    Database,
+}
+
+impl ConnectorKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ConnectorKind::Mcp => "MCP",
+            ConnectorKind::Api => "API",
+            ConnectorKind::Database => "数据库",
+        }
+    }
+}
+
+/// Database engines reachable through a read-only database connector.
+/// Persisted snake_case; Doris speaks the MySQL wire protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DbKind {
+    #[default]
+    Mysql,
+    #[serde(rename = "postgresql", alias = "postgres", alias = "pg")]
+    Postgresql,
+    Redis,
+    Doris,
+    Sqlite,
+    Mongodb,
+}
+
+impl DbKind {
+    pub const ALL: [DbKind; 6] = [
+        DbKind::Mysql,
+        DbKind::Postgresql,
+        DbKind::Redis,
+        DbKind::Doris,
+        DbKind::Sqlite,
+        DbKind::Mongodb,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            DbKind::Mysql => "MySQL",
+            DbKind::Postgresql => "PostgreSQL",
+            DbKind::Redis => "Redis",
+            DbKind::Doris => "Doris",
+            DbKind::Sqlite => "SQLite",
+            DbKind::Mongodb => "MongoDB",
+        }
+    }
+    pub fn default_port(self) -> u16 {
+        match self {
+            DbKind::Mysql => 3306,
+            DbKind::Postgresql => 5432,
+            DbKind::Redis => 6379,
+            DbKind::Doris => 9030,
+            DbKind::Sqlite => 0,
+            DbKind::Mongodb => 27017,
+        }
+    }
+    pub fn is_sql(self) -> bool {
+        matches!(self, DbKind::Mysql | DbKind::Postgresql | DbKind::Doris | DbKind::Sqlite)
+    }
+}
+
+/// Persisted database connector settings. The password is never stored
+/// here: it lives in the platform-encrypted secret store (keyed by
+/// connector id) or in the environment variable named by
+/// `credential_env`. For SQLite, `database` holds the local file path
+/// and host/port/username are unused.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DbConnectorConfig {
+    #[serde(default)]
+    pub db_kind: DbKind,
+    #[serde(default = "default_db_host")]
+    pub host: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub database: String,
+    #[serde(default)]
+    pub credential_env: String,
+    #[serde(default = "default_api_timeout_secs")]
+    pub timeout_secs: u64,
+    /// Request TLS where the engine supports it (MySQL/PostgreSQL/Redis).
+    #[serde(default)]
+    pub tls: bool,
+    /// Read-only guard, on by default: statement/command whitelists are
+    /// enforced in Rust and only reads run. Turning it off allows write
+    /// statements, but every write must still pass the per-item approval
+    /// card (statement, target database, risk) before execution.
+    #[serde(default = "default_with_skill")]
+    pub read_only: bool,
+}
+
+fn default_db_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+impl Default for DbConnectorConfig {
+    fn default() -> Self {
+        Self {
+            db_kind: DbKind::default(),
+            host: default_db_host(),
+            port: DbKind::default().default_port(),
+            username: String::new(),
+            database: String::new(),
+            credential_env: String::new(),
+            timeout_secs: default_api_timeout_secs(),
+            tls: false,
+            read_only: true,
+        }
+    }
+}
+
+impl DbConnectorConfig {
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.timeout_secs.clamp(1, 120))
+    }
+    pub fn effective_port(&self) -> u16 {
+        if self.port == 0 { self.db_kind.default_port() } else { self.port }
+    }
 }
 
 /// API connector services. All tools are read-only queries. Persisted as
@@ -1107,12 +1228,13 @@ impl ApiConnectorConfig {
     }
 }
 
-/// A user-defined connector: an MCP server or a read-only API service,
-/// optionally combined with a set of confirmed skills. The four add-flow
-/// combinations are MCP+Skill / MCP only / API+Skill / API only, captured
-/// by `kind` + `with_skill`. Legacy connectors deserialize as MCP with
-/// skill binding shown (historical UI), regardless of whether any skill is
-/// actually bound.
+/// A user-defined connector: an MCP server, a read-only API service or a
+/// read-only database, optionally combined with a set of confirmed skills.
+/// The add flow picks `kind` (MCP / API / Database) and a separate
+/// bind-skill toggle (`with_skill`); the historical four combinations
+/// (MCP+Skill / MCP only / API+Skill / API only) map onto exactly this
+/// pair, so old configs load unchanged. Legacy connectors deserialize as
+/// MCP with skill binding shown (historical UI).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Connector {
     #[serde(default)]
@@ -1133,6 +1255,8 @@ pub struct Connector {
     pub with_skill: bool,
     #[serde(default)]
     pub api: ApiConnectorConfig,
+    #[serde(default)]
+    pub db: DbConnectorConfig,
 }
 
 fn default_with_skill() -> bool {
@@ -1150,6 +1274,7 @@ impl Default for Connector {
             kind: ConnectorKind::Mcp,
             with_skill: true,
             api: ApiConnectorConfig::default(),
+            db: DbConnectorConfig::default(),
         }
     }
 }
@@ -1178,6 +1303,10 @@ impl Connector {
 
     pub fn is_api(&self) -> bool {
         self.kind == ConnectorKind::Api
+    }
+
+    pub fn is_database(&self) -> bool {
+        self.kind == ConnectorKind::Database
     }
 
     /// Whether the skill-binding UI applies to this connector.

@@ -135,8 +135,9 @@ pub struct ConnectorChoice {
     pub description: String,
     pub skills: Vec<String>,
     pub has_mcp: bool,
-    /// API service label for API connectors (e.g. "Prometheus 监控").
-    pub api_label: Option<String>,
+    /// Capability label for API/database connectors, already prefixed
+    /// (e.g. "API · Prometheus 监控", "数据库 · MySQL · 只读").
+    pub tool_label: Option<String>,
     pub selected: bool,
 }
 
@@ -735,6 +736,11 @@ impl AiPanel {
             AgentEvent::LocalAction { .. } => {
                 // Handled by App (directory permission / approval); the tool
                 // card was already created by ToolStart.
+            }
+            AgentEvent::DbApproval { .. } => {
+                // Handled by App: per-item approval card showing the exact
+                // statement / target / risk / reason; only an explicit
+                // approve click replies Approved, close/Esc denies.
             }
             AgentEvent::ToolEnd {
                 id,
@@ -4932,8 +4938,8 @@ fn connector_menu_contents(
         .show(ui, |ui| {
             for choice in connectors {
                 let mut on = selected_ids.contains(&choice.id);
-                let tool_label = match (&choice.api_label, choice.has_mcp) {
-                    (Some(label), _) => format!("API · {label}"),
+                let tool_label = match (&choice.tool_label, choice.has_mcp) {
+                    (Some(label), _) => label.clone(),
                     (None, true) => "MCP".to_string(),
                     (None, false) => String::new(),
                 };
@@ -5414,7 +5420,7 @@ mod english_render_audit {
                 description: "Read local files".into(),
                 skills: vec!["logs".into(), "release".into()],
                 has_mcp: true,
-                api_label: None,
+                tool_label: None,
                 selected: false,
             },
             ConnectorChoice {
@@ -5423,7 +5429,7 @@ mod english_render_audit {
                 description: "Description only".into(),
                 skills: Vec::new(),
                 has_mcp: false,
-                api_label: Some("Prometheus 监控".into()),
+                tool_label: Some("API · Prometheus 监控".into()),
                 selected: false,
             },
         ];

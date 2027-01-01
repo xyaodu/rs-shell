@@ -126,6 +126,15 @@ pub struct AgentConfig {
     /// Model-facing tool definitions for those API connectors. Filled by
     /// the worker before the first model request.
     pub api_tools: Vec<Value>,
+    /// Database connectors selected for this conversation, with
+    /// credentials already resolved in memory by the host app.
+    /// Read-only connectors only expose whitelisted read tools; write
+    /// tools additionally require per-statement user approval through
+    /// [`AgentEvent::DbApproval`].
+    pub db_connectors: Vec<crate::db_connectors::DbConnectorRuntime>,
+    /// Model-facing tool definitions for those database connectors.
+    /// Filled by the worker before the first model request.
+    pub db_tools: Vec<Value>,
 }
 
 impl AgentConfig {
@@ -270,6 +279,16 @@ pub enum AgentEvent {
         action: LocalActionKind,
         args: Value,
         reply: Sender<ToolReply>,
+    },
+    /// A database write the model requested. Nothing has executed yet:
+    /// the UI must show the approval card (exact statement, target,
+    /// risk, reason) and reply with the user's decision; only an
+    /// `Approved` reply lets the worker execute that one statement.
+    /// Dropping the reply channel counts as denial.
+    DbApproval {
+        id: String,
+        request: Box<crate::db_connectors::DbApprovalRequest>,
+        reply: Sender<crate::db_connectors::DbApprovalDecision>,
     },
     ToolEnd {
         id: String,
@@ -434,6 +453,21 @@ fn worker_main(
     // their tools are read-only GET queries validated in Rust.
     let mut api_hub = crate::api_connectors::ApiHub::connect(&config.api_connectors);
     config.api_tools = api_hub.tool_definitions();
+    // Database connectors follow the same explicit-selection gate.
+    // Reads are whitelist-checked in Rust; writes come back as
+    // DbApproval events and execute only after the user approves.
+    let mut db_hub = crate::db_connectors::DbHub::connect(&config.db_connectors);
+    config.db_tools = db_hub.tool_definitions();
+    if !db_hub.errors().is_empty() {
+        eprintln!(
+            "DB connector startup errors: {}",
+            db_hub.errors().join(" | ")
+        );
+        config.extra_prompt.push_str(&format!(
+            "\n\n## 数据库连接器不可用\n有 {} 个数据库连接器配置无效或当前版本未内置对应驱动，对应工具不可用，不要声称已经调用。\n",
+            db_hub.errors().len()
+        ));
+    }
     if !api_hub.errors().is_empty() {
         eprintln!(
             "API connector startup errors: {}",
@@ -466,6 +500,7 @@ fn worker_main(
                     &config,
                     &mut mcp,
                     &mut api_hub,
+                    &mut db_hub,
                     &http,
                     &mut messages,
                     prompt,
@@ -487,6 +522,7 @@ async fn run_prompt(
     config: &AgentConfig,
     mcp: &mut crate::mcp::McpHub,
     api_hub: &mut crate::api_connectors::ApiHub,
+    db_hub: &mut crate::db_connectors::DbHub,
     http: &reqwest::Client,
     messages: &mut Vec<Value>,
     prompt: String,
@@ -675,6 +711,15 @@ async fn run_prompt(
         let mut steer_interrupted = false;
         let mut replies: Vec<Option<ToolReply>> = turn.tool_calls.iter().map(|_| None).collect();
         let mut waiting: Vec<(usize, crossbeam_channel::Receiver<ToolReply>)> = Vec::new();
+        // Database writes awaiting the user's per-statement decision.
+        // The statement has not executed; it only runs in the wait loop
+        // below after an explicit Approved reply.
+        let mut db_waiting: Vec<(
+            usize,
+            Box<crate::db_connectors::DbApprovalRequest>,
+            crossbeam_channel::Receiver<crate::db_connectors::DbApprovalDecision>,
+        )> = Vec::new();
+        let mut db_write_indices: HashSet<usize> = HashSet::new();
         for (index, call) in turn.tool_calls.iter().enumerate() {
             if *abort.borrow() {
                 if hard_abort.load(Ordering::SeqCst) {
@@ -732,6 +777,41 @@ async fn run_prompt(
                 } else {
                     waiting.push((index, reply_rx));
                 }
+            } else if let Some(outcome) = db_hub.call_tool(&call.name, &args) {
+                match outcome {
+                    crate::db_connectors::DbToolOutcome::Done(result) => {
+                        replies[index] = Some(match result {
+                            Ok(output) => ToolReply::ok(wrap_untrusted(
+                                &format!("数据库工具 {}", call.name),
+                                &output,
+                            )),
+                            Err(error) => ToolReply::err(wrap_untrusted(
+                                &format!("数据库工具 {}", call.name),
+                                &error,
+                            )),
+                        });
+                    }
+                    crate::db_connectors::DbToolOutcome::NeedsApproval(request) => {
+                        db_write_indices.insert(index);
+                        let (reply_tx, reply_rx) = crossbeam_channel::unbounded();
+                        // The UI gets a copy for the approval card; the
+                        // original stays here and is the only handle
+                        // that can execute, after approval.
+                        if events
+                            .send(AgentEvent::DbApproval {
+                                id: call.id.clone(),
+                                request: request.clone(),
+                                reply: reply_tx,
+                            })
+                            .is_err()
+                        {
+                            replies[index] =
+                                Some(ToolReply::err("界面已关闭，数据库写操作未执行"));
+                        } else {
+                            db_waiting.push((index, request, reply_rx));
+                        }
+                    }
+                }
             } else if let Some(result) = api_hub.call_tool(&call.name, &args) {
                 replies[index] = Some(match result {
                     Ok(output) => {
@@ -758,7 +838,7 @@ async fn run_prompt(
         // each other. This is what lets the model run `terminal_execute` on
         // several explicitly selected targets concurrently. Each call still
         // has its own approval/reply channel and its own tool result.
-        let mut remaining = waiting.len();
+        let mut remaining = waiting.len() + db_waiting.len();
         while remaining > 0 {
             if *abort.borrow() {
                 if hard_abort.load(Ordering::SeqCst) {
@@ -787,6 +867,53 @@ async fn run_prompt(
                     Err(crossbeam_channel::TryRecvError::Empty) => {}
                 }
             }
+            let mut db_index = 0;
+            while db_index < db_waiting.len() {
+                let (index, _, reply_rx) = &db_waiting[db_index];
+                if replies[*index].is_some() {
+                    db_index += 1;
+                    continue;
+                }
+                match reply_rx.try_recv() {
+                    Ok(crate::db_connectors::DbApprovalDecision::Approved) => {
+                        let (index, request, _) = db_waiting.remove(db_index);
+                        let tool_name = turn.tool_calls[index].name.clone();
+                        replies[index] = Some(match db_hub.execute_approved(*request) {
+                            Ok(output) => ToolReply::ok(wrap_untrusted(
+                                &format!("数据库工具 {tool_name}"),
+                                &output,
+                            )),
+                            Err(error) => ToolReply::err(wrap_untrusted(
+                                &format!("数据库工具 {tool_name}"),
+                                &error,
+                            )),
+                        });
+                        remaining -= 1;
+                        progressed = true;
+                    }
+                    Ok(crate::db_connectors::DbApprovalDecision::Denied(reason)) => {
+                        let (index, _, _) = db_waiting.remove(db_index);
+                        replies[index] = Some(ToolReply::err_kind(
+                            ToolErrorKind::PermissionDenied,
+                            format!("用户拒绝了该数据库写操作，未执行。{reason}"),
+                        ));
+                        remaining -= 1;
+                        progressed = true;
+                    }
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        let (index, _, _) = db_waiting.remove(db_index);
+                        replies[index] = Some(ToolReply::err_kind(
+                            ToolErrorKind::PermissionDenied,
+                            "审批通道已关闭，数据库写操作未执行",
+                        ));
+                        remaining -= 1;
+                        progressed = true;
+                    }
+                    Err(crossbeam_channel::TryRecvError::Empty) => {
+                        db_index += 1;
+                    }
+                }
+            }
             if remaining > 0 && !progressed {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
@@ -804,10 +931,12 @@ async fn run_prompt(
                     "已停止：该工具请求未完成"
                 })
             });
-            if matches!(
-                call.name.as_str(),
-                "terminal_execute" | "local_execute" | "write_workspace_file"
-            ) {
+            if db_write_indices.contains(&index)
+                || matches!(
+                    call.name.as_str(),
+                    "terminal_execute" | "local_execute" | "write_workspace_file"
+                )
+            {
                 if reply.is_error {
                     unverified_mutation_error = true;
                 } else {
@@ -2231,6 +2360,7 @@ fn tool_definitions_for(config: &AgentConfig) -> Vec<Value> {
     }
     tools.extend(config.mcp_tools.iter().cloned());
     tools.extend(config.api_tools.iter().cloned());
+    tools.extend(config.db_tools.iter().cloned());
     tools
 }
 
@@ -3352,6 +3482,8 @@ mod tests {
             mcp_tools: Vec::new(),
             api_connectors: Vec::new(),
             api_tools: Vec::new(),
+            db_connectors: Vec::new(),
+            db_tools: Vec::new(),
         }
     }
 
@@ -3952,10 +4084,12 @@ mod tests {
         let http = reqwest::Client::new();
         let mut mcp = crate::mcp::McpHub::connect(&[]);
         let mut api_hub = crate::api_connectors::ApiHub::connect(&[]);
+        let mut db_hub = crate::db_connectors::DbHub::connect(&[]);
         rt.block_on(run_prompt(
             &config,
             &mut mcp,
             &mut api_hub,
+            &mut db_hub,
             &http,
             &mut messages,
             "继续执行".into(),
