@@ -384,7 +384,12 @@ fn expand_home(path: &str, home: Option<&Path>) -> String {
         return home.to_string_lossy().into_owned();
     }
     if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
-        return home.join(rest).to_string_lossy().into_owned();
+        // Join with '/' explicitly: PathBuf::join would insert '\\' on
+        // Windows, making the expanded path platform-dependent (and
+        // mixed-separator when home itself uses '/'). '/' is accepted
+        // by Windows APIs and keeps the stored path stable everywhere.
+        let home = home.to_string_lossy();
+        return format!("{}/{}", home.trim_end_matches(['/', '\\']), rest);
     }
     path.to_string()
 }
