@@ -7,13 +7,13 @@
 //! Enter. Keystrokes use [`SshSession::send_key`] and come from the terminal
 //! widget, i.e. from the human.
 
+use crate::config::{TunnelKind, TunnelRule};
 use crate::monitor::{
     parse_probe, parse_system_info, CpuNetSample, Metrics, SystemInfo, PROBE_SCRIPT,
     SYSTEM_INFO_SCRIPT,
 };
 use crate::safety::{sanitize_for_insert, InsertError};
 use crate::sftp::{self, SftpClient};
-use crate::config::{TunnelKind, TunnelRule};
 use anyhow::Context;
 use crossbeam_channel::{Receiver, Sender};
 use russh::client::{self, Handle};
@@ -37,6 +37,18 @@ pub enum AuthMaterial {
     },
 }
 
+/// One ProxyJump hop. Auth material is resolved by the UI (from the jump
+/// profile's stored credential, or the same material as the target for a
+/// literal `user@host` hop); core never reads config or secrets itself.
+#[derive(Clone)]
+pub struct ProxyJump {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub auth: AuthMaterial,
+    pub known_host_key: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct ConnectRequest {
     pub host: String,
@@ -50,6 +62,9 @@ pub struct ConnectRequest {
     /// SFTP-only sessions authenticate, open the SFTP subsystem and never
     /// request a PTY or a shell.
     pub sftp_only: bool,
+    /// Optional single ProxyJump hop; the target connection is tunnelled
+    /// through a direct-tcpip channel on the authenticated jump session.
+    pub proxy_jump: Option<Box<ProxyJump>>,
 }
 
 impl ConnectRequest {
@@ -63,6 +78,7 @@ impl ConnectRequest {
             cols: 120,
             rows: 30,
             sftp_only: false,
+            proxy_jump: None,
         }
     }
 }
@@ -272,23 +288,19 @@ impl client::Handler for HostKeyHandler {
         reply: client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        let target = self
-            .remote_routes
-            .lock()
-            .ok()
-            .and_then(|routes| {
-                routes
-                    .iter()
-                    .find(|route| route.bind_port as u32 == connected_port)
-                    .map(|route| {
-                        (
-                            route.rule_id.clone(),
-                            route.target_host.clone(),
-                            route.target_port,
-                            route.cancel.clone(),
-                        )
-                    })
-            });
+        let target = self.remote_routes.lock().ok().and_then(|routes| {
+            routes
+                .iter()
+                .find(|route| route.bind_port as u32 == connected_port)
+                .map(|route| {
+                    (
+                        route.rule_id.clone(),
+                        route.target_host.clone(),
+                        route.target_port,
+                        route.cancel.clone(),
+                    )
+                })
+        });
         let Some((rule_id, target_host, target_port, mut cancel)) = target else {
             // Dropping the reply without accepting rejects the forwarded
             // channel. A stopped/unknown rule is never used as an open relay.
@@ -317,7 +329,7 @@ async fn open_handle(
     request: &ConnectRequest,
     seen: Arc<Mutex<Option<String>>>,
     remote_routes: Arc<Mutex<Vec<RemoteForwardRoute>>>,
-) -> anyhow::Result<Handle<HostKeyHandler>> {
+) -> anyhow::Result<(Handle<HostKeyHandler>, Option<Handle<HostKeyHandler>>)> {
     let config = Arc::new(client::Config {
         // Multi-terminal work often leaves a host idle for >10 minutes while
         // the user works in another tab. The old inactivity_timeout dropped
@@ -332,12 +344,39 @@ async fn open_handle(
     let handler = HostKeyHandler {
         known: request.known_host_key.clone(),
         seen,
-        remote_routes,
+        remote_routes: Arc::clone(&remote_routes),
     };
+    if let Some(jump) = &request.proxy_jump {
+        // Jump hop: its own host-key check (separate seen slot, discarded)
+        // and authentication, then a direct-tcpip channel to the target.
+        let jump_handler = HostKeyHandler {
+            known: jump.known_host_key.clone(),
+            seen: Arc::new(Mutex::new(None)),
+            remote_routes,
+        };
+        let mut jump_handle = client::connect(
+            Arc::clone(&config),
+            (jump.host.as_str(), jump.port),
+            jump_handler,
+        )
+        .await
+        .with_context(|| format!("无法连接跳板机 {}:{}", jump.host, jump.port))?;
+        authenticate(&mut jump_handle, &jump.username, &jump.auth)
+            .await
+            .context("跳板机认证失败")?;
+        let channel = jump_handle
+            .channel_open_direct_tcpip(request.host.clone(), request.port as u32, "127.0.0.1", 0)
+            .await
+            .with_context(|| format!("跳板机无法转发到目标 {}:{}", request.host, request.port))?;
+        let handle = client::connect_stream(config, channel.into_stream(), handler)
+            .await
+            .with_context(|| format!("经跳板机连接 {}:{} 失败", request.host, request.port))?;
+        return Ok((handle, Some(jump_handle)));
+    }
     let handle = client::connect(config, (request.host.as_str(), request.port), handler)
         .await
         .with_context(|| format!("无法连接 {}:{}", request.host, request.port))?;
-    Ok(handle)
+    Ok((handle, None))
 }
 
 async fn authenticate(
@@ -563,19 +602,19 @@ fn spawn_tunnel(
         }
         match rule.kind {
             TunnelKind::Local | TunnelKind::Dynamic => {
-                let listener = match TcpListener::bind((rule.bind_host.as_str(), rule.bind_port)).await
-                {
-                    Ok(listener) => listener,
-                    Err(error) => {
-                        send_tunnel_state(
-                            &ev_tx,
-                            &rule_id,
-                            TunnelRunState::Failed,
-                            format!("监听 {}:{} 失败：{error}", rule.bind_host, rule.bind_port),
-                        );
-                        return;
-                    }
-                };
+                let listener =
+                    match TcpListener::bind((rule.bind_host.as_str(), rule.bind_port)).await {
+                        Ok(listener) => listener,
+                        Err(error) => {
+                            send_tunnel_state(
+                                &ev_tx,
+                                &rule_id,
+                                TunnelRunState::Failed,
+                                format!("监听 {}:{} 失败：{error}", rule.bind_host, rule.bind_port),
+                            );
+                            return;
+                        }
+                    };
                 let running_message = if rule.kind == TunnelKind::Dynamic {
                     format!(
                         "SOCKS5 本地代理 {}:{}（无认证；建议仅绑定回环地址）",
@@ -715,8 +754,14 @@ async fn run(
 ) {
     let seen = Arc::new(Mutex::new(None));
     let remote_routes: Arc<Mutex<Vec<RemoteForwardRoute>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut handle = match open_handle(&request, seen.clone(), Arc::clone(&remote_routes)).await {
-        Ok(h) => h,
+    let (mut handle, _jump_handle) = match open_handle(
+        &request,
+        seen.clone(),
+        Arc::clone(&remote_routes),
+    )
+    .await
+    {
+        Ok(pair) => pair,
         Err(e) => {
             let seen_now = seen.lock().ok().and_then(|g| g.clone());
             let message = match (&request.known_host_key, seen_now) {

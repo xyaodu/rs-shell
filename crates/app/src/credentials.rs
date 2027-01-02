@@ -1,9 +1,10 @@
 //! Local credential vault.
 //!
 //! Plain passwords / API keys never go into `config.json`. They are encrypted
-//! with the platform credential backend (Windows DPAPI or macOS Keychain,
-//! current-user scope) and written to `secrets.json` as opaque
-//! `<prefix>:<hex>` blobs (`dpapi-v1:` on Windows, `keychain-v1:` on macOS).
+//! with the platform credential backend (Windows DPAPI, macOS Keychain, or
+//! the Linux AES-256-GCM key file; all current-user scope) and written to
+//! `secrets.json` as opaque `<prefix>:<hex>` blobs (`dpapi-v1:` on Windows,
+//! `keychain-v1:` on macOS, `linux-v1:` on Linux).
 //! The wire/export format also only carries these opaque blobs, never the
 //! plaintext.
 
@@ -17,7 +18,9 @@ use crate::i18n;
 
 #[cfg(target_os = "macos")]
 const PREFIX: &str = "keychain-v1:";
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+const PREFIX: &str = "linux-v1:";
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const PREFIX: &str = "dpapi-v1:";
 
 /// Opaque blob prefix written into `secrets.json` for the current platform.
@@ -32,7 +35,11 @@ pub fn protection_label() -> &'static str {
     {
         "macos-keychain-v1"
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        "linux-aes256gcm-keyfile-v1"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         "windows-dpapi-current-user-v1"
     }
@@ -80,12 +87,58 @@ fn localize_dpapi_error(message: &str, english: bool) -> String {
     if let Some(rest) = message.strip_prefix("macOS Keychain 解密失败：") {
         return format!("macOS Keychain decryption failed: {rest}");
     }
-    match message {
-        "凭据加密当前仅支持 Windows DPAPI 或 macOS Keychain" => {
-            "Credential encryption currently requires Windows DPAPI or macOS Keychain".to_string()
+    for (zh, en) in [
+        ("Linux 凭据加密失败", "Linux credential encryption failed"),
+        (
+            "Linux 凭据解密失败（密钥文件与 secrets.json 不匹配或数据损坏）",
+            "Linux credential decryption failed (the key file does not match secrets.json, or the data is corrupted)",
+        ),
+        (
+            "Linux 凭据数据格式无效（可能来自其他平台或已损坏）",
+            "Invalid Linux credential data (it may come from another platform or be corrupted)",
+        ),
+        ("Linux 凭据数据格式无效", "Invalid Linux credential data"),
+    ] {
+        if message == zh {
+            return en.to_string();
         }
-        "凭据解密当前仅支持 Windows DPAPI 或 macOS Keychain" => {
-            "Credential decryption currently requires Windows DPAPI or macOS Keychain".to_string()
+    }
+    for (zh, en) in [
+        (
+            "读取 Linux 凭据密钥文件失败 ",
+            "Could not read the Linux credential key file ",
+        ),
+        (
+            "创建 Linux 凭据密钥文件失败 ",
+            "Could not create the Linux credential key file ",
+        ),
+        (
+            "写入 Linux 凭据密钥文件失败 ",
+            "Could not write the Linux credential key file ",
+        ),
+        (
+            "创建 Linux 凭据目录失败 ",
+            "Could not create the Linux credential directory ",
+        ),
+        (
+            "Linux 凭据密钥文件损坏（长度应为 32 字节）：",
+            "The Linux credential key file is corrupted (it should be 32 bytes): ",
+        ),
+        (
+            "无法确定 Linux 配置目录（HOME 未设置）",
+            "Could not determine the Linux config directory (HOME is not set)",
+        ),
+    ] {
+        if let Some(rest) = message.strip_prefix(zh) {
+            return format!("{en}{rest}");
+        }
+    }
+    match message {
+        "凭据加密当前仅支持 Windows DPAPI、macOS Keychain 或 Linux 本地密钥文件" => {
+            "Credential encryption currently requires Windows DPAPI, macOS Keychain, or the Linux local key file".to_string()
+        }
+        "凭据解密当前仅支持 Windows DPAPI、macOS Keychain 或 Linux 本地密钥文件" => {
+            "Credential decryption currently requires Windows DPAPI, macOS Keychain, or the Linux local key file".to_string()
         }
         "macOS Keychain 凭据令牌无效" => "Invalid macOS Keychain credential token".to_string(),
         "macOS Keychain 中未找到该凭据（可能属于其他用户或已移除）" => {
@@ -246,7 +299,15 @@ impl SecretStore {
                 "Could not write the credential store: ",
                 error,
             )
-        })
+        })?;
+        // Ciphertext only, but keep it owner-only on Unix anyway (Linux key
+        // file sits in the same directory with 0600).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
     }
 
     pub fn password_for(&self, profile_id: &str) -> Result<Option<String>, String> {
@@ -275,10 +336,7 @@ impl SecretStore {
         password: Option<&str>,
         passphrase: Option<&str>,
     ) -> Result<(), String> {
-        let entry = self
-            .profiles
-            .entry(profile_id.to_string())
-            .or_default();
+        let entry = self.profiles.entry(profile_id.to_string()).or_default();
         if let Some(password) = password {
             if let Some(old) = &entry.password {
                 cleanup_stored_secret(old);
@@ -386,10 +444,8 @@ impl SecretStore {
         if api_key.trim().is_empty() {
             self.provider_api_keys.remove(provider_id);
         } else {
-            self.provider_api_keys.insert(
-                provider_id.to_string(),
-                encrypt_secret(api_key.trim())?,
-            );
+            self.provider_api_keys
+                .insert(provider_id.to_string(), encrypt_secret(api_key.trim())?);
         }
         Ok(())
     }
@@ -486,7 +542,9 @@ mod tests {
     #[test]
     fn provider_api_keys_are_isolated_and_roundtrip() {
         let mut store = SecretStore::default();
-        store.store_provider_api_key("deepseek", "sk-deepseek").unwrap();
+        store
+            .store_provider_api_key("deepseek", "sk-deepseek")
+            .unwrap();
         store.store_provider_api_key("glm", "sk-glm").unwrap();
         assert_eq!(
             store.provider_api_key("deepseek").unwrap().as_deref(),
@@ -497,7 +555,9 @@ mod tests {
             Some("sk-glm")
         );
         // Writing one provider's key never touches another or the legacy slot.
-        store.store_provider_api_key("deepseek", "sk-deepseek-2").unwrap();
+        store
+            .store_provider_api_key("deepseek", "sk-deepseek-2")
+            .unwrap();
         assert_eq!(
             store.provider_api_key("glm").unwrap().as_deref(),
             Some("sk-glm")
@@ -557,7 +617,9 @@ mod tests {
         assert!(!hex_decode("zz").unwrap_err().is_empty());
         assert!(!hex_decode("abc").unwrap_err().is_empty());
         assert!(!decrypt_secret("plain-text").unwrap_err().is_empty());
-        assert!(!decrypt_secret(&format!("{PREFIX}zz")).unwrap_err().is_empty());
+        assert!(!decrypt_secret(&format!("{PREFIX}zz"))
+            .unwrap_err()
+            .is_empty());
 
         assert_eq!(
             localized_error(
@@ -593,12 +655,25 @@ mod tests {
             "Windows DPAPI decryption failed (the key does not belong to the current Windows user, or the file is corrupted): Access is denied."
         );
         assert_eq!(
-            localize_dpapi_error("凭据加密当前仅支持 Windows DPAPI 或 macOS Keychain", true),
-            "Credential encryption currently requires Windows DPAPI or macOS Keychain"
+            localize_dpapi_error(
+                "凭据加密当前仅支持 Windows DPAPI、macOS Keychain 或 Linux 本地密钥文件",
+                true
+            ),
+            "Credential encryption currently requires Windows DPAPI, macOS Keychain, or the Linux local key file"
         );
         assert_eq!(
-            localize_dpapi_error("凭据解密当前仅支持 Windows DPAPI 或 macOS Keychain", true),
-            "Credential decryption currently requires Windows DPAPI or macOS Keychain"
+            localize_dpapi_error(
+                "凭据解密当前仅支持 Windows DPAPI、macOS Keychain 或 Linux 本地密钥文件",
+                true
+            ),
+            "Credential decryption currently requires Windows DPAPI, macOS Keychain, or the Linux local key file"
+        );
+        assert_eq!(
+            localize_dpapi_error(
+                "Linux 凭据解密失败（密钥文件与 secrets.json 不匹配或数据损坏）",
+                true
+            ),
+            "Linux credential decryption failed (the key file does not match secrets.json, or the data is corrupted)"
         );
         assert_eq!(
             localize_dpapi_error("macOS Keychain 加密失败：OSStatus -34018", true),

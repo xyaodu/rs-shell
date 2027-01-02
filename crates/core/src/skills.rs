@@ -90,7 +90,8 @@ impl SkillInfo {
     }
 
     pub fn trust_key(&self) -> String {
-        self.safety.trust_key_with_version(&self.name, self.version.as_deref())
+        self.safety
+            .trust_key_with_version(&self.name, self.version.as_deref())
     }
 }
 
@@ -134,13 +135,50 @@ pub const BUILTIN_SKILLS: &[(&str, &str)] = &[
         "cloud-native-query",
         include_str!("../resources/skills/cloud-native-query/SKILL.md"),
     ),
+    (
+        "docker-query",
+        include_str!("../resources/skills/docker-query/SKILL.md"),
+    ),
+    (
+        "github-query",
+        include_str!("../resources/skills/github-query/SKILL.md"),
+    ),
+    // Database query skills: one independent skill per database engine,
+    // bound to the matching database connector (Database+Skill add flow).
+    (
+        "mysql-query",
+        include_str!("../resources/skills/mysql-query/SKILL.md"),
+    ),
+    (
+        "postgresql-query",
+        include_str!("../resources/skills/postgresql-query/SKILL.md"),
+    ),
+    (
+        "redis-query",
+        include_str!("../resources/skills/redis-query/SKILL.md"),
+    ),
+    (
+        "doris-query",
+        include_str!("../resources/skills/doris-query/SKILL.md"),
+    ),
+    (
+        "sqlite-query",
+        include_str!("../resources/skills/sqlite-query/SKILL.md"),
+    ),
+    (
+        "mongodb-query",
+        include_str!("../resources/skills/mongodb-query/SKILL.md"),
+    ),
 ];
 
 fn builtin_category(name: &str) -> &'static str {
     match name {
         "service-triage" | "disk-triage" | "network-triage" => "操作系统",
-        "nginx-triage" | "docker-triage" | "cloud-native-query" => "云原生",
+        "nginx-triage" | "docker-triage" | "cloud-native-query" | "docker-query" => "云原生",
+        "github-query" => "代码托管",
         "prometheus-query" | "loki-query" | "tempo-query" => "可观测性",
+        "mysql-query" | "postgresql-query" | "redis-query" | "doris-query" | "sqlite-query"
+        | "mongodb-query" => "数据库",
         _ => "未分类",
     }
 }
@@ -630,6 +668,19 @@ mod tests {
         assert_eq!(category("loki-query"), Some("可观测性"));
         assert_eq!(category("tempo-query"), Some("可观测性"));
         assert_eq!(category("cloud-native-query"), Some("云原生"));
+        assert_eq!(category("docker-query"), Some("云原生"));
+        assert_eq!(category("github-query"), Some("代码托管"));
+        // One independent query skill per database engine.
+        for name in [
+            "mysql-query",
+            "postgresql-query",
+            "redis-query",
+            "doris-query",
+            "sqlite-query",
+            "mongodb-query",
+        ] {
+            assert_eq!(category(name), Some("数据库"), "{name}");
+        }
 
         let root = tmp("categories");
         for (relative, body) in [
@@ -665,7 +716,7 @@ mod tests {
     #[test]
     fn builtin_skills_are_substantial_and_scan_low_risk() {
         let builtins = builtin_skills(Path::new("unused-target"));
-        assert_eq!(builtins.len(), 9);
+        assert_eq!(builtins.len(), 17);
         for skill in &builtins {
             assert!(
                 skill.content.lines().count() >= 60,

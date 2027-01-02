@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 # macOS Keychain generic-password backend via the high-level
@@ -14,3 +14,10 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Securit
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
 uuid = { workspace = true }
+
+# Linux backend: AES-256-GCM with a 0600 per-user key file (see lib.rs for
+# why not Secret Service/D-Bus). `aes-gcm` is already in the workspace tree
+# via russh; `dirs` matches core's config-directory resolution.
+[target.'cfg(target_os = "linux")'.dependencies]
+aes-gcm = "0.11"
+dirs = { workspace = true }

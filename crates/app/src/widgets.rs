@@ -34,6 +34,18 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
+/// Scale a colour to 40% opacity (the disabled state), premultiplied so
+/// already-translucent tints do not double-darken.
+fn dim40(color: Color32) -> Color32 {
+    let scale = |c: u8| (u16::from(c) * 102 / 255) as u8;
+    Color32::from_rgba_premultiplied(
+        scale(color.r()),
+        scale(color.g()),
+        scale(color.b()),
+        scale(color.a()),
+    )
+}
+
 #[allow(dead_code)]
 pub fn gradient_rect(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
     let mut mesh = egui::epaint::Mesh::default();
@@ -115,21 +127,27 @@ struct ButtonPalette {
     text: Color32,
 }
 
+/// Button kinds map onto the four design-system types: Primary (main
+/// action), Ghost/Outline (secondary), Subtle/Accent (ghost; Accent is the
+/// selected/toggle form with a low-opacity accent fill), Danger.
+/// State rules, all token-driven: hover lifts lightness, press drops it,
+/// selected uses accent tint + accent text, disabled renders at 40%
+/// opacity, keyboard focus gets the shared 2px ring in `paint_button`.
 fn button_palette(kind: Btn, enabled: bool, hovered: bool, pressed: bool) -> ButtonPalette {
     let (mut fill, mut stroke, mut text) = match kind {
         Btn::Primary => (
-            theme::accent_bright(),
+            theme::accent(),
             Stroke::new(1.0_f32, theme::alpha(theme::accent(), 180)),
             theme::on_accent(),
         ),
         Btn::Ghost => (
             theme::input_bg(),
-            Stroke::new(1.0_f32, theme::border()),
+            Stroke::new(1.0_f32, theme::border_subtle()),
             theme::text_dim(),
         ),
         Btn::Outline => (
             Color32::TRANSPARENT,
-            Stroke::new(1.0_f32, theme::border()),
+            Stroke::new(1.0_f32, theme::border_subtle()),
             theme::text_dim(),
         ),
         Btn::Subtle => (Color32::TRANSPARENT, Stroke::NONE, theme::muted()),
@@ -144,24 +162,18 @@ fn button_palette(kind: Btn, enabled: bool, hovered: bool, pressed: bool) -> But
             theme::danger(),
         ),
     };
-    if !enabled {
-        fill = match kind {
-            Btn::Primary => theme::accent_dim(),
-            Btn::Ghost | Btn::Outline | Btn::Subtle => Color32::TRANSPARENT,
-            _ => theme::alpha(fill, 90),
-        };
-        text = theme::faint();
-        stroke.color = theme::soft();
-    } else if pressed {
+    if pressed {
+        // Lightness -4% step (a touch more for tinted fills so the press
+        // reads at small sizes).
         match kind {
             Btn::Primary => fill = theme::accent_dark(),
-            Btn::Subtle => fill = theme::selection(),
-            Btn::Danger => fill = mix(fill, theme::danger(), 0.18),
-            _ => fill = mix(fill, theme::accent(), 0.18),
+            Btn::Ghost | Btn::Outline | Btn::Subtle => fill = theme::accent_soft(),
+            Btn::Accent => fill = theme::alpha(theme::accent(), 46),
+            Btn::Danger => fill = theme::alpha(theme::danger(), 46),
         }
     } else if hovered {
         match kind {
-            Btn::Primary => fill = mix(theme::accent_bright(), Color32::WHITE, 0.10),
+            Btn::Primary => fill = mix(theme::accent(), Color32::WHITE, 0.08),
             Btn::Ghost | Btn::Outline => {
                 fill = theme::hover_bg();
                 stroke.color = theme::accent_dim();
@@ -171,9 +183,15 @@ fn button_palette(kind: Btn, enabled: bool, hovered: bool, pressed: bool) -> But
                 fill = theme::hover_bg();
                 text = theme::text();
             }
-            Btn::Accent => fill = mix(fill, theme::accent(), 0.10),
-            Btn::Danger => fill = mix(fill, theme::danger(), 0.10),
+            Btn::Accent => fill = theme::alpha(theme::accent(), 38),
+            Btn::Danger => fill = theme::alpha(theme::danger(), 38),
         }
+    }
+    if !enabled {
+        // Uniform 40% opacity; transparent stays transparent.
+        fill = dim40(fill);
+        stroke.color = dim40(stroke.color);
+        text = dim40(text);
     }
     ButtonPalette { fill, stroke, text }
 }
@@ -288,7 +306,7 @@ fn button_sized_impl(
     if !ui.is_rect_visible(rect) {
         return response;
     }
-    let rounding = Rounding::same(6.0);
+    let rounding = Rounding::same(theme::radius::SM);
     let palette = paint_button(ui, rect, &response, kind, enabled, rounding);
     ui.painter().text(
         rect.center(),
@@ -362,25 +380,24 @@ fn paint_button_icon(
             let right = center.x + size * 0.41;
             let bottom = center.y + size * 0.43;
             let tray_top = center.y + size * 0.10;
-            painter.line_segment(
-                [Pos2::new(left, tray_top), Pos2::new(left, bottom)],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(left, bottom),
-                    Pos2::new(right, bottom),
-                ],
-                stroke,
-            );
+            painter.line_segment([Pos2::new(left, tray_top), Pos2::new(left, bottom)], stroke);
+            painter.line_segment([Pos2::new(left, bottom), Pos2::new(right, bottom)], stroke);
             painter.line_segment(
                 [Pos2::new(right, bottom), Pos2::new(right, tray_top)],
                 stroke,
             );
             let (shaft_top, shaft_bottom, tip_y) = if matches!(icon, ButtonIcon::Export) {
-                (center.y + size * 0.14, center.y - size * 0.45, center.y - size * 0.45)
+                (
+                    center.y + size * 0.14,
+                    center.y - size * 0.45,
+                    center.y - size * 0.45,
+                )
             } else {
-                (center.y - size * 0.45, center.y + size * 0.24, center.y + size * 0.24)
+                (
+                    center.y - size * 0.45,
+                    center.y + size * 0.24,
+                    center.y + size * 0.24,
+                )
             };
             painter.line_segment(
                 [
@@ -415,10 +432,7 @@ fn paint_button_icon(
             let right = center.x + size * 0.42;
             let top = center.y - size * 0.17;
             let bottom = center.y + size * 0.17;
-            painter.line_segment(
-                [Pos2::new(left, top), Pos2::new(right, top)],
-                stroke,
-            );
+            painter.line_segment([Pos2::new(left, top), Pos2::new(right, top)], stroke);
             painter.line_segment(
                 [
                     Pos2::new(right - size * 0.27, top - size * 0.25),
@@ -433,10 +447,7 @@ fn paint_button_icon(
                 ],
                 stroke,
             );
-            painter.line_segment(
-                [Pos2::new(right, bottom), Pos2::new(left, bottom)],
-                stroke,
-            );
+            painter.line_segment([Pos2::new(right, bottom), Pos2::new(left, bottom)], stroke);
             painter.line_segment(
                 [
                     Pos2::new(left + size * 0.27, bottom - size * 0.25),
@@ -539,7 +550,7 @@ pub fn icon_label_button(
     if !ui.is_rect_visible(rect) {
         return response;
     }
-    let rounding = Rounding::same(6.0);
+    let rounding = Rounding::same(theme::radius::SM);
     let palette = paint_button(ui, rect, &response, kind, enabled, rounding);
     let ink = palette.text;
     let content_width = icon_size + gap + text_width;
@@ -597,7 +608,14 @@ pub fn icon_button_sized(
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(height), Sense::click());
     let enabled = ui.is_enabled();
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    let palette = paint_button(ui, rect, &response, kind, enabled, Rounding::same(5.0));
+    let palette = paint_button(
+        ui,
+        rect,
+        &response,
+        kind,
+        enabled,
+        Rounding::same(theme::radius::SM),
+    );
     paint_button_icon(ui.painter(), icon, rect.center(), icon_size, palette.text);
     let response = response.on_hover_text(label);
     if enabled {
@@ -616,9 +634,13 @@ pub fn badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, border: Color32)
             .x
     }) + 12.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width.max(24.0), 18.0), Sense::hover());
-    ui.painter().rect_filled(rect, Rounding::same(9.0), bg);
     ui.painter()
-        .rect_stroke(rect, Rounding::same(9.0), Stroke::new(1.0_f32, border));
+        .rect_filled(rect, Rounding::same(theme::radius::SM), bg);
+    ui.painter().rect_stroke(
+        rect,
+        Rounding::same(theme::radius::SM),
+        Stroke::new(1.0_f32, border),
+    );
     ui.painter()
         .text(rect.center(), Align2::CENTER_CENTER, text, font, fg);
     response
@@ -638,13 +660,20 @@ pub fn pill(
             .size()
             .x
     }) + 14.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width.max(26.0), theme::control::SM), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(width.max(26.0), theme::control::SM),
+        Sense::hover(),
+    );
     if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
+        ui.painter()
+            .rect_filled(rect, Rounding::same(theme::radius::SM), bg);
     }
     if let Some(border) = border {
-        ui.painter()
-            .rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, border));
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(theme::radius::SM),
+            Stroke::new(1.0_f32, border),
+        );
     }
     ui.painter()
         .text(rect.center(), Align2::CENTER_CENTER, text, font, fg);
@@ -670,11 +699,16 @@ pub fn chip(
     });
     let dot_space = if dot_color.is_some() { 11.0 } else { 0.0 };
     let width = text_width + dot_space + 20.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, theme::control::SM), Sense::hover());
-    ui.painter().rect_filled(rect, Rounding::same(12.0), bg);
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, theme::control::SM), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, Rounding::same(theme::radius::SM), bg);
     if let Some(border) = border {
-        ui.painter()
-            .rect_stroke(rect, Rounding::same(12.0), Stroke::new(1.0_f32, border));
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(theme::radius::SM),
+            Stroke::new(1.0_f32, border),
+        );
     }
     let left = rect.left() + 10.0;
     if let Some(color) = dot_color {
@@ -705,11 +739,11 @@ pub fn kbd(ui: &mut Ui, label: &str) -> Response {
     }) + 10.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::hover());
     ui.painter()
-        .rect_filled(rect, Rounding::same(4.0), theme::input_bg());
+        .rect_filled(rect, Rounding::same(theme::radius::SM), theme::input_bg());
     ui.painter().rect_stroke(
         rect,
-        Rounding::same(4.0),
-        Stroke::new(1.0_f32, theme::soft()),
+        Rounding::same(theme::radius::SM),
+        Stroke::new(1.0_f32, theme::border_subtle()),
     );
     ui.painter().text(
         rect.center(),
@@ -731,7 +765,8 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
             .x
     });
     let width = label_width + 20.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, theme::control::SM), Sense::click());
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, theme::control::SM), Sense::click());
     let enabled = ui.is_enabled();
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *checked, label)
@@ -741,31 +776,38 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
         Pos2::new(rect.left(), rect.center().y - 6.0),
         Vec2::splat(12.0),
     );
+    let dim = |color: Color32| {
+        if enabled {
+            color
+        } else {
+            dim40(color)
+        }
+    };
     ui.painter().rect_filled(
         box_rect,
-        Rounding::same(3.0),
-        if *checked {
+        Rounding::same(theme::radius::XS),
+        dim(if *checked {
             theme::alpha(theme::accent(), 46)
         } else {
             theme::input_bg()
-        },
+        }),
     );
     ui.painter().rect_stroke(
         box_rect,
-        Rounding::same(3.0),
+        Rounding::same(theme::radius::XS),
         Stroke::new(
             1.0_f32,
-            if *checked {
+            dim(if *checked {
                 theme::alpha(theme::accent(), 170)
             } else if hovered {
-                theme::alpha(theme::accent(), 110)
+                theme::accent_dim()
             } else {
-                theme::alpha(theme::accent(), 70)
-            },
+                theme::border_strong()
+            }),
         ),
     );
     if *checked {
-        let stroke = Stroke::new(icon_stroke(14.0), theme::accent_text());
+        let stroke = Stroke::new(icon_stroke(14.0), dim(theme::accent_text()));
         let p1 = Pos2::new(box_rect.left() + 2.6, box_rect.center().y);
         let p2 = Pos2::new(box_rect.left() + 5.2, box_rect.bottom() - 3.2);
         let p3 = Pos2::new(box_rect.right() - 2.4, box_rect.top() + 3.0);
@@ -777,7 +819,7 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
         label,
         font,
         if !enabled {
-            theme::faint()
+            dim40(theme::text_dim())
         } else if hovered {
             theme::text()
         } else {
@@ -785,7 +827,7 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
         },
     );
     if enabled && response.has_focus() {
-        crate::ui::components::focus_ring(ui.painter(), rect, Rounding::same(4.0));
+        crate::ui::components::focus_ring(ui.painter(), rect, Rounding::same(theme::radius::SM));
     }
     if response.clicked() && enabled {
         *checked = !*checked;
@@ -797,7 +839,101 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
     }
 }
 
-/// Compact segmented control. Returns true when the selection changed.
+/// On/off switch sharing the control system: radius 6 track, strong border
+/// when off, accent tint + accent knob when on, 40% opacity when disabled,
+/// 2px focus ring. Label sits right of the track; empty label = track only.
+pub fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+    let font = FontId::proportional(theme::text_size::SMALL);
+    let label_width = if label.is_empty() {
+        0.0
+    } else {
+        ui.fonts(|fonts| {
+            fonts
+                .layout_no_wrap(label.to_owned(), font.clone(), theme::text())
+                .size()
+                .x
+        }) + theme::space::SM
+    };
+    let track = Vec2::new(34.0, 20.0);
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(track.x + label_width, theme::control::SM),
+        Sense::click(),
+    );
+    let enabled = ui.is_enabled();
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *on, label)
+    });
+    let hovered = enabled && response.hovered();
+    let dim = |color: Color32| {
+        if enabled {
+            color
+        } else {
+            dim40(color)
+        }
+    };
+    let track_rect = Rect::from_min_size(
+        Pos2::new(rect.left(), rect.center().y - track.y * 0.5),
+        track,
+    );
+    let (fill, stroke, knob) = if *on {
+        (
+            theme::alpha(theme::accent(), if hovered { 64 } else { 46 }),
+            theme::alpha(theme::accent(), 170),
+            theme::accent_text(),
+        )
+    } else {
+        (
+            if hovered {
+                theme::hover_bg()
+            } else {
+                theme::input_bg()
+            },
+            theme::border_strong(),
+            theme::muted(),
+        )
+    };
+    ui.painter()
+        .rect_filled(track_rect, Rounding::same(theme::radius::SM), dim(fill));
+    ui.painter().rect_stroke(
+        track_rect,
+        Rounding::same(theme::radius::SM),
+        Stroke::new(1.0_f32, dim(stroke)),
+    );
+    let knob_x = if *on {
+        track_rect.right() - 10.0
+    } else {
+        track_rect.left() + 10.0
+    };
+    ui.painter()
+        .circle_filled(Pos2::new(knob_x, track_rect.center().y), 6.0, dim(knob));
+    if !label.is_empty() {
+        ui.painter().text(
+            Pos2::new(rect.left() + track.x + theme::space::SM, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            font,
+            dim(if hovered {
+                theme::text()
+            } else {
+                theme::text_dim()
+            }),
+        );
+    }
+    if enabled && response.has_focus() {
+        crate::ui::components::focus_ring(ui.painter(), rect, Rounding::same(theme::radius::SM));
+    }
+    if response.clicked() && enabled {
+        *on = !*on;
+    }
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// Compact segmented control (the select control). Returns true when the
+/// selection changed.
 pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let font = FontId::proportional(11.0);
     let widths: Vec<f32> = options
@@ -816,14 +952,24 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T,
     let (rect, group_response) =
         ui.allocate_exact_size(Vec2::new(total_width, height), Sense::hover());
     let group_id = group_response.id;
-    ui.painter()
-        .rect_filled(rect, Rounding::same(7.0), theme::input_bg());
+    let enabled = ui.is_enabled();
+    let dim = |color: Color32| {
+        if enabled {
+            color
+        } else {
+            dim40(color)
+        }
+    };
+    ui.painter().rect_filled(
+        rect,
+        Rounding::same(theme::radius::SM),
+        dim(theme::input_bg()),
+    );
     ui.painter().rect_stroke(
         rect,
-        Rounding::same(7.0),
-        Stroke::new(1.0_f32, theme::soft()),
+        Rounding::same(theme::radius::SM),
+        Stroke::new(1.0_f32, dim(theme::border_strong())),
     );
-    let enabled = ui.is_enabled();
     let mut offset = rect.left() + 2.0;
     let mut changed = false;
     for (index, ((option, label), width)) in options.iter().zip(widths.iter()).enumerate() {
@@ -839,22 +985,30 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T,
             egui::WidgetInfo::selected(egui::WidgetType::RadioButton, enabled, active, *label)
         });
         if active {
-            ui.painter()
-                .rect_filled(item_rect, Rounding::same(5.0), theme::panel_alt());
+            ui.painter().rect_filled(
+                item_rect,
+                Rounding::same(theme::radius::XS),
+                dim(theme::accent_soft()),
+            );
             ui.painter().rect_stroke(
                 item_rect,
-                Rounding::same(5.0),
-                Stroke::new(1.0_f32, theme::alpha(theme::accent(), 90)),
+                Rounding::same(theme::radius::XS),
+                Stroke::new(1.0_f32, dim(theme::alpha(theme::accent(), 90))),
             );
         } else if hovered {
-            ui.painter()
-                .rect_filled(item_rect, Rounding::same(5.0), theme::hover_bg());
+            ui.painter().rect_filled(
+                item_rect,
+                Rounding::same(theme::radius::XS),
+                theme::hover_bg(),
+            );
         }
-        let color = if active || hovered {
+        let color = dim(if active {
+            theme::accent_text()
+        } else if hovered {
             theme::text()
         } else {
             theme::muted()
-        };
+        });
         ui.painter().text(
             item_rect.center(),
             Align2::CENTER_CENTER,
@@ -863,7 +1017,11 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T,
             color,
         );
         if enabled && response.has_focus() {
-            crate::ui::components::focus_ring(ui.painter(), item_rect, Rounding::same(5.0));
+            crate::ui::components::focus_ring(
+                ui.painter(),
+                item_rect,
+                Rounding::same(theme::radius::XS),
+            );
         }
         if enabled && response.clicked() && !active {
             *value = *option;
@@ -906,7 +1064,7 @@ fn input_impl(
     let frame = egui::Frame::none()
         .fill(theme::input_bg())
         .stroke(Stroke::new(1.0_f32, theme::border_strong()))
-        .rounding(Rounding::same(8.0))
+        .rounding(Rounding::same(theme::radius::SM))
         .inner_margin(Margin::symmetric(9.0, 5.0));
     let (response, frame_rect) = ui
         .allocate_ui_with_layout(
@@ -925,9 +1083,7 @@ fn input_impl(
                         .font(font.clone())
                         .desired_width(f32::INFINITY)
                         .margin(Margin::symmetric(0.0, 0.0));
-                    let mut password_layouter = |ui: &egui::Ui,
-                                                text: &str,
-                                                wrap_width: f32| {
+                    let mut password_layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
                         // A custom layouter receives the raw text (egui only
                         // masks in its default layouter), so mask every char
                         // here. `password(true)` still blocks copying.
@@ -954,7 +1110,7 @@ fn input_impl(
     if response.has_focus() {
         ui.painter().rect_stroke(
             frame_rect,
-            Rounding::same(8.0),
+            Rounding::same(theme::radius::SM),
             Stroke::new(2.0_f32, theme::accent()),
         );
     }
@@ -989,7 +1145,8 @@ pub fn eye_toggle(ui: &mut Ui, revealed: &mut bool, size: f32) -> Response {
         response
     };
     if enabled && response.hovered() {
-        ui.painter().rect_filled(rect, Rounding::same(8.0), theme::hover_bg());
+        ui.painter()
+            .rect_filled(rect, Rounding::same(theme::radius::SM), theme::hover_bg());
     }
     let color = if !enabled {
         theme::faint()
@@ -1011,8 +1168,10 @@ pub fn eye_toggle(ui: &mut Ui, revealed: &mut bool, size: f32) -> Response {
         top.push(Pos2::new(x, center.y - bulge));
         bottom.push(Pos2::new(x, center.y + bulge));
     }
-    ui.painter().add(Shape::line(top, Stroke::new(icon_stroke(size), color)));
-    ui.painter().add(Shape::line(bottom, Stroke::new(icon_stroke(size), color)));
+    ui.painter()
+        .add(Shape::line(top, Stroke::new(icon_stroke(size), color)));
+    ui.painter()
+        .add(Shape::line(bottom, Stroke::new(icon_stroke(size), color)));
     ui.painter()
         .circle_filled(center, (size * 0.075).max(1.4), color);
     if !*revealed {
@@ -1026,7 +1185,7 @@ pub fn eye_toggle(ui: &mut Ui, revealed: &mut bool, size: f32) -> Response {
         );
     }
     if enabled && response.has_focus() {
-        crate::ui::components::focus_ring(ui.painter(), rect, Rounding::same(8.0));
+        crate::ui::components::focus_ring(ui.painter(), rect, Rounding::same(theme::radius::SM));
     }
     if enabled && response.clicked() {
         *revealed = !*revealed;
@@ -1125,7 +1284,13 @@ pub fn paint_file(painter: &egui::Painter, rect: Rect, color: Color32) {
 
 /// Favorite star drawn as a vector polygon (the ★/☆ glyphs render at
 /// inconsistent weight/size across platform fonts).
-pub fn paint_star(painter: &egui::Painter, center: Pos2, radius: f32, filled: bool, color: Color32) {
+pub fn paint_star(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    filled: bool,
+    color: Color32,
+) {
     let mut points = Vec::with_capacity(10);
     for i in 0..10 {
         let r = if i % 2 == 0 { radius } else { radius * 0.45 };
@@ -1164,14 +1329,11 @@ pub fn section_header(ui: &mut Ui, title: &str, subtitle: &str) {
 
 /// Single-row summary replacing the old 82px metric cards. Details stay
 /// available as hover text instead of taking permanent vertical space.
-pub fn compact_metric_strip(
-    ui: &mut Ui,
-    metrics: &[(&str, &str, &str, Color32)],
-) {
+pub fn compact_metric_strip(ui: &mut Ui, metrics: &[(&str, &str, &str, Color32)]) {
     egui::Frame::none()
         .fill(theme::panel())
         .stroke(Stroke::new(1.0_f32, theme::border()))
-        .rounding(Rounding::same(8.0))
+        .rounding(Rounding::same(theme::radius::SM))
         .inner_margin(Margin::symmetric(12.0, 6.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1181,18 +1343,13 @@ pub fn compact_metric_strip(
                         ui.add_space(4.0);
                         let (divider, _) =
                             ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
-                        ui.painter()
-                            .rect_filled(divider, 0.0, theme::border());
+                        ui.painter().rect_filled(divider, 0.0, theme::border());
                         ui.add_space(4.0);
                     }
-                    let (dot, _) =
-                        ui.allocate_exact_size(Vec2::new(9.0, 9.0), Sense::hover());
+                    let (dot, _) = ui.allocate_exact_size(Vec2::new(9.0, 9.0), Sense::hover());
                     ui.painter().circle_filled(dot.center(), 2.2, *color);
-                    let label_response = ui.label(
-                        RichText::new(*label)
-                            .size(10.0)
-                            .color(theme::muted()),
-                    );
+                    let label_response =
+                        ui.label(RichText::new(*label).size(10.0).color(theme::muted()));
                     if !hint.is_empty() {
                         label_response.on_hover_text(*hint);
                     }
@@ -1277,7 +1434,7 @@ pub fn studio_header(
         } else {
             theme::hover_bg()
         };
-        p.rect_filled(close_rect, Rounding::same(6.0), fill);
+        p.rect_filled(close_rect, Rounding::same(theme::radius::SM), fill);
     }
     paint_button_icon(
         &p,
@@ -1291,7 +1448,7 @@ pub fn studio_header(
         },
     );
     if enabled && response.has_focus() {
-        crate::ui::components::focus_ring(&p, close_rect, Rounding::same(6.0));
+        crate::ui::components::focus_ring(&p, close_rect, Rounding::same(theme::radius::SM));
     }
     let response = response.on_hover_text(label);
     let response = if enabled {
@@ -1304,10 +1461,10 @@ pub fn studio_header(
 
 /// Rounded search box used by the resource-center pages and workspace sidebar.
 pub fn search_box(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
-    egui::Frame::none()
+    let frame = egui::Frame::none()
         .fill(theme::input_bg())
         .stroke(Stroke::new(1.0_f32, theme::border_strong()))
-        .rounding(Rounding::same(8.0))
+        .rounding(Rounding::same(theme::radius::SM))
         .inner_margin(Margin::symmetric(9.0, 5.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1323,8 +1480,16 @@ pub fn search_box(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
                 )
             })
             .inner
-        })
-        .inner
+        });
+    let response = frame.inner;
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            frame.response.rect,
+            Rounding::same(theme::radius::SM),
+            Stroke::new(2.0_f32, theme::focus_ring()),
+        );
+    }
+    response
 }
 
 /// Modal width never exceeds the screen (minus a 16px gutter per side),
@@ -1362,15 +1527,10 @@ fn modal_impl<R>(
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let _ = ui.allocate_rect(screen, Sense::click());
-            // Dialogs use a light neutral veil so the workspace stays present
-            // behind them instead of feeling like a separate dark app.
-            let veil = if theme::is_light() {
-                Color32::from_rgba_premultiplied(0, 0, 0, 96)
-            } else {
-                theme::overlay()
-            };
-            ui.painter()
-                .rect_filled(screen, Rounding::same(0.0), veil);
+            // 40% scrim in both themes; the workspace stays present behind
+            // the dialog instead of feeling like a separate app.
+            let veil = theme::overlay();
+            ui.painter().rect_filled(screen, Rounding::same(0.0), veil);
         });
     let shadow = egui::epaint::Shadow {
         offset: Vec2::new(0.0, 16.0),
@@ -1385,7 +1545,7 @@ fn modal_impl<R>(
             egui::Frame::none()
                 .fill(theme::modal_bg())
                 .stroke(Stroke::new(1.0_f32, theme::border()))
-                .rounding(Rounding::same(12.0))
+                .rounding(Rounding::same(theme::radius::XL))
                 .shadow(shadow)
                 .show(ui, |ui| {
                     ui.set_width(modal_width(width, screen.width()));
@@ -1448,7 +1608,7 @@ pub fn page_modal<R>(
             egui::Frame::none()
                 .fill(theme::modal_bg())
                 .stroke(Stroke::new(1.0_f32, theme::border()))
-                .rounding(Rounding::same(12.0))
+                .rounding(Rounding::same(theme::radius::XL))
                 .shadow(shadow)
                 .show(ui, |ui| {
                     ui.set_width(modal_width(width, screen.width() - sidebar_width));
@@ -1503,7 +1663,8 @@ pub fn page_view<R>(
 
 /// Draw the small window buttons used by the custom title bar.
 pub fn window_button(ui: &mut Ui, icon: ButtonIcon, close: bool, label: &str) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, theme::control::MD), Sense::click());
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(34.0, theme::control::MD), Sense::click());
     let enabled = ui.is_enabled();
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     let hovered = response.hovered();
@@ -1518,7 +1679,8 @@ pub fn window_button(ui: &mut Ui, icon: ButtonIcon, close: bool, label: &str) ->
         } else {
             theme::hover_bg()
         };
-        ui.painter().rect_filled(rect, Rounding::same(4.0), fill);
+        ui.painter()
+            .rect_filled(rect, Rounding::same(theme::radius::SM), fill);
     }
     let color = if (hovered || pressed) && close {
         theme::danger()
@@ -1529,7 +1691,7 @@ pub fn window_button(ui: &mut Ui, icon: ButtonIcon, close: bool, label: &str) ->
     };
     paint_button_icon(ui.painter(), icon, rect.center(), 14.0, color);
     if enabled && response.has_focus() {
-        crate::ui::components::focus_ring(ui.painter(), rect, Rounding::same(4.0));
+        crate::ui::components::focus_ring(ui.painter(), rect, Rounding::same(theme::radius::SM));
     }
     response.on_hover_text(label)
 }
@@ -1553,7 +1715,10 @@ mod tests {
                 response = Some(button(ui, "测试按钮", Btn::Primary));
             });
         });
-        (response.expect("the button is laid out in the frame"), output)
+        (
+            response.expect("the button is laid out in the frame"),
+            output,
+        )
     }
 
     fn run_button_frame(ctx: &egui::Context, events: Vec<egui::Event>) -> Response {
@@ -1595,9 +1760,9 @@ mod tests {
             let normal = button_palette(kind, true, false, false);
             let disabled = button_palette(kind, false, false, false);
             assert_eq!(
-                disabled.text,
-                theme::faint(),
-                "disabled text for kind {index}"
+                disabled.text.a(),
+                102,
+                "disabled renders at 40% opacity for kind {index}"
             );
             assert_ne!(
                 disabled.text, normal.text,

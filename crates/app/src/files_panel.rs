@@ -167,6 +167,30 @@ fn localize_sftp_text(message: &str, english: bool) -> String {
             "Reading back the file after saving failed: ",
         ),
         ("SFTP 不可用：", "SFTP is unavailable: "),
+        (
+            "无法创建本地临时目录：",
+            "Could not create the local temp folder: ",
+        ),
+        (
+            "无法创建本地临时文件：",
+            "Could not create the local temp file: ",
+        ),
+        (
+            "写入本地临时文件失败：",
+            "Could not write the local temp file: ",
+        ),
+        (
+            "无法读取本地临时文件：",
+            "Could not read the local temp file: ",
+        ),
+        (
+            "读取本地临时文件中途失败：",
+            "Reading the local temp file failed partway: ",
+        ),
+        (
+            "回传后无法验证远端文件：",
+            "Could not verify the remote file after writing it back: ",
+        ),
     ] {
         if let Some(rest) = message.strip_prefix(zh) {
             return format!("{en}{rest}");
@@ -182,6 +206,12 @@ fn localize_sftp_text(message: &str, english: bool) -> String {
     ] {
         if let Some(rest) = message.strip_prefix(zh) {
             return format!("{en}{rest}");
+        }
+    }
+    if let Some(start) = message.find("（断点续传自 ") {
+        if message.ends_with('）') {
+            let size = &message[start + "（断点续传自 ".len()..message.len() - '）'.len_utf8()];
+            return format!("{} (resumed from {size})", &message[..start]);
         }
     }
     message.to_string()
@@ -205,6 +235,10 @@ struct Transfer {
     id: u64,
     name: String,
     dest: String,
+    /// Local path (upload source / download destination), kept for retry.
+    local: PathBuf,
+    /// Remote path (upload destination / download source), kept for retry.
+    remote: String,
     upload: bool,
     done: u64,
     total: u64,
@@ -218,8 +252,18 @@ struct Transfer {
 
 enum TransferState {
     Running,
+    Paused,
     Done,
     Failed,
+    Cancelled,
+}
+
+/// Action clicked on a transfer queue row.
+enum TransferAction {
+    Pause(u64),
+    Resume(u64),
+    Cancel(u64),
+    Retry(u64),
 }
 
 struct FileEditor {
@@ -419,6 +463,43 @@ impl FilesPanel {
                     self.message = Some(localize_sftp_text(&message, is_english()));
                 }
             }
+            SftpEvent::Cancelled {
+                id,
+                transferred,
+                total,
+            } => {
+                if let Some(transfer) = self.transfers.iter_mut().find(|t| t.id == id) {
+                    transfer.state = TransferState::Cancelled;
+                    transfer.done = transferred;
+                    if total > 0 {
+                        transfer.total = total;
+                    }
+                    transfer.elapsed = Some(transfer.started.elapsed());
+                    self.message = Some(if is_english() {
+                        format!(
+                            "Cancelled {}; the partial file is kept and Retry resumes it",
+                            transfer.name
+                        )
+                    } else {
+                        format!("已取消 {}；部分文件已保留，点重试可断点续传", transfer.name)
+                    });
+                }
+            }
+            SftpEvent::EditCopyReady { result, .. } => {
+                // Core support only for now; the external-editor UI is not
+                // wired up yet, so just surface failures.
+                if let Err(error) = result {
+                    self.message = Some(localize_sftp_text(&error, is_english()));
+                }
+            }
+            SftpEvent::EditCopySaved { result, .. } => match result {
+                Ok(_) => {
+                    self.refresh_pending = true;
+                }
+                Err(error) => {
+                    self.message = Some(localize_sftp_text(&error, is_english()));
+                }
+            },
             SftpEvent::FileText { path, result } => {
                 if let Some(editor) = self.editor.as_mut() {
                     if editor.path == path {
@@ -485,7 +566,10 @@ impl FilesPanel {
                 self.message = Some(error);
                 self.loading.clear();
                 for transfer in self.transfers.iter_mut() {
-                    if matches!(transfer.state, TransferState::Running) {
+                    if matches!(
+                        transfer.state,
+                        TransferState::Running | TransferState::Paused
+                    ) {
                         transfer.state = TransferState::Failed;
                         transfer.elapsed = Some(transfer.started.elapsed());
                     }
@@ -598,6 +682,8 @@ impl FilesPanel {
                 id,
                 name: name.clone(),
                 dest: remote.clone(),
+                local: path.clone(),
+                remote: remote.clone(),
                 upload: true,
                 done: 0,
                 total: meta.len(),
@@ -642,6 +728,8 @@ impl FilesPanel {
             id,
             name: entry.name.clone(),
             dest: local.display().to_string(),
+            local: local.clone(),
+            remote: entry.path.clone(),
             upload: false,
             done: 0,
             total: entry.size,
@@ -660,11 +748,7 @@ impl FilesPanel {
                 self.download_dir.display()
             )
         } else {
-            format!(
-                "开始下载 {} → {}",
-                entry.name,
-                self.download_dir.display()
-            )
+            format!("开始下载 {} → {}", entry.name, self.download_dir.display())
         });
     }
 
@@ -801,9 +885,7 @@ impl FilesPanel {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             ui.set_width(width);
-            if let Some(next) =
-                self.draw_toolbar(ui, sftp, width, docked, show_display_toggle)
-            {
+            if let Some(next) = self.draw_toolbar(ui, sftp, width, docked, show_display_toggle) {
                 display_mode_change = Some(next);
             }
             if self.edit.is_some() || self.delete.is_some() {
@@ -819,7 +901,7 @@ impl FilesPanel {
             file_header(ui, width);
             self.draw_table(ui, sftp, width, table_height);
             if queue_height > 0.0 {
-                self.draw_queue(ui, width, queue_height);
+                self.draw_queue(ui, sftp, width, queue_height);
             }
             self.draw_footer(ui, width);
         });
@@ -911,7 +993,6 @@ impl FilesPanel {
                     let path_width = (ui.available_width() - action_width).max(70.0);
                     egui::Frame::none()
                         .fill(theme::input_bg())
-                        .stroke(Stroke::new(1.0_f32, theme::soft()))
                         .rounding(Rounding::same(8.0))
                         .inner_margin(Margin::symmetric(7.0, 3.0))
                         .show(ui, |ui| {
@@ -1133,7 +1214,7 @@ impl FilesPanel {
                         let row_width = ui.available_width();
                         let mut action: Option<TreeAction> = None;
                         if self.ready {
-                            let root = tree_row(
+                            let (root, _) = tree_row(
                                 ui,
                                 row_width,
                                 "/",
@@ -1171,24 +1252,24 @@ impl FilesPanel {
                                 }
                             });
                         } else {
-                            ui.add_space(14.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    RichText::new("SFTP 正在连接或尚未就绪…")
-                                        .size(11.0)
-                                        .color(theme::muted()),
-                                );
-                            });
+                            files_empty_state(
+                                ui,
+                                if is_english() {
+                                    "SFTP is connecting…"
+                                } else {
+                                    "SFTP 正在连接或尚未就绪…"
+                                },
+                                if is_english() {
+                                    "Remote files will appear here once connected."
+                                } else {
+                                    "连接就绪后，远端文件会出现在这里。"
+                                },
+                            );
                         }
                         for row in &rows {
                             match row {
                                 TreeRow::Loading(depth) => {
-                                    tree_loading_row(
-                                        ui,
-                                        row_width,
-                                        *depth,
-                                        i18n::tr("正在读取…"),
-                                    );
+                                    tree_loading_row(ui, row_width, *depth, i18n::tr("正在读取…"));
                                 }
                                 TreeRow::Entry(entry, depth) => {
                                     let selected =
@@ -1207,7 +1288,7 @@ impl FilesPanel {
                                     let kind = file_type_label(entry);
                                     let permissions = permission_label(entry);
                                     let tooltip = entry_tooltip(entry);
-                                    let response = tree_row(
+                                    let (response, hover_action) = tree_row(
                                         ui,
                                         row_width,
                                         &entry.name,
@@ -1228,7 +1309,15 @@ impl FilesPanel {
                                     let on_chevron = pointer
                                         .map(|position| position.x <= chevron_right)
                                         .unwrap_or(false);
-                                    if response.double_clicked() {
+                                    if hover_action {
+                                        // Hover quick action: download a file,
+                                        // or make a folder the upload target.
+                                        action = Some(if entry.is_dir {
+                                            TreeAction::SetUploadDir(entry.path.clone())
+                                        } else {
+                                            TreeAction::Download(entry.clone())
+                                        });
+                                    } else if response.double_clicked() {
                                         action = Some(if entry.is_dir {
                                             TreeAction::Toggle(entry.path.clone())
                                         } else {
@@ -1269,7 +1358,8 @@ impl FilesPanel {
                                                 action = Some(TreeAction::OpenFile(entry.clone()));
                                                 ui.close_menu();
                                             }
-                                            if ui.button(i18n::tr("下载到默认文件夹")).clicked() {
+                                            if ui.button(i18n::tr("下载到默认文件夹")).clicked()
+                                            {
                                                 action = Some(TreeAction::Download(entry.clone()));
                                                 ui.close_menu();
                                             }
@@ -1290,6 +1380,32 @@ impl FilesPanel {
                                     });
                                 }
                             }
+                        }
+                        if self.ready
+                            && expanded_root
+                            && rows.is_empty()
+                            && self.dirs.get("/").is_some_and(|entries| entries.is_empty())
+                        {
+                            files_empty_state(
+                                ui,
+                                if is_english() {
+                                    "This directory is empty"
+                                } else {
+                                    "此目录为空"
+                                },
+                                if is_english() {
+                                    "Drop files here to upload, or create a folder."
+                                } else {
+                                    "拖入文件即可上传到当前目录，也可以新建文件夹。"
+                                },
+                            );
+                            ui.vertical_centered(|ui| {
+                                if widgets::small_button(ui, i18n::tr("新建文件夹"), Btn::Ghost)
+                                    .clicked()
+                                {
+                                    action = Some(TreeAction::NewFolder);
+                                }
+                            });
                         }
                         if let Some(action) = action {
                             match action {
@@ -1410,7 +1526,14 @@ impl FilesPanel {
             });
     }
 
-    fn draw_queue(&mut self, ui: &mut Ui, width: f32, queue_height: f32) {
+    fn draw_queue(
+        &mut self,
+        ui: &mut Ui,
+        sftp: Option<&SftpClient>,
+        width: f32,
+        queue_height: f32,
+    ) {
+        let mut action: Option<TransferAction> = None;
         let mut clear_done = false;
         egui::Frame::none()
             .fill(theme::panel_alt())
@@ -1426,7 +1549,12 @@ impl FilesPanel {
                             let running = self
                                 .transfers
                                 .iter()
-                                .filter(|t| matches!(t.state, TransferState::Running))
+                                .filter(|t| {
+                                    matches!(
+                                        t.state,
+                                        TransferState::Running | TransferState::Paused
+                                    )
+                                })
                                 .count();
                             let done = self
                                 .transfers
@@ -1436,7 +1564,12 @@ impl FilesPanel {
                             let failed = self
                                 .transfers
                                 .iter()
-                                .filter(|t| matches!(t.state, TransferState::Failed))
+                                .filter(|t| {
+                                    matches!(
+                                        t.state,
+                                        TransferState::Failed | TransferState::Cancelled
+                                    )
+                                })
                                 .count();
                             let counts = transfer_summary(running, done, failed, is_english());
                             ui.label(
@@ -1470,7 +1603,9 @@ impl FilesPanel {
                                 ui.set_width(ui.available_width());
                                 let row_width = ui.available_width();
                                 for transfer in &self.transfers {
-                                    transfer_row(ui, row_width, transfer);
+                                    if let Some(clicked) = transfer_row(ui, row_width, transfer) {
+                                        action = Some(clicked);
+                                    }
                                 }
                             });
                     },
@@ -1479,6 +1614,60 @@ impl FilesPanel {
         if clear_done {
             self.transfers
                 .retain(|transfer| !matches!(transfer.state, TransferState::Done));
+        }
+        if let Some(action) = action {
+            self.apply_transfer_action(sftp, action);
+        }
+    }
+
+    fn apply_transfer_action(&mut self, sftp: Option<&SftpClient>, action: TransferAction) {
+        let Some(sftp) = sftp else {
+            self.message = Some(i18n::tr("SFTP 未连接").into());
+            return;
+        };
+        match action {
+            TransferAction::Pause(id) => {
+                sftp.pause(id);
+                if let Some(transfer) = self.transfers.iter_mut().find(|t| t.id == id) {
+                    transfer.state = TransferState::Paused;
+                    transfer.speed_bps = 0.0;
+                }
+            }
+            TransferAction::Resume(id) => {
+                sftp.resume(id);
+                if let Some(transfer) = self.transfers.iter_mut().find(|t| t.id == id) {
+                    transfer.state = TransferState::Running;
+                    transfer.last_at = Instant::now();
+                    transfer.last_done = transfer.done;
+                }
+            }
+            TransferAction::Cancel(id) => {
+                // State flips to Cancelled when the core confirms via
+                // SftpEvent::Cancelled (partial file kept for resume).
+                sftp.cancel(id);
+            }
+            TransferAction::Retry(id) => {
+                // Re-issue under a fresh id; core auto-resumes from the
+                // partial destination file's size.
+                let new_id = self.next_id();
+                if let Some(transfer) = self.transfers.iter_mut().find(|t| t.id == id) {
+                    transfer.id = new_id;
+                    transfer.state = TransferState::Running;
+                    transfer.speed_bps = 0.0;
+                    transfer.last_done = transfer.done;
+                    transfer.last_at = Instant::now();
+                    transfer.started = Instant::now();
+                    transfer.elapsed = None;
+                    if transfer.upload {
+                        if let Ok(meta) = std::fs::metadata(&transfer.local) {
+                            transfer.total = meta.len();
+                        }
+                        sftp.upload(new_id, transfer.local.clone(), transfer.remote.clone());
+                    } else {
+                        sftp.download(new_id, transfer.remote.clone(), transfer.local.clone());
+                    }
+                }
+            }
         }
     }
 
@@ -1562,7 +1751,8 @@ impl FilesPanel {
                             delete.is_dir,
                             is_english(),
                         ));
-                        if widgets::small_button(ui, i18n::tr("确认删除"), Btn::Danger).clicked() {
+                        if widgets::small_button(ui, i18n::tr("确认删除"), Btn::Danger).clicked()
+                        {
                             confirm = true;
                         }
                         if widgets::small_button(ui, i18n::tr("取消"), Btn::Ghost).clicked() {
@@ -1782,12 +1972,8 @@ impl FilesPanel {
                                 .color(theme::warn()),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::small_button(
-                                ui,
-                                i18n::tr("放弃修改并关闭"),
-                                Btn::Danger,
-                            )
-                            .clicked()
+                            if widgets::small_button(ui, i18n::tr("放弃修改并关闭"), Btn::Danger)
+                                .clicked()
                             {
                                 discard_requested = true;
                             }
@@ -1799,7 +1985,7 @@ impl FilesPanel {
                         });
                     } else {
                         ui.label(
-                RichText::new("Ctrl+S 保存；保存后会写回服务器并读回校验。")
+                            RichText::new("Ctrl+S 保存；保存后会写回服务器并读回校验。")
                                 .size(10.0)
                                 .color(theme::faint()),
                         );
@@ -1823,11 +2009,7 @@ impl FilesPanel {
                                 .add_enabled_ui(
                                     connected && editor.loaded && !editor.saving,
                                     |ui| {
-                                        widgets::small_button(
-                                            ui,
-                                            i18n::tr("重新读取"),
-                                            Btn::Ghost,
-                                        )
+                                        widgets::small_button(ui, i18n::tr("重新读取"), Btn::Ghost)
                                     },
                                 )
                                 .inner
@@ -1855,8 +2037,7 @@ impl FilesPanel {
                 editor.notice = None;
                 editor.confirm_discard = false;
             } else {
-                editor.error =
-                    Some(i18n::tr("SFTP 连接已断开，无法写入远端文件").into());
+                editor.error = Some(i18n::tr("SFTP 连接已断开，无法写入远端文件").into());
                 editor.notice = None;
             }
         }
@@ -2114,7 +2295,7 @@ fn format_time_short(epoch_secs: Option<u64>) -> String {
 
 fn file_header(ui: &mut Ui, width: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, TABLE_HEADER_HEIGHT), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, theme::panel());
+    ui.painter().rect_filled(rect, 0.0, theme::panel_alt());
     let columns = FileColumns::new(rect);
     let font = FontId::proportional(10.0);
     let paint = |x: f32, align: Align2, label: &str| {
@@ -2163,13 +2344,24 @@ fn tree_row(
     time: &str,
     selected: bool,
     tooltip: &str,
-) -> Response {
+) -> (Response, bool) {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), Sense::click());
     let hovered = response.hovered();
+    // Row list, not cards: an inset rounded 明度 wash for hover/selected,
+    // plus a slim accent tick on the selected row. No borders, no zebra.
+    let wash = rect.shrink2(Vec2::new(6.0, 1.0));
     if selected {
-        ui.painter().rect_filled(rect, 0.0, theme::selection());
+        ui.painter()
+            .rect_filled(wash, Rounding::same(6.0), theme::selection());
+        let tick = Rect::from_min_size(
+            Pos2::new(wash.left() + 2.0, rect.center().y - 7.0),
+            Vec2::new(2.0, 14.0),
+        );
+        ui.painter()
+            .rect_filled(tick, Rounding::same(1.0), theme::accent());
     } else if hovered {
-        ui.painter().rect_filled(rect, 0.0, theme::hover_bg());
+        ui.painter()
+            .rect_filled(wash, Rounding::same(6.0), theme::hover_bg());
     }
     let columns = FileColumns::new(rect);
     let indent = depth as f32 * INDENT;
@@ -2198,7 +2390,7 @@ fn tree_row(
             ui.painter(),
             Rect::from_center_size(icon_center, Vec2::new(13.0, 13.0)),
             if is_root {
-                theme::accent()
+                theme::alpha(theme::accent(), 200)
             } else {
                 theme::muted()
             },
@@ -2260,34 +2452,98 @@ fn tree_row(
             detail_color,
         );
     }
-    ui.painter().text(
-        Pos2::new(columns.time_right, center_y),
-        Align2::RIGHT_CENTER,
-        time,
-        theme::mono_font(10.0),
-        if selected {
-            theme::text_dim()
-        } else {
-            theme::faint()
-        },
-    );
+    let show_hover_action = hovered && !is_root && rect.width() >= 320.0;
+    if !show_hover_action {
+        ui.painter().text(
+            Pos2::new(columns.time_right, center_y),
+            Align2::RIGHT_CENTER,
+            time,
+            theme::mono_font(10.0),
+            if selected {
+                theme::text_dim()
+            } else {
+                theme::faint()
+            },
+        );
+    }
     let enabled = ui.is_enabled();
     response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            enabled,
-            selected,
-            name,
-        )
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, selected, name)
     });
     if enabled && response.has_focus() {
-        crate::ui::components::focus_ring(ui.painter(), rect, Rounding::ZERO);
+        crate::ui::components::focus_ring(ui.painter(), wash, Rounding::same(6.0));
     }
-    if hovered {
-        response.on_hover_text(tooltip)
+    // Hover quick action replaces the time column: 下载 for files,
+    // 设为上传目标 for folders. The caller maps it to the same actions as
+    // the context menu; clicking it must not also select/toggle the row.
+    let mut hover_action = false;
+    if show_hover_action {
+        let label = if is_dir {
+            i18n::tr("设为上传目标")
+        } else {
+            i18n::tr("下载")
+        };
+        let chip_w = if is_dir { 84.0 } else { 52.0 };
+        let chip = Rect::from_min_size(
+            Pos2::new(columns.time_right - chip_w, center_y - 10.0),
+            Vec2::new(chip_w, 20.0),
+        );
+        ui.painter()
+            .rect_filled(chip, Rounding::same(6.0), theme::input_bg());
+        ui.painter().text(
+            chip.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(10.0),
+            theme::accent_text(),
+        );
+        let chip_response = ui
+            .interact(
+                chip,
+                ui.id().with(("file-hover-action", tooltip)),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        chip_response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+        if enabled && chip_response.has_focus() {
+            crate::ui::components::focus_ring(ui.painter(), chip, Rounding::same(6.0));
+        }
+        hover_action = chip_response.clicked();
+    }
+    if hovered && !hover_action {
+        (response.on_hover_text(tooltip), hover_action)
     } else {
-        response
+        (response, hover_action)
     }
+}
+
+/// Unified empty state: line folder icon + one line + hint. The caller adds
+/// the primary action button (if any) right below, centred the same way.
+fn files_empty_state(ui: &mut Ui, title: &str, hint: &str) {
+    ui.add_space(28.0);
+    ui.vertical_centered(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), egui::Sense::hover());
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(12.0),
+            Stroke::new(1.0_f32, theme::alpha(theme::accent(), 90)),
+        );
+        widgets::paint_folder(
+            ui.painter(),
+            Rect::from_center_size(rect.center(), Vec2::new(18.0, 18.0)),
+            theme::alpha(theme::accent(), 200),
+        );
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new(title)
+                .font(theme::heading_font(13.0))
+                .color(theme::text_soft()),
+        );
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(RichText::new(hint).size(11.0).color(theme::muted())).wrap());
+    });
+    ui.add_space(12.0);
 }
 
 fn tree_loading_row(ui: &mut Ui, width: f32, depth: usize, label: &str) {
@@ -2308,12 +2564,12 @@ fn file_icon_color(name: &str) -> Color32 {
         .iter()
         .any(|extension| lower.ends_with(extension))
     {
-        theme::warn()
+        theme::alpha(theme::warn(), 190)
     } else if [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"]
         .iter()
         .any(|extension| lower.ends_with(extension))
     {
-        theme::cyan()
+        theme::alpha(theme::cyan(), 190)
     } else {
         theme::muted()
     }
@@ -2349,25 +2605,44 @@ fn transfer_detail_text(transfer: &Transfer) -> String {
     }
 }
 
-fn transfer_row(ui: &mut Ui, width: f32, transfer: &Transfer) {
+fn transfer_row(ui: &mut Ui, width: f32, transfer: &Transfer) -> Option<TransferAction> {
     let height = TRANSFER_ROW_HEIGHT;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     if response.hovered() {
-        ui.painter().rect_filled(rect, 0.0, theme::hover_bg());
+        ui.painter().rect_filled(
+            rect.shrink2(Vec2::new(6.0, 1.0)),
+            Rounding::same(6.0),
+            theme::hover_bg(),
+        );
     }
     let running = matches!(transfer.state, TransferState::Running);
+    let paused = matches!(transfer.state, TransferState::Paused);
     let failed = matches!(transfer.state, TransferState::Failed);
+    let cancelled = matches!(transfer.state, TransferState::Cancelled);
     let done = matches!(transfer.state, TransferState::Done);
+    // Reserve a right-hand strip for pause/resume/cancel/retry buttons.
+    let action_w = if running || paused {
+        140.0
+    } else if failed || cancelled {
+        72.0
+    } else {
+        0.0
+    };
+    let content_right = rect.right() - action_w;
     let top_y = rect.top() + 11.0;
     let bottom_y = rect.top() + 25.0;
     let (arrow, arrow_color) = if failed {
         ("!", theme::danger())
+    } else if cancelled {
+        ("×", theme::muted())
+    } else if paused {
+        ("‖", theme::warn())
     } else if done {
         ("√", theme::faint())
     } else if transfer.upload {
         ("↑", theme::accent())
     } else {
-        ("↓", theme::warn())
+        ("↓", theme::accent())
     };
     ui.painter().text(
         Pos2::new(rect.left() + 6.0, top_y),
@@ -2380,7 +2655,10 @@ fn transfer_row(ui: &mut Ui, width: f32, transfer: &Transfer) {
     let status_w = 60.0;
     let name_clip = Rect::from_min_max(
         Pos2::new(name_x, rect.top()),
-        Pos2::new((rect.right() - status_w - 4.0).max(name_x + 20.0), rect.bottom()),
+        Pos2::new(
+            (content_right - status_w - 4.0).max(name_x + 20.0),
+            rect.bottom(),
+        ),
     );
     let direction = i18n::tr(if transfer.upload { "上传" } else { "下载" });
     let name_text = format!("{direction}  {} → {}", transfer.name, transfer.dest);
@@ -2398,41 +2676,43 @@ fn transfer_row(ui: &mut Ui, width: f32, transfer: &Transfer) {
     let fraction = transfer_progress_fraction(transfer);
     let (status_text, status_color) = if running {
         (format!("{:.0}%", fraction * 100.0), theme::text_dim())
+    } else if paused {
+        (i18n::tr("已暂停").to_string(), theme::warn())
     } else if done {
-        (i18n::tr("完成").to_string(), theme::ok())
+        (i18n::tr("完成").to_string(), theme::muted())
+    } else if cancelled {
+        (i18n::tr("已取消").to_string(), theme::muted())
     } else {
         (i18n::tr("失败").to_string(), theme::danger())
     };
     ui.painter().text(
-        Pos2::new(rect.right(), top_y),
+        Pos2::new(content_right, top_y),
         Align2::RIGHT_CENTER,
         status_text,
         theme::mono_font(11.0),
         status_color,
     );
     let info_w = (rect.width() * 0.5).clamp(140.0, 250.0);
-    let bar_w = (rect.right() - name_x - 8.0 - info_w).max(48.0);
-    let bar_bg = Rect::from_min_size(Pos2::new(name_x, bottom_y - 3.0), Vec2::new(bar_w, 6.0));
+    let bar_w = (content_right - name_x - 8.0 - info_w).max(48.0);
+    // Thin 3px progress bar; colour only carries state, at reduced alpha.
+    let bar_bg = Rect::from_min_size(Pos2::new(name_x, bottom_y - 1.5), Vec2::new(bar_w, 3.0));
     ui.painter()
-        .rect_filled(bar_bg, Rounding::same(3.0), theme::soft());
+        .rect_filled(bar_bg, Rounding::same(1.5), theme::soft());
     if fraction > 0.0 {
-        let fill = Rect::from_min_size(
-            bar_bg.min,
-            Vec2::new((bar_w * fraction).max(3.0), 6.0),
-        );
+        let fill = Rect::from_min_size(bar_bg.min, Vec2::new((bar_w * fraction).max(3.0), 3.0));
         let color = if failed {
-            theme::danger()
+            theme::alpha(theme::danger(), 210)
+        } else if cancelled || paused {
+            theme::muted()
         } else if done {
-            theme::ok()
-        } else if transfer.upload {
-            theme::accent()
+            theme::alpha(theme::ok(), 180)
         } else {
-            theme::warn()
+            theme::alpha(theme::accent(), 220)
         };
-        ui.painter().rect_filled(fill, Rounding::same(3.0), color);
+        ui.painter().rect_filled(fill, Rounding::same(1.5), color);
     }
     ui.painter().text(
-        Pos2::new(rect.right(), bottom_y),
+        Pos2::new(content_right, bottom_y),
         Align2::RIGHT_CENTER,
         transfer_detail_text(transfer),
         theme::mono_font(9.0),
@@ -2442,6 +2722,34 @@ fn transfer_row(ui: &mut Ui, width: f32, transfer: &Transfer) {
             theme::faint()
         },
     );
+    if action_w <= 0.0 {
+        return None;
+    }
+    let mut action = None;
+    let strip = Rect::from_min_max(
+        Pos2::new(content_right + 6.0, rect.top()),
+        Pos2::new(rect.right(), rect.bottom()),
+    );
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(strip), |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if running || paused {
+                if widgets::small_button(ui, i18n::tr("取消"), Btn::Ghost).clicked() {
+                    action = Some(TransferAction::Cancel(transfer.id));
+                }
+                if running && widgets::small_button(ui, i18n::tr("暂停"), Btn::Ghost).clicked() {
+                    action = Some(TransferAction::Pause(transfer.id));
+                }
+                if paused && widgets::small_button(ui, i18n::tr("继续"), Btn::Ghost).clicked() {
+                    action = Some(TransferAction::Resume(transfer.id));
+                }
+            } else if (failed || cancelled)
+                && widgets::small_button(ui, i18n::tr("重试"), Btn::Ghost).clicked()
+            {
+                action = Some(TransferAction::Retry(transfer.id));
+            }
+        });
+    });
+    action
 }
 
 fn format_time(epoch_secs: Option<u64>) -> String {
@@ -2554,6 +2862,8 @@ mod tests {
             } else {
                 "C:/Downloads/file.bin".into()
             },
+            local: PathBuf::from("file.bin"),
+            remote: "/srv/file.bin".into(),
             upload,
             done,
             total,
@@ -2577,10 +2887,7 @@ mod tests {
             None,
         );
         assert!((transfer_progress_fraction(&item) - 0.25).abs() < 0.001);
-        assert_eq!(
-            transfer_detail_text(&item),
-            "1.0 MB / 4.0 MB · 512.0 KB/s"
-        );
+        assert_eq!(transfer_detail_text(&item), "1.0 MB / 4.0 MB · 512.0 KB/s");
 
         item.done = 4 * 1024 * 1024;
         item.state = TransferState::Done;
@@ -2597,30 +2904,23 @@ mod tests {
     fn transfer_queue_height_grows_for_progress_rows() {
         let mut panel = FilesPanel::default();
         assert_eq!(panel.queue_height(true, 600.0), 0.0);
-        panel.transfers.push(transfer(
-            true,
-            0,
-            1024,
-            TransferState::Running,
-            0.0,
-            None,
-        ));
+        panel
+            .transfers
+            .push(transfer(true, 0, 1024, TransferState::Running, 0.0, None));
         assert!(panel.queue_height(true, 600.0) >= TRANSFER_ROW_HEIGHT + 28.0);
         // With far more transfers than fit, the queue grows with spare
         // height instead of staying at a fixed two rows.
         for _ in 0..40 {
-            panel.transfers.push(transfer(
-                true,
-                0,
-                1024,
-                TransferState::Running,
-                0.0,
-                None,
-            ));
+            panel
+                .transfers
+                .push(transfer(true, 0, 1024, TransferState::Running, 0.0, None));
         }
         let short = panel.queue_height(true, 300.0);
         let tall = panel.queue_height(true, 900.0);
-        assert!(tall > short, "queue should use spare height: {short} -> {tall}");
+        assert!(
+            tall > short,
+            "queue should use spare height: {short} -> {tall}"
+        );
         assert!(tall <= 900.0 * 0.45 + TRANSFER_ROW_HEIGHT);
     }
 
@@ -2690,7 +2990,10 @@ mod tests {
         assert_eq!(permission_label(&entry("x", false, None)), "—");
 
         let zh = UiLanguage::ZhCn;
-        assert_eq!(file_type_label_for(&entry("config", true, None), zh), "文件夹");
+        assert_eq!(
+            file_type_label_for(&entry("config", true, None), zh),
+            "文件夹"
+        );
         assert_eq!(
             file_type_label_for(&entry("nginx.conf", false, None), zh),
             "配置"
@@ -2807,7 +3110,10 @@ mod tests {
             upload_summary(1, 2, "/srv", false),
             "已加入 1 个上传任务到 /srv；忽略 2 个目录或不可读项"
         );
-        assert_eq!(upload_summary(0, 0, "/srv", false), "未上传：暂不支持上传文件夹。");
+        assert_eq!(
+            upload_summary(0, 0, "/srv", false),
+            "未上传：暂不支持上传文件夹。"
+        );
 
         assert_eq!(
             delete_confirm_text("logs", true, true),
@@ -2847,10 +3153,7 @@ mod tests {
             transfer_summary(1, 2, 3, true),
             "Transfers  1 running · 2 done · 3 failed"
         );
-        assert_eq!(
-            transfer_summary(1, 2, 0, false),
-            "传输  1 进行中 · 2 完成"
-        );
+        assert_eq!(transfer_summary(1, 2, 0, false), "传输  1 进行中 · 2 完成");
         assert_eq!(
             transfer_summary(1, 2, 3, false),
             "传输  1 进行中 · 2 完成 · 3 失败"
